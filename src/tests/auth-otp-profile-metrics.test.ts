@@ -1,0 +1,321 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import { after, before, test } from 'node:test';
+import { ObjectId } from 'mongodb';
+import { createApp } from '../app.js';
+import { closeMongoDB, connectToMongoDB, getDb } from '../config/db.js';
+import { getAllowedOrigins } from '../config/env.js';
+import { closeRedis } from '../config/redis.js';
+import { MailPayload, setTestMailerHandler } from '../core/mailer.js';
+import {
+  PaymentTransaction,
+  Subscription,
+  UsageLedger,
+} from '../modules/billing/billing.model.js';
+import { SocialChannel } from '../modules/channels/channels.model.js';
+import { InteractionLog } from '../modules/interactions/interactions.model.js';
+import { PostLog } from '../modules/posts/posts.model.js';
+import { UserProfile } from '../modules/profile/profile.model.js';
+import { Tenant, TenantMember } from '../modules/tenants/tenants.model.js';
+import { WorkspaceConfig } from '../modules/workspaces/workspaces.model.js';
+
+const runTag = `otp-prof-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
+const createdUserIds: string[] = [];
+const createdTenantIds: string[] = [];
+
+let server: http.Server;
+let baseUrl = '';
+
+async function apiRequest<T = Record<string, unknown>>(
+  path: string,
+  options: {
+    method?: string;
+    cookie?: string;
+    tenantId?: string;
+    body?: unknown;
+  } = {},
+): Promise<{ status: number; json: T; rawText: string; setCookies: string[] }> {
+  const headers: Record<string, string> = {
+    Origin: getAllowedOrigins()[0] || 'http://localhost:3000',
+  };
+  if (options.cookie) headers.Cookie = options.cookie;
+  if (options.tenantId) headers['X-Tenant-Id'] = options.tenantId;
+  if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+
+  const res = await fetch(`${baseUrl}${path}`, {
+    method: options.method || 'GET',
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+
+  const rawText = await res.text();
+  let json = {} as T;
+  try {
+    json = (rawText ? JSON.parse(rawText) : {}) as T;
+  } catch {
+    // non-JSON
+  }
+
+  const setCookies =
+    typeof res.headers.getSetCookie === 'function'
+      ? res.headers.getSetCookie()
+      : [];
+
+  return { status: res.status, json, rawText, setCookies };
+}
+
+function cookieFromSetCookies(setCookies: string[]): string {
+  return setCookies
+    .map((line) => line.split(';')[0]?.trim())
+    .filter(Boolean)
+    .join('; ');
+}
+
+function extractSixDigitOtp(mail: MailPayload): string {
+  const match = mail.subject.match(/\b(\d{6})\b/) || mail.text.match(/\b(\d{6})\b/);
+  return match?.[1] || '';
+}
+
+before(async () => {
+  await connectToMongoDB();
+  const app = createApp();
+  server = app.listen(0);
+  await new Promise<void>((resolve) => {
+    server.once('listening', () => resolve());
+  });
+  const addr = server.address();
+  if (!addr || typeof addr === 'string') {
+    throw new Error('Failed to bind HTTP server');
+  }
+  baseUrl = `http://127.0.0.1:${addr.port}`;
+});
+
+after(async () => {
+  setTestMailerHandler(null);
+  await new Promise<void>((resolve) => {
+    server.close(() => resolve());
+  });
+
+  if (createdTenantIds.length > 0) {
+    await SocialChannel.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await PostLog.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await InteractionLog.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await WorkspaceConfig.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await PaymentTransaction.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await UsageLedger.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await Subscription.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await TenantMember.deleteMany({ tenantId: { $in: createdTenantIds } });
+    await Tenant.deleteMany({ _id: { $in: createdTenantIds } });
+  }
+
+  if (createdUserIds.length > 0) {
+    await UserProfile.deleteMany({ userId: { $in: createdUserIds } });
+    const db = getDb();
+    const userObjectIds = createdUserIds
+      .filter((id) => ObjectId.isValid(id))
+      .map((id) => new ObjectId(id));
+    await db.collection('session').deleteMany({ userId: { $in: createdUserIds } });
+    await db.collection('account').deleteMany({ userId: { $in: createdUserIds } });
+    await db.collection('user').deleteMany({
+      $or: [{ id: { $in: createdUserIds } }, { _id: { $in: userObjectIds } }],
+    });
+  }
+
+  await Promise.all([closeRedis(), closeMongoDB()]);
+});
+
+test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dashboard Metrics aggregation', async () => {
+  const sentMails: MailPayload[] = [];
+  setTestMailerHandler(async (mail) => {
+    sentMails.push(mail);
+  });
+
+  const email = `${runTag}-user@example.com`;
+  const password = 'StrongPassword#2026!';
+
+  // 1. Signup triggers 6-digit verification OTP email automatically
+  const signUpRes = await apiRequest<{ user?: { id: string } }>(
+    '/api/auth/sign-up/email',
+    {
+      method: 'POST',
+      body: { email, password, name: 'OTP Test User' },
+    },
+  );
+  assert.equal(signUpRes.status, 200, signUpRes.rawText);
+  const userId = signUpRes.json.user?.id || '';
+  assert.ok(userId);
+  createdUserIds.push(userId);
+
+  const firstCookie = cookieFromSetCookies(signUpRes.setCookies);
+  const meBefore = await apiRequest<{
+    ok: boolean;
+    data: { user: { emailVerified?: boolean }; tenants: Array<{ id: string }> };
+  }>('/api/v1/me', { cookie: firstCookie });
+  assert.equal(meBefore.status, 200);
+  assert.equal(meBefore.json.data.user.emailVerified, false);
+  const tenantId = meBefore.json.data.tenants[0].id;
+  createdTenantIds.push(tenantId);
+
+  // Verify 6-digit OTP was emailed via SMTP mailer
+  const verifyMail = sentMails.find((m) => m.to === email);
+  assert.ok(verifyMail, 'Verification OTP email must be dispatched on signup');
+  const otp = extractSixDigitOtp(verifyMail);
+  assert.match(otp, /^\d{6}$/);
+
+  // 2. Wrong OTP is rejected with 400
+  const wrongOtpRes = await apiRequest('/api/auth/email-otp/verify-email', {
+    method: 'POST',
+    body: { email, otp: '000000' },
+  });
+  assert.notEqual(wrongOtpRes.status, 200, 'Wrong OTP must not verify email');
+
+  // 3. Correct OTP verifies email & updates /api/v1/me -> emailVerified: true
+  const rightOtpRes = await apiRequest('/api/auth/email-otp/verify-email', {
+    method: 'POST',
+    body: { email, otp },
+  });
+  assert.equal(rightOtpRes.status, 200, rightOtpRes.rawText);
+
+  const meAfter = await apiRequest<{
+    ok: boolean;
+    data: { user: { emailVerified?: boolean } };
+  }>('/api/v1/me', { cookie: firstCookie });
+  assert.equal(meAfter.json.data.user.emailVerified, true);
+
+  // 4. Sign in directly using Email OTP
+  sentMails.length = 0;
+  const sendLoginOtpRes = await apiRequest('/api/auth/email-otp/send-verification-otp', {
+    method: 'POST',
+    body: { email, type: 'sign-in' },
+  });
+  assert.equal(sendLoginOtpRes.status, 200, sendLoginOtpRes.rawText);
+  const loginOtp = extractSixDigitOtp(sentMails[0]);
+  assert.match(loginOtp, /^\d{6}$/);
+
+  const otpLoginRes = await apiRequest<{ user?: { id: string } }>(
+    '/api/auth/sign-in/email-otp',
+    {
+      method: 'POST',
+      body: { email, otp: loginOtp },
+    },
+  );
+  assert.equal(otpLoginRes.status, 200, otpLoginRes.rawText);
+  const otpCookie = cookieFromSetCookies(otpLoginRes.setCookies);
+  assert.ok(otpCookie);
+
+  // 5. Profile GET + PATCH (name, phone, socialLinks)
+  const patchProfRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      user: { name: string; emailVerified: boolean };
+      profile: {
+        phone: string;
+        bio: string;
+        socialLinks: { linkedin: string; x: string };
+      };
+    };
+  }>('/api/v1/profile', {
+    method: 'PATCH',
+    cookie: otpCookie,
+    body: {
+      name: 'Saifur Rahman Updated',
+      phone: '+8801712345678',
+      bio: 'Automation Builder',
+      socialLinks: {
+        linkedin: 'https://linkedin.com/in/saifur',
+        x: 'https://x.com/saifur',
+      },
+    },
+  });
+  assert.equal(patchProfRes.status, 200, patchProfRes.rawText);
+  assert.equal(patchProfRes.json.data.user.name, 'Saifur Rahman Updated');
+  assert.equal(patchProfRes.json.data.user.emailVerified, true);
+  assert.equal(patchProfRes.json.data.profile.phone, '+8801712345678');
+  assert.equal(
+    patchProfRes.json.data.profile.socialLinks.linkedin,
+    'https://linkedin.com/in/saifur',
+  );
+
+  // 6. Dashboard Metrics endpoint (/api/v1/posts/metrics)
+  const wsRes = await apiRequest<{
+    ok: boolean;
+    data: { workspace: { id: string } };
+  }>('/api/v1/workspaces', {
+    method: 'POST',
+    cookie: otpCookie,
+    tenantId,
+    body: { name: `Metrics WS ${runTag}` },
+  });
+  assert.equal(wsRes.status, 201);
+  const workspaceId = wsRes.json.data.workspace.id;
+
+  await PostLog.create([
+    {
+      userId,
+      tenantId,
+      workspaceId,
+      platform: 'facebook',
+      postId: `p-pub-${runTag}`,
+      postType: 'Text',
+      topic: 'Published Topic',
+      status: 'Published',
+      scheduledTime: new Date(),
+    },
+    {
+      userId,
+      tenantId,
+      workspaceId,
+      platform: 'facebook',
+      postId: `p-fail-${runTag}`,
+      postType: 'Text',
+      topic: 'Failed Topic',
+      status: 'Failed',
+      errorLogs: 'Mock error',
+      scheduledTime: new Date(),
+    },
+    {
+      userId,
+      tenantId,
+      workspaceId,
+      platform: 'instagram',
+      postId: `p-q-${runTag}`,
+      postType: 'Image',
+      topic: 'Queued Topic',
+      status: 'QUEUED',
+      scheduledTime: new Date(Date.now() + 60_000),
+    },
+  ]);
+
+  await InteractionLog.create({
+    userId,
+    tenantId,
+    workspaceId,
+    platform: 'facebook',
+    type: 'comment',
+    senderId: 'sender-1',
+    userText: 'Nice post!',
+    aiReplyText: 'Thank you!',
+  });
+
+  const metricsRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      counts: { total: number; published: number; failed: number; queued: number };
+      successRatePercent: number;
+      interactions: { total: number; comments: number; messages: number };
+      workspacesCount: number;
+    };
+  }>('/api/v1/posts/metrics', {
+    cookie: otpCookie,
+    tenantId,
+  });
+  assert.equal(metricsRes.status, 200, metricsRes.rawText);
+  assert.equal(metricsRes.json.data.counts.total, 3);
+  assert.equal(metricsRes.json.data.counts.published, 1);
+  assert.equal(metricsRes.json.data.counts.failed, 1);
+  assert.equal(metricsRes.json.data.counts.queued, 1);
+  assert.equal(metricsRes.json.data.successRatePercent, 50);
+  assert.equal(metricsRes.json.data.interactions.comments, 1);
+  assert.equal(metricsRes.json.data.workspacesCount, 1);
+});

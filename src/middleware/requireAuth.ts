@@ -10,6 +10,7 @@ export interface AuthenticatedUser {
   id: string;
   email?: string;
   name?: string;
+  emailVerified?: boolean;
   platformRole: PlatformRole;
 }
 
@@ -89,6 +90,7 @@ export async function requireAuth(
           name:
             dbUser?.name ||
             (typeof payload.name === 'string' ? payload.name : undefined),
+          emailVerified: dbUser?.emailVerified ?? false,
           platformRole: dbUser?.platformRole || 'USER',
         },
       };
@@ -117,6 +119,8 @@ export async function requireAuth(
         id: session.user.id,
         email: dbUser?.email || session.user.email,
         name: dbUser?.name || session.user.name,
+        emailVerified:
+          dbUser?.emailVerified ?? Boolean(session.user.emailVerified),
         platformRole: dbUser?.platformRole || 'USER',
       },
     };

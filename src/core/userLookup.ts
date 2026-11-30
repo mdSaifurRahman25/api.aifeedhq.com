@@ -7,6 +7,7 @@ export interface PlatformUserRecord {
   id: string;
   email: string;
   name: string;
+  emailVerified: boolean;
   platformRole: PlatformRole;
 }
 
@@ -34,8 +35,30 @@ function mapUserDoc(doc: Record<string, unknown>): PlatformUserRecord {
     id,
     email: typeof doc.email === 'string' ? doc.email.toLowerCase() : '',
     name: typeof doc.name === 'string' ? doc.name : '',
+    emailVerified: Boolean(doc.emailVerified),
     platformRole: normalizePlatformRole(doc.platformRole),
   };
+}
+
+/**
+ * Updates a Better Auth user's display name in MongoDB.
+ */
+export async function updatePlatformUserName(
+  userId: string,
+  name: string,
+): Promise<void> {
+  if (!userId || !name.trim()) return;
+  const users = getDb().collection('user');
+  const orConditions: Array<Record<string, unknown>> = [{ id: userId }];
+  if (ObjectId.isValid(userId)) {
+    orConditions.push({ _id: new ObjectId(userId) });
+  } else {
+    orConditions.push({ _id: userId });
+  }
+  await users.updateOne(
+    { $or: orConditions },
+    { $set: { name: name.trim(), updatedAt: new Date() } },
+  );
 }
 
 /**

@@ -230,6 +230,7 @@ export async function listPlatformUsers(search?: string) {
             : '',
       email: typeof doc.email === 'string' ? doc.email.toLowerCase() : '',
       name: typeof doc.name === 'string' ? doc.name : '',
+      emailVerified: Boolean(doc.emailVerified),
       platformRole: normalizePlatformRole(doc.platformRole),
     };
     return serializePlatformUser(record);

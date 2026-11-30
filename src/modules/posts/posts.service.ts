@@ -23,6 +23,7 @@ import {
 } from '../content/content.service.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
+import { InteractionLog } from '../interactions/interactions.model.js';
 import { Tenant } from '../tenants/tenants.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
@@ -757,4 +758,112 @@ export async function listPostLogs(
     .sort({ scheduledTime: -1, createdAt: -1 })
     .limit(50)
     .lean();
+}
+
+/**
+ * Aggregates post delivery, queue, channel, workspace, and auto-reply metrics for `/dashboard`.
+ */
+export async function getDashboardMetrics(params: {
+  tenantId: string;
+  workspaceId?: string;
+}) {
+  const postFilter: Record<string, unknown> = { tenantId: params.tenantId };
+  const interactionFilter: Record<string, unknown> = { tenantId: params.tenantId };
+  const channelFilter: Record<string, unknown> = { tenantId: params.tenantId };
+  if (params.workspaceId?.trim()) {
+    const wsId = params.workspaceId.trim();
+    postFilter.workspaceId = wsId;
+    interactionFilter.workspaceId = wsId;
+    channelFilter.workspaceId = wsId;
+  }
+
+  const [
+    statusGroups,
+    interactionGroups,
+    channels,
+    workspacesCount,
+    recentPosts,
+    upcomingPosts,
+  ] = await Promise.all([
+    PostLog.aggregate<{ _id: string; count: number }>([
+      { $match: postFilter },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]),
+    InteractionLog.aggregate<{ _id: string; count: number }>([
+      { $match: interactionFilter },
+      { $group: { _id: '$type', count: { $sum: 1 } } },
+    ]),
+    SocialChannel.find(channelFilter)
+      .select('platform status displayName externalAccountId')
+      .lean(),
+    WorkspaceConfig.countDocuments({ tenantId: params.tenantId }),
+    PostLog.find(postFilter)
+      .sort({ updatedAt: -1, createdAt: -1 })
+      .limit(8)
+      .lean(),
+    PostLog.find({
+      ...postFilter,
+      status: { $in: ['QUEUED', 'Scheduled', 'Processing'] },
+    })
+      .sort({ scheduledTime: 1 })
+      .limit(5)
+      .lean(),
+  ]);
+
+  const counts = {
+    total: 0,
+    queued: 0,
+    processing: 0,
+    scheduled: 0,
+    published: 0,
+    failed: 0,
+  };
+
+  for (const row of statusGroups) {
+    counts.total += row.count;
+    if (row._id === 'QUEUED') counts.queued = row.count;
+    else if (row._id === 'Processing') counts.processing = row.count;
+    else if (row._id === 'Scheduled') counts.scheduled = row.count;
+    else if (row._id === 'Published') counts.published = row.count;
+    else if (row._id === 'Failed') counts.failed = row.count;
+  }
+
+  const terminalCount = counts.published + counts.failed;
+  const successRatePercent =
+    terminalCount > 0 ? Math.round((counts.published / terminalCount) * 100) : 100;
+
+  let comments = 0;
+  let messages = 0;
+  for (const row of interactionGroups) {
+    if (row._id === 'comment') comments = row.count;
+    else if (row._id === 'message') messages = row.count;
+  }
+
+  const byPlatform: Record<string, number> = {};
+  let connectedChannels = 0;
+  let tokenExpiredChannels = 0;
+  for (const ch of channels) {
+    byPlatform[ch.platform] = (byPlatform[ch.platform] || 0) + 1;
+    if (ch.status === 'connected') connectedChannels += 1;
+    if (ch.status === 'token_expired') tokenExpiredChannels += 1;
+  }
+
+  return {
+    counts,
+    successRatePercent,
+    interactions: {
+      total: comments + messages,
+      comments,
+      messages,
+    },
+    channels: {
+      total: channels.length,
+      connected: connectedChannels,
+      tokenExpired: tokenExpiredChannels,
+      byPlatform,
+    },
+    workspacesCount,
+    recentPosts,
+    upcomingPosts,
+  };
 }

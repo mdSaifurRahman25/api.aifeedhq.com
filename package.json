@@ -14,7 +14,7 @@
     "start:worker": "node dist/worker.js",
     "typecheck": "tsc --noEmit",
     "check:env": "tsx src/scripts/checkEnv.ts",
-    "test": "npm run typecheck && tsx --test src/tests/slice2-rbac.test.ts src/tests/slice3-billing.test.ts src/tests/slice4-channels.test.ts src/tests/slice5-workers-channels.test.ts src/tests/slice6-pinterest-tiktok-storage.test.ts"
+    "test": "npm run typecheck && tsx --test src/tests/slice2-rbac.test.ts src/tests/slice3-billing.test.ts src/tests/slice4-channels.test.ts src/tests/slice5-workers-channels.test.ts src/tests/slice6-pinterest-tiktok-storage.test.ts src/tests/auth-otp-profile-metrics.test.ts"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.27",
@@ -28,6 +28,7 @@
     "mongoose": "^9.12.3",
     "msedge-tts": "^2.1.1",
     "node-cron": "^4.6.0",
+    "nodemailer": "^10.6.2",
     "redis": "^6.4.0",
     "stripe": "^23.2.0"
   },
@@ -36,6 +37,7 @@
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
     "@types/node-cron": "^3.0.11",
+    "@types/nodemailer": "^8.0.2",
     "nodemon": "^3.1.14",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2"

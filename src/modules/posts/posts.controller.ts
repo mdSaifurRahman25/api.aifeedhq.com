@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PostType } from './posts.model.js';
 import {
+  getDashboardMetrics,
   listPostLogs,
   scheduleInAppPost,
   triggerManualPostSync,
@@ -104,5 +105,22 @@ export async function getPostLogsHandler(req: Request, res: Response): Promise<v
     sendApiSuccess(req, res, serializePostLogs(logs));
   } catch (err) {
     sendControllerError(res, err, 'Failed to load post logs');
+  }
+}
+
+export async function getDashboardMetricsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const workspaceId =
+      typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
+    const metrics = await getDashboardMetrics({
+      tenantId: req.tenant!.id,
+      workspaceId,
+    });
+    sendApiSuccess(req, res, metrics);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to load dashboard metrics');
   }
 }

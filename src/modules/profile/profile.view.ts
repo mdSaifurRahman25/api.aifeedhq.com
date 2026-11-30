@@ -1,0 +1,36 @@
+import { AuthenticatedUser } from '../../middleware/requireAuth.js';
+import { IUserProfile } from './profile.model.js';
+
+export function serializeUserProfile(params: {
+  user: AuthenticatedUser;
+  profile: IUserProfile;
+  smtpConfigured: boolean;
+}) {
+  return {
+    user: {
+      id: params.user.id,
+      name: params.user.name || '',
+      email: params.user.email || '',
+      emailVerified: Boolean(params.user.emailVerified),
+      platformRole: params.user.platformRole,
+    },
+    profile: {
+      phone: params.profile.phone || '',
+      bio: params.profile.bio || '',
+      avatarUrl: params.profile.avatarUrl || '',
+      timezone: params.profile.timezone || 'Asia/Dhaka',
+      socialLinks: {
+        facebook: params.profile.socialLinks?.facebook || '',
+        instagram: params.profile.socialLinks?.instagram || '',
+        linkedin: params.profile.socialLinks?.linkedin || '',
+        pinterest: params.profile.socialLinks?.pinterest || '',
+        x: params.profile.socialLinks?.x || '',
+        tiktok: params.profile.socialLinks?.tiktok || '',
+        youtube: params.profile.socialLinks?.youtube || '',
+        website: params.profile.socialLinks?.website || '',
+      },
+      updatedAt: params.profile.updatedAt,
+    },
+    smtpConfigured: params.smtpConfigured,
+  };
+}

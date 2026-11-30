@@ -1,9 +1,10 @@
 import 'dotenv/config';
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import { betterAuth } from 'better-auth';
-import { bearer, jwt } from 'better-auth/plugins';
+import { bearer, emailOTP, jwt } from 'better-auth/plugins';
 import { getDb, getMongoClient } from '../config/db.js';
 import { getAllowedOrigins } from '../config/env.js';
+import { sendOtpEmail } from './mailer.js';
 
 export const authBaseUrl = (
   process.env.BETTER_AUTH_URL ||
@@ -47,5 +48,17 @@ export const auth = betterAuth({
         },
       }
     : {}),
-  plugins: [bearer(), jwt()],
+  plugins: [
+    bearer(),
+    jwt(),
+    emailOTP({
+      otpLength: 6,
+      expiresIn: 600,
+      allowedAttempts: 5,
+      sendVerificationOnSignUp: true,
+      async sendVerificationOTP({ email, otp, type }) {
+        await sendOtpEmail({ to: email, otp, type });
+      },
+    }),
+  ],
 });

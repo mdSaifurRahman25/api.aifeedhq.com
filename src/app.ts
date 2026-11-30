@@ -14,6 +14,7 @@ import { contentRouter } from './modules/content/content.routes.js';
 import { googleRouter } from './modules/google/google.routes.js';
 import { interactionLogsRouter } from './modules/interactions/interactions.routes.js';
 import { postLogsRouter, postsRouter } from './modules/posts/posts.routes.js';
+import { profileRouter } from './modules/profile/profile.routes.js';
 import { tenantsRouter } from './modules/tenants/tenants.routes.js';
 import { webhooksRouter } from './modules/webhooks/webhooks.routes.js';
 import {
@@ -70,6 +71,7 @@ export function createApp(): Express {
 
   // Canonical v1 API routes ({ ok: true, data } / { ok: false, error })
   app.use('/api/v1', authRouter);
+  app.use('/api/v1', profileRouter);
   app.use('/api/v1/tenants', tenantsRouter);
   app.use('/api/v1/workspaces', workspacesRouter);
   app.use('/api/v1/channels', channelsRouter);

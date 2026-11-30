@@ -3,6 +3,7 @@ import { rateLimitByTenant } from '../../middleware/rateLimit.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
+  getDashboardMetricsHandler,
   getPostLogsHandler,
   schedulePostHandler,
   syncPostsHandler,
@@ -13,6 +14,8 @@ export const postLogsRouter = Router();
 
 postsRouter.use(requireAuth, requireTenantContext);
 postLogsRouter.use(requireAuth, requireTenantContext);
+
+postsRouter.get('/metrics', getDashboardMetricsHandler);
 
 postsRouter.post(
   '/schedule',
