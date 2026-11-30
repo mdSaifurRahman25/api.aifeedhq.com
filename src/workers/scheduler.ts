@@ -1,18 +1,27 @@
+import crypto from 'node:crypto';
+import os from 'node:os';
 import cron, { ScheduledTask } from 'node-cron';
 import { SocialChannel } from '../modules/channels/channels.model.js';
 import {
+  drainDuePostJobs,
   isTenantActive,
   processQueuedStoriesForWorkspace,
   syncWorkspacePosts,
 } from '../modules/posts/posts.service.js';
 import { WorkspaceConfig } from '../modules/workspaces/workspaces.model.js';
 
+const WORKER_INSTANCE_ID = `${os.hostname()}-${process.pid}-${crypto
+  .randomBytes(3)
+  .toString('hex')}`;
+
 let isSyncRunning = false;
+let isQueueDrainRunning = false;
 let mainCronTask: ScheduledTask | null = null;
 let storyCronTask: ScheduledTask | null = null;
 
 /**
- * Runs scheduled post processing across all workspaces that have `autoPostEnabled` channels.
+ * Runs scheduled Google Sheet sync across all workspaces with `autoPostEnabled` channels.
+ * Protected per-workspace by Redis distributed locks so multiple workers never collide.
  */
 export async function syncAllEnabledWorkspaces(): Promise<void> {
   if (isSyncRunning) {
@@ -41,12 +50,14 @@ export async function syncAllEnabledWorkspaces(): Promise<void> {
         const result = await syncWorkspacePosts(workspace, { requireAutoPost: true });
         if (result.processed > 0 || result.storiesPublished > 0) {
           console.log(
-            `[cron] Synced workspace "${workspace.name}": processed=${result.processed}, ok=${result.scheduledOrPublished}, failed=${result.failed}, stories=${result.storiesPublished}`,
+            `[worker:${WORKER_INSTANCE_ID}] Synced workspace "${workspace.name}": processed=${result.processed}, ok=${result.scheduledOrPublished}, failed=${result.failed}, stories=${result.storiesPublished}`,
           );
         }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        console.error(`[cron] Workspace "${workspace.name}" sync failed: ${msg}`);
+        if (!msg.includes('already in progress')) {
+          console.error(`[worker] Workspace "${workspace.name}" sync failed: ${msg}`);
+        }
       }
     }
   } finally {
@@ -54,7 +65,21 @@ export async function syncAllEnabledWorkspaces(): Promise<void> {
   }
 }
 
-async function publishDueStoriesAcrossWorkspaces(): Promise<void> {
+async function runQueueAndStoryTick(): Promise<void> {
+  if (!isQueueDrainRunning) {
+    isQueueDrainRunning = true;
+    try {
+      const drained = await drainDuePostJobs(WORKER_INSTANCE_ID, 25);
+      if (drained.claimed > 0) {
+        console.log(
+          `[worker:${WORKER_INSTANCE_ID}] Drained QUEUED jobs: claimed=${drained.claimed}, published=${drained.published}, failed=${drained.failed}`,
+        );
+      }
+    } finally {
+      isQueueDrainRunning = false;
+    }
+  }
+
   const workspaces = await WorkspaceConfig.find({});
   for (const workspace of workspaces) {
     if (!(await isTenantActive(workspace.tenantId))) continue;
@@ -67,10 +92,10 @@ async function publishDueStoriesAcrossWorkspaces(): Promise<void> {
 }
 
 /**
- * Starts background `node-cron` workers for scheduled posting (10m) and exact-time Stories (1m).
+ * Starts Redis-coordinated background workers for sheet sync (10m) and QUEUED job/story drain (1m).
  */
-export function startSchedulerCron(): void {
-  if (process.env.DISABLE_CRON === 'true') {
+export function startSchedulerCron(options: { force?: boolean } = {}): void {
+  if (!options.force && process.env.DISABLE_CRON === 'true') {
     return;
   }
   if (!mainCronTask) {
@@ -80,10 +105,12 @@ export function startSchedulerCron(): void {
   }
   if (!storyCronTask) {
     storyCronTask = cron.schedule('* * * * *', () => {
-      void publishDueStoriesAcrossWorkspaces();
+      void runQueueAndStoryTick();
     });
   }
-  console.log('[cron] Scheduler workers active (sync: */10 * * * *, stories: * * * * *)');
+  console.log(
+    `[worker:${WORKER_INSTANCE_ID}] Redis-coordinated scheduler active (sync: */10 * * * *, queue+stories: * * * * *)`,
+  );
 }
 
 export function stopSchedulerCron(): void {

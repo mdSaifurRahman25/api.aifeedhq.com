@@ -1,11 +1,15 @@
 import { AppError } from '../core/errors.js';
 import { facebookAdapter } from './facebook.adapter.js';
 import { instagramAdapter } from './instagram.adapter.js';
+import { linkedInAdapter } from './linkedin.adapter.js';
 import { ChannelPostType, SocialChannelAdapter, SocialPlatform } from './types.js';
+import { xAdapter } from './x.adapter.js';
 
 const ADAPTERS: Partial<Record<SocialPlatform, SocialChannelAdapter>> = {
   facebook: facebookAdapter,
   instagram: instagramAdapter,
+  linkedin: linkedInAdapter,
+  x: xAdapter,
 };
 
 /**

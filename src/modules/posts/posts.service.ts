@@ -1,5 +1,15 @@
-import { getSocialChannelAdapter } from '../../channels/registry.js';
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
+import {
+  assertChannelSupportsPostType,
+  getSocialChannelAdapter,
+} from '../../channels/registry.js';
 import { AppError } from '../../core/errors.js';
+import {
+  acquireDistributedLock,
+  enqueueRedisJobId,
+  releaseDistributedLock,
+} from '../../core/locks.js';
 import { reservePostQuota } from '../billing/quota.service.js';
 import { ISocialChannel, SocialChannel } from '../channels/channels.model.js';
 import {
@@ -16,7 +26,7 @@ import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service
 import { Tenant } from '../tenants/tenants.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
-import { PostLog } from './posts.model.js';
+import { IPostLog, PostLog, PostType } from './posts.model.js';
 
 export interface SyncSummary {
   processed: number;
@@ -31,6 +41,14 @@ export interface SyncSummary {
     fbPostId?: string;
     error?: string;
   }>;
+}
+
+export interface WorkerDrainSummary {
+  workerId: string;
+  claimed: number;
+  published: number;
+  failed: number;
+  jobIds: string[];
 }
 
 export async function isTenantActive(tenantId?: string): Promise<boolean> {
@@ -68,6 +86,284 @@ async function resolveWorkspaceChannelsForSync(
   return channels;
 }
 
+/**
+ * Queues an in-app scheduled post (`QUEUED`) onto a connected `SocialChannel` for Redis-coordinated workers.
+ */
+export async function scheduleInAppPost(params: {
+  tenantId: string;
+  userId: string;
+  workspaceId: string;
+  channelId: string;
+  postType: PostType;
+  topic: string;
+  caption?: string;
+  mediaPath?: string;
+  mediaUrl?: string;
+  scheduledTime?: Date;
+}): Promise<IPostLog> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  if (!mongoose.Types.ObjectId.isValid(params.channelId)) {
+    throw new AppError('Invalid channelId', 400, 'VALIDATION_ERROR');
+  }
+
+  const [workspace, channel] = await Promise.all([
+    WorkspaceConfig.findOne({ _id: params.workspaceId, tenantId: params.tenantId }),
+    SocialChannel.findOne({
+      _id: params.channelId,
+      tenantId: params.tenantId,
+      workspaceId: params.workspaceId,
+    }),
+  ]);
+
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  if (!channel || channel.status === 'disconnected') {
+    throw new AppError('SocialChannel not found or disconnected', 404, 'NOT_FOUND');
+  }
+
+  assertChannelSupportsPostType(channel.platform, params.postType);
+
+  const postId = `APP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+  const job = await PostLog.create({
+    tenantId: params.tenantId,
+    userId: params.userId,
+    workspaceId: params.workspaceId,
+    channelId: channel._id.toString(),
+    platform: channel.platform,
+    fbPageId: channel.externalAccountId,
+    postId,
+    sheetRowIndex: 0,
+    postType: params.postType,
+    topic: params.topic.trim(),
+    generatedContent: params.caption?.trim() || '',
+    mediaPath: params.mediaPath?.trim() || '',
+    mediaUrl: params.mediaUrl?.trim() || '',
+    scheduledTime: params.scheduledTime || new Date(),
+    status: 'QUEUED',
+    workerLockOwner: '',
+    workerLockUntil: null,
+    attemptCount: 0,
+  });
+
+  await enqueueRedisJobId(job._id.toString());
+  return job;
+}
+
+/**
+ * Atomically claims the next due `QUEUED` `PostLog` across concurrent worker instances.
+ */
+export async function claimNextDuePostJob(
+  workerId: string,
+  cutoff = new Date(),
+): Promise<IPostLog | null> {
+  const now = new Date();
+  const lockUntil = new Date(now.getTime() + 5 * 60 * 1000);
+
+  for (let attempts = 0; attempts < 5; attempts += 1) {
+    const claimed = await PostLog.findOneAndUpdate(
+      {
+        status: 'QUEUED',
+        scheduledTime: { $lte: cutoff },
+        $or: [{ workerLockUntil: null }, { workerLockUntil: { $lt: now } }],
+      },
+      {
+        $set: {
+          status: 'Processing',
+          workerLockOwner: workerId,
+          workerLockUntil: lockUntil,
+        },
+        $inc: { attemptCount: 1 },
+      },
+      {
+        sort: { scheduledTime: 1, createdAt: 1 },
+        returnDocument: 'after',
+      },
+    );
+
+    if (!claimed) {
+      return null;
+    }
+
+    const jobId = claimed._id.toString();
+    const gotRedisLock = await acquireDistributedLock(
+      `lock:postjob:${jobId}`,
+      workerId,
+      300,
+    );
+
+    if (gotRedisLock) {
+      return claimed;
+    }
+    // Another worker holds the Redis lock; skip to next queued job
+  }
+
+  return null;
+}
+
+/**
+ * Executes a claimed `PostLog` job inside its distributed lock and updates MongoDB + optional Sheet.
+ */
+export async function executeClaimedPostJob(
+  job: IPostLog,
+  workerId: string,
+): Promise<'published' | 'failed'> {
+  const jobId = job._id.toString();
+  const lockKey = `lock:postjob:${jobId}`;
+
+  try {
+    if (!(await isTenantActive(job.tenantId))) {
+      job.status = 'Failed';
+      job.errorLogs = 'Organization is suspended.';
+      job.workerLockOwner = '';
+      job.workerLockUntil = null;
+      await job.save();
+      return 'failed';
+    }
+
+    const [channel, workspace] = await Promise.all([
+      job.channelId ? SocialChannel.findById(job.channelId) : Promise.resolve(null),
+      WorkspaceConfig.findById(job.workspaceId),
+    ]);
+
+    if (!channel || channel.status !== 'connected') {
+      throw new AppError(
+        'Connected SocialChannel not found for queued post',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+
+    const accessToken = getDecryptedChannelToken(channel);
+    if (!accessToken) {
+      throw new AppError('SocialChannel access token is missing', 400, 'VALIDATION_ERROR');
+    }
+
+    const adapter = getSocialChannelAdapter(channel.platform);
+    if (!adapter.supportedPostTypes.has(job.postType)) {
+      throw new AppError(
+        `Platform "${channel.platform}" does not support "${job.postType}"`,
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+
+    if (job.tenantId) {
+      await reservePostQuota(job.tenantId);
+    }
+
+    let caption = job.generatedContent?.trim() || '';
+    let mediaPath = job.mediaPath || '';
+    let mediaUrl = job.mediaUrl || '';
+    let mediaUrls: string[] | undefined;
+
+    if (!caption) {
+      const docId =
+        workspace?.googleDocBrainId?.trim() ||
+        process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
+        '';
+      const brain = await getAiBrain(docId, { tenantId: job.tenantId });
+      const generated = await generateContentForPost({
+        postType: job.postType,
+        topic: job.topic,
+        brainContent: brain.content,
+      });
+      caption = generated.caption;
+      mediaPath = generated.mediaPath;
+      mediaUrl = generated.mediaUrl;
+      mediaUrls = generated.mediaUrls;
+    }
+
+    const published = await adapter.publishPost(
+      {
+        id: channel._id.toString(),
+        platform: channel.platform,
+        externalAccountId: channel.externalAccountId,
+        displayName: channel.displayName,
+      },
+      accessToken,
+      {
+        postType: job.postType,
+        topic: job.topic,
+        caption,
+        mediaPath,
+        mediaUrl,
+        mediaUrls,
+        scheduledTime: job.scheduledTime,
+      },
+    );
+
+    job.generatedContent = caption;
+    job.mediaPath = mediaPath;
+    job.mediaUrl = mediaUrl;
+    job.fbPostId = published.remotePostId;
+    job.status = published.finalStatus;
+    job.errorLogs = '';
+    job.workerLockOwner = '';
+    job.workerLockUntil = null;
+    await job.save();
+
+    if (workspace?.googleSheetId && job.sheetRowIndex > 0) {
+      await updateSheetRow(workspace.googleSheetId, job.sheetRowIndex, {
+        status: published.finalStatus,
+        generatedCaption: caption,
+        mediaUrl,
+        fbPostId: `${channel.platform}:${published.remotePostId}`,
+      });
+    }
+
+    return 'published';
+  } catch (err) {
+    if (job.channelId) {
+      await markChannelTokenExpiredIfAuthError(job.channelId, err);
+    }
+    job.status = 'Failed';
+    job.errorLogs = err instanceof Error ? err.message : String(err);
+    job.workerLockOwner = '';
+    job.workerLockUntil = null;
+    await job.save();
+    return 'failed';
+  } finally {
+    await releaseDistributedLock(lockKey, workerId);
+  }
+}
+
+/**
+ * Drains up to `maxBatch` due `QUEUED` jobs for a worker instance.
+ * Safe to invoke concurrently across multiple worker containers/processes.
+ */
+export async function drainDuePostJobs(
+  workerId: string,
+  maxBatch = 25,
+  cutoff = new Date(),
+): Promise<WorkerDrainSummary> {
+  const summary: WorkerDrainSummary = {
+    workerId,
+    claimed: 0,
+    published: 0,
+    failed: 0,
+    jobIds: [],
+  };
+
+  for (let i = 0; i < maxBatch; i += 1) {
+    const job = await claimNextDuePostJob(workerId, cutoff);
+    if (!job) break;
+
+    summary.claimed += 1;
+    summary.jobIds.push(job._id.toString());
+    const outcome = await executeClaimedPostJob(job, workerId);
+    if (outcome === 'published') {
+      summary.published += 1;
+    } else {
+      summary.failed += 1;
+    }
+  }
+
+  return summary;
+}
+
 export async function processQueuedStoriesForWorkspace(
   workspace: IWorkspaceConfig,
   googleSheetId: string,
@@ -77,69 +373,83 @@ export async function processQueuedStoriesForWorkspace(
   }
 
   const workspaceId = workspace._id.toString();
-  const dueStories = await PostLog.find({
-    workspaceId,
-    postType: 'Story',
-    status: 'Scheduled',
-    fbPostId: 'story_queue',
-    scheduledTime: { $lte: new Date(Date.now() + 2 * 60 * 1000) },
-  });
-
-  if (dueStories.length === 0) {
+  const lockOwner = `story-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+  const gotLock = await acquireDistributedLock(
+    `lock:stories:${workspaceId}`,
+    lockOwner,
+    60,
+  );
+  if (!gotLock) {
     return 0;
   }
 
-  const channels = await resolveWorkspaceChannelsForSync(workspace);
-  const channelById = new Map(channels.map((c) => [c._id.toString(), c]));
-  const fallbackFb = channels.find((c) => c.platform === 'facebook');
+  try {
+    const dueStories = await PostLog.find({
+      workspaceId,
+      postType: 'Story',
+      status: 'Scheduled',
+      fbPostId: 'story_queue',
+      scheduledTime: { $lte: new Date(Date.now() + 2 * 60 * 1000) },
+    });
 
-  let publishedCount = 0;
-  for (const story of dueStories) {
-    const channel =
-      (story.channelId ? channelById.get(story.channelId) : undefined) || fallbackFb;
-    if (!channel) continue;
-
-    const accessToken = getDecryptedChannelToken(channel);
-    if (!accessToken) continue;
-
-    try {
-      const adapter = getSocialChannelAdapter(channel.platform);
-      const result = await adapter.publishStoryLive(
-        {
-          id: channel._id.toString(),
-          platform: channel.platform,
-          externalAccountId: channel.externalAccountId,
-          displayName: channel.displayName,
-        },
-        accessToken,
-        story.mediaPath,
-        story.mediaPath.startsWith('http') ? story.mediaPath : '',
-      );
-      story.status = 'Published';
-      story.fbPostId = result.remotePostId;
-      await story.save();
-
-      if (googleSheetId && story.sheetRowIndex) {
-        await updateSheetRow(googleSheetId, story.sheetRowIndex, {
-          status: 'Published',
-          fbPostId: result.remotePostId,
-        });
-      }
-      publishedCount += 1;
-    } catch (err) {
-      await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
-      story.status = 'Failed';
-      story.errorLogs = err instanceof Error ? err.message : String(err);
-      await story.save();
+    if (dueStories.length === 0) {
+      return 0;
     }
-  }
 
-  return publishedCount;
+    const channels = await resolveWorkspaceChannelsForSync(workspace);
+    const channelById = new Map(channels.map((c) => [c._id.toString(), c]));
+    const fallbackFb = channels.find((c) => c.platform === 'facebook');
+
+    let publishedCount = 0;
+    for (const story of dueStories) {
+      const channel =
+        (story.channelId ? channelById.get(story.channelId) : undefined) || fallbackFb;
+      if (!channel) continue;
+
+      const accessToken = getDecryptedChannelToken(channel);
+      if (!accessToken) continue;
+
+      try {
+        const adapter = getSocialChannelAdapter(channel.platform);
+        const result = await adapter.publishStoryLive(
+          {
+            id: channel._id.toString(),
+            platform: channel.platform,
+            externalAccountId: channel.externalAccountId,
+            displayName: channel.displayName,
+          },
+          accessToken,
+          story.mediaPath,
+          story.mediaUrl || (story.mediaPath.startsWith('http') ? story.mediaPath : ''),
+        );
+        story.status = 'Published';
+        story.fbPostId = result.remotePostId;
+        await story.save();
+
+        if (googleSheetId && story.sheetRowIndex) {
+          await updateSheetRow(googleSheetId, story.sheetRowIndex, {
+            status: 'Published',
+            fbPostId: result.remotePostId,
+          });
+        }
+        publishedCount += 1;
+      } catch (err) {
+        await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
+        story.status = 'Failed';
+        story.errorLogs = err instanceof Error ? err.message : String(err);
+        await story.save();
+      }
+    }
+
+    return publishedCount;
+  } finally {
+    await releaseDistributedLock(`lock:stories:${workspaceId}`, lockOwner);
+  }
 }
 
 /**
- * Scans upcoming `Pending` rows in the workspace's Google Sheet, generates content/media,
- * publishes via each connected `SocialChannelAdapter`, and syncs statuses back.
+ * Scans upcoming `Pending` rows in the workspace's Google Sheet under a distributed workspace lock,
+ * generates content/media, publishes via each connected `SocialChannelAdapter`, and syncs statuses back.
  */
 export async function syncWorkspacePosts(
   workspace: IWorkspaceConfig,
@@ -153,195 +463,215 @@ export async function syncWorkspacePosts(
     );
   }
 
-  const googleSheetId =
-    workspace.googleSheetId?.trim() ||
-    process.env.DEFAULT_GOOGLE_SHEET_ID?.trim() ||
-    '';
-  const googleDocBrainId =
-    workspace.googleDocBrainId?.trim() ||
-    process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
-    '';
-
-  if (!googleSheetId || !googleDocBrainId) {
-    throw new AppError(
-      `[${workspace.name}] Google Sheet ID and Google Doc Brain ID must be configured before syncing.`,
-      400,
-      'VALIDATION_ERROR',
-    );
-  }
-
-  const targetChannels = await resolveWorkspaceChannelsForSync(workspace, options);
-  const validChannels = targetChannels.filter((c) => Boolean(getDecryptedChannelToken(c)));
-  if (validChannels.length === 0) {
-    throw new AppError(
-      `[${workspace.name}] No connected SocialChannel with a valid access token is enabled for syncing.`,
-      400,
-      'VALIDATION_ERROR',
-    );
-  }
-
-  const storiesPublished = await processQueuedStoriesForWorkspace(
-    workspace,
-    googleSheetId,
-  );
-
-  const pendingRows = await getUpcomingPendingRows(googleSheetId, 24);
-  const summary: SyncSummary = {
-    processed: 0,
-    scheduledOrPublished: 0,
-    failed: 0,
-    storiesPublished,
-    details: [],
-  };
-
-  if (pendingRows.length === 0) {
-    return summary;
-  }
-
-  const brain = await getAiBrain(googleDocBrainId, { tenantId: workspace.tenantId });
   const workspaceId = workspace._id.toString();
-
-  for (const row of pendingRows) {
-    const postId = row.postId || `ROW-${row.rowIndex}`;
-    const scheduledTime = row.scheduledTime || new Date();
-
-    // Filter channels that actually support this row's `Post_Type` before spending AI/quota.
-    const supportedChannels = validChannels.filter((ch) =>
-      getSocialChannelAdapter(ch.platform).supportedPostTypes.has(row.postType),
+  const lockOwner = `sync-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+  const gotSyncLock = await acquireDistributedLock(
+    `lock:ws:sync:${workspaceId}`,
+    lockOwner,
+    120,
+  );
+  if (!gotSyncLock) {
+    throw new AppError(
+      `[${workspace.name}] Sync is already in progress on another worker.`,
+      409,
+      'CONFLICT',
     );
+  }
 
-    if (supportedChannels.length === 0) {
-      summary.processed += 1;
-      summary.failed += 1;
-      summary.details.push({
-        postId,
-        status: 'Failed',
-        error: `None of the connected channels support post type "${row.postType}".`,
-      });
-      await updateSheetRow(googleSheetId, row.rowIndex, { status: 'Failed' });
-      continue;
+  try {
+    const googleSheetId =
+      workspace.googleSheetId?.trim() ||
+      process.env.DEFAULT_GOOGLE_SHEET_ID?.trim() ||
+      '';
+    const googleDocBrainId =
+      workspace.googleDocBrainId?.trim() ||
+      process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
+      '';
+
+    if (!googleSheetId || !googleDocBrainId) {
+      throw new AppError(
+        `[${workspace.name}] Google Sheet ID and Google Doc Brain ID must be configured before syncing.`,
+        400,
+        'VALIDATION_ERROR',
+      );
     }
 
-    await updateSheetRow(googleSheetId, row.rowIndex, { status: 'Processing' });
+    const targetChannels = await resolveWorkspaceChannelsForSync(workspace, options);
+    const validChannels = targetChannels.filter((c) => Boolean(getDecryptedChannelToken(c)));
+    if (validChannels.length === 0) {
+      throw new AppError(
+        `[${workspace.name}] No connected SocialChannel with a valid access token is enabled for syncing.`,
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
 
-    let generated: GeneratedContentOutput | null = null;
-    const remoteIds: string[] = [];
-    let rowAllSucceeded = true;
+    const storiesPublished = await processQueuedStoriesForWorkspace(
+      workspace,
+      googleSheetId,
+    );
 
-    for (const channel of supportedChannels) {
-      summary.processed += 1;
-      const channelId = channel._id.toString();
-      const accessToken = getDecryptedChannelToken(channel);
-      const adapter = getSocialChannelAdapter(channel.platform);
+    const pendingRows = await getUpcomingPendingRows(googleSheetId, 24);
+    const summary: SyncSummary = {
+      processed: 0,
+      scheduledOrPublished: 0,
+      failed: 0,
+      storiesPublished,
+      details: [],
+    };
 
-      await PostLog.findOneAndUpdate(
-        { workspaceId, channelId, postId },
-        {
-          $set: {
-            tenantId: workspace.tenantId || '',
-            userId: workspace.userId,
-            platform: channel.platform,
-            fbPageId: channel.externalAccountId,
-            sheetRowIndex: row.rowIndex,
-            postType: row.postType,
-            topic: row.postTopic,
-            scheduledTime,
-            status: 'Processing',
-            errorLogs: '',
-          },
-          $setOnInsert: { workspaceId, channelId, postId },
-        },
-        { returnDocument: 'after', upsert: true },
+    if (pendingRows.length === 0) {
+      return summary;
+    }
+
+    const brain = await getAiBrain(googleDocBrainId, { tenantId: workspace.tenantId });
+
+    for (const row of pendingRows) {
+      const postId = row.postId || `ROW-${row.rowIndex}`;
+      const scheduledTime = row.scheduledTime || new Date();
+
+      const supportedChannels = validChannels.filter((ch) =>
+        getSocialChannelAdapter(ch.platform).supportedPostTypes.has(row.postType),
       );
 
-      try {
-        if (workspace.tenantId) {
-          await reservePostQuota(workspace.tenantId);
-        }
-
-        if (!generated) {
-          generated = await generateContentForPost({
-            postType: row.postType,
-            topic: row.postTopic,
-            brainContent: brain.content,
-          });
-        }
-
-        const published = await adapter.publishPost(
-          {
-            id: channelId,
-            platform: channel.platform,
-            externalAccountId: channel.externalAccountId,
-            displayName: channel.displayName,
-          },
-          accessToken,
-          {
-            postType: row.postType,
-            topic: row.postTopic,
-            caption: generated.caption,
-            mediaPath: generated.mediaPath,
-            mediaUrl: generated.mediaUrl,
-            mediaUrls: generated.mediaUrls,
-            scheduledTime,
-          },
-        );
-
-        await PostLog.findOneAndUpdate(
-          { workspaceId, channelId, postId },
-          {
-            $set: {
-              generatedContent: generated.caption,
-              mediaPath: generated.mediaPath || generated.mediaUrl,
-              fbPostId: published.remotePostId,
-              status: published.finalStatus,
-              errorLogs: '',
-            },
-          },
-        );
-
-        remoteIds.push(`${channel.platform}:${published.remotePostId}`);
-        summary.scheduledOrPublished += 1;
-        summary.details.push({
-          postId,
-          channelId,
-          platform: channel.platform,
-          status: published.finalStatus,
-          fbPostId: published.remotePostId,
-        });
-      } catch (err) {
-        rowAllSucceeded = false;
-        await markChannelTokenExpiredIfAuthError(channelId, err);
-        const errorMessage = err instanceof Error ? err.message : String(err);
-
-        await PostLog.findOneAndUpdate(
-          { workspaceId, channelId, postId },
-          {
-            $set: {
-              status: 'Failed',
-              errorLogs: errorMessage,
-            },
-          },
-        );
-
+      if (supportedChannels.length === 0) {
+        summary.processed += 1;
         summary.failed += 1;
         summary.details.push({
           postId,
-          channelId,
-          platform: channel.platform,
           status: 'Failed',
-          error: errorMessage,
+          error: `None of the connected channels support post type "${row.postType}".`,
         });
+        await updateSheetRow(googleSheetId, row.rowIndex, { status: 'Failed' });
+        continue;
       }
+
+      await updateSheetRow(googleSheetId, row.rowIndex, { status: 'Processing' });
+
+      let generated: GeneratedContentOutput | null = null;
+      const remoteIds: string[] = [];
+      let rowAllSucceeded = true;
+
+      for (const channel of supportedChannels) {
+        summary.processed += 1;
+        const channelId = channel._id.toString();
+        const accessToken = getDecryptedChannelToken(channel);
+        const adapter = getSocialChannelAdapter(channel.platform);
+
+        await PostLog.findOneAndUpdate(
+          { workspaceId, channelId, postId },
+          {
+            $set: {
+              tenantId: workspace.tenantId || '',
+              userId: workspace.userId,
+              platform: channel.platform,
+              fbPageId: channel.externalAccountId,
+              sheetRowIndex: row.rowIndex,
+              postType: row.postType,
+              topic: row.postTopic,
+              scheduledTime,
+              status: 'Processing',
+              errorLogs: '',
+            },
+            $setOnInsert: { workspaceId, channelId, postId },
+          },
+          { returnDocument: 'after', upsert: true },
+        );
+
+        try {
+          if (workspace.tenantId) {
+            await reservePostQuota(workspace.tenantId);
+          }
+
+          if (!generated) {
+            generated = await generateContentForPost({
+              postType: row.postType,
+              topic: row.postTopic,
+              brainContent: brain.content,
+            });
+          }
+
+          const published = await adapter.publishPost(
+            {
+              id: channelId,
+              platform: channel.platform,
+              externalAccountId: channel.externalAccountId,
+              displayName: channel.displayName,
+            },
+            accessToken,
+            {
+              postType: row.postType,
+              topic: row.postTopic,
+              caption: generated.caption,
+              mediaPath: generated.mediaPath,
+              mediaUrl: generated.mediaUrl,
+              mediaUrls: generated.mediaUrls,
+              scheduledTime,
+            },
+          );
+
+          await PostLog.findOneAndUpdate(
+            { workspaceId, channelId, postId },
+            {
+              $set: {
+                generatedContent: generated.caption,
+                mediaPath: generated.mediaPath || generated.mediaUrl,
+                mediaUrl: generated.mediaUrl,
+                fbPostId: published.remotePostId,
+                status: published.finalStatus,
+                errorLogs: '',
+              },
+            },
+          );
+
+          remoteIds.push(`${channel.platform}:${published.remotePostId}`);
+          summary.scheduledOrPublished += 1;
+          summary.details.push({
+            postId,
+            channelId,
+            platform: channel.platform,
+            status: published.finalStatus,
+            fbPostId: published.remotePostId,
+          });
+        } catch (err) {
+          rowAllSucceeded = false;
+          await markChannelTokenExpiredIfAuthError(channelId, err);
+          const errorMessage = err instanceof Error ? err.message : String(err);
+
+          await PostLog.findOneAndUpdate(
+            { workspaceId, channelId, postId },
+            {
+              $set: {
+                status: 'Failed',
+                errorLogs: errorMessage,
+              },
+            },
+          );
+
+          summary.failed += 1;
+          summary.details.push({
+            postId,
+            channelId,
+            platform: channel.platform,
+            status: 'Failed',
+            error: errorMessage,
+          });
+        }
+      }
+
+      await updateSheetRow(googleSheetId, row.rowIndex, {
+        status: rowAllSucceeded && remoteIds.length > 0 ? 'Published' : 'Failed',
+        ...(generated
+          ? { generatedCaption: generated.caption, mediaUrl: generated.mediaUrl }
+          : {}),
+        ...(remoteIds.length > 0 ? { fbPostId: remoteIds.join(', ') } : {}),
+      });
     }
 
-    await updateSheetRow(googleSheetId, row.rowIndex, {
-      status: rowAllSucceeded && remoteIds.length > 0 ? 'Published' : 'Failed',
-      ...(generated ? { generatedCaption: generated.caption, mediaUrl: generated.mediaUrl } : {}),
-      ...(remoteIds.length > 0 ? { fbPostId: remoteIds.join(', ') } : {}),
-    });
+    return summary;
+  } finally {
+    await releaseDistributedLock(`lock:ws:sync:${workspaceId}`, lockOwner);
   }
-
-  return summary;
 }
 
 export async function triggerManualPostSync(params: {

@@ -3,9 +3,10 @@ import { SocialPlatform } from '../../channels/types.js';
 import { getAllowedOrigins } from '../../config/env.js';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import {
-  buildMetaOAuthAuthorizeUrl,
+  buildSocialOAuthAuthorizeUrl,
   connectChannel,
   disconnectChannel,
+  handleLinkedInOrXOAuthCallback,
   handleMetaOAuthCallback,
   listChannels,
   updateChannel,
@@ -85,16 +86,21 @@ export async function connectChannelHandler(req: Request, res: Response): Promis
 export async function startOAuthHandler(req: Request, res: Response): Promise<void> {
   try {
     const platform = parsePlatform(String(req.params.platform || ''));
-    if (platform !== 'facebook' && platform !== 'instagram') {
+    if (
+      platform !== 'facebook' &&
+      platform !== 'instagram' &&
+      platform !== 'linkedin' &&
+      platform !== 'x'
+    ) {
       throw new AppError(
-        `OAuth is currently enabled for facebook and instagram`,
+        'OAuth is currently enabled for facebook, instagram, linkedin, and x',
         400,
         'VALIDATION_ERROR',
       );
     }
     const workspaceId =
       typeof req.query.workspaceId === 'string' ? req.query.workspaceId : '';
-    const result = await buildMetaOAuthAuthorizeUrl({
+    const result = await buildSocialOAuthAuthorizeUrl({
       tenantId: req.tenant!.id,
       workspaceId,
       platform,
@@ -111,15 +117,28 @@ export async function oauthCallbackHandler(req: Request, res: Response): Promise
   const state = typeof req.query.state === 'string' ? req.query.state : '';
 
   try {
-    if ((platformParam !== 'facebook' && platformParam !== 'instagram') || !code || !state) {
+    if (!code || !state) {
       throw new AppError('Invalid OAuth callback parameters', 400, 'VALIDATION_ERROR');
     }
-    const result = await handleMetaOAuthCallback({
-      platform: platformParam,
-      code,
-      state,
-    });
-    res.redirect(result.redirectUrl);
+    if (platformParam === 'facebook' || platformParam === 'instagram') {
+      const result = await handleMetaOAuthCallback({
+        platform: platformParam,
+        code,
+        state,
+      });
+      res.redirect(result.redirectUrl);
+      return;
+    }
+    if (platformParam === 'linkedin' || platformParam === 'x') {
+      const result = await handleLinkedInOrXOAuthCallback({
+        platform: platformParam,
+        code,
+        state,
+      });
+      res.redirect(result.redirectUrl);
+      return;
+    }
+    throw new AppError('Unsupported OAuth callback platform', 400, 'VALIDATION_ERROR');
   } catch (err) {
     const frontendBase = getAllowedOrigins()[0] || 'http://localhost:3000';
     const msg = err instanceof Error ? err.message : 'OAuth failed';

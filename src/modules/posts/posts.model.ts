@@ -8,7 +8,13 @@ export type PostType =
   | 'Reel'
   | 'Story'
   | 'Long_Video';
-export type PostStatus = 'Pending' | 'Processing' | 'Scheduled' | 'Published' | 'Failed';
+export type PostStatus =
+  | 'Pending'
+  | 'QUEUED'
+  | 'Processing'
+  | 'Scheduled'
+  | 'Published'
+  | 'Failed';
 
 export interface IPostLog extends Document {
   tenantId: string;
@@ -23,10 +29,14 @@ export interface IPostLog extends Document {
   topic: string;
   generatedContent: string;
   mediaPath: string;
+  mediaUrl: string;
   scheduledTime: Date;
   fbPostId: string;
   status: PostStatus;
   errorLogs: string;
+  workerLockOwner: string;
+  workerLockUntil: Date | null;
+  attemptCount: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -44,7 +54,7 @@ const postLogSchema = new Schema<IPostLog>(
     },
     fbPageId: { type: String, default: '' },
     postId: { type: String, required: true, index: true },
-    sheetRowIndex: { type: Number, required: true },
+    sheetRowIndex: { type: Number, default: 0 },
     postType: {
       type: String,
       required: true,
@@ -53,16 +63,20 @@ const postLogSchema = new Schema<IPostLog>(
     topic: { type: String, required: true },
     generatedContent: { type: String, default: '' },
     mediaPath: { type: String, default: '' },
+    mediaUrl: { type: String, default: '' },
     scheduledTime: { type: Date, required: true, index: true },
     fbPostId: { type: String, default: '' },
     status: {
       type: String,
       required: true,
-      enum: ['Pending', 'Processing', 'Scheduled', 'Published', 'Failed'],
+      enum: ['Pending', 'QUEUED', 'Processing', 'Scheduled', 'Published', 'Failed'],
       default: 'Pending',
       index: true,
     },
     errorLogs: { type: String, default: '' },
+    workerLockOwner: { type: String, default: '' },
+    workerLockUntil: { type: Date, default: null },
+    attemptCount: { type: Number, default: 0 },
   },
   {
     timestamps: true,
@@ -72,6 +86,7 @@ const postLogSchema = new Schema<IPostLog>(
 
 postLogSchema.index({ workspaceId: 1, channelId: 1, postId: 1 }, { unique: true });
 postLogSchema.index({ tenantId: 1, scheduledTime: -1 });
+postLogSchema.index({ status: 1, scheduledTime: 1 });
 
 export const PostLog: Model<IPostLog> =
   (mongoose.models.PostLog as Model<IPostLog>) ||

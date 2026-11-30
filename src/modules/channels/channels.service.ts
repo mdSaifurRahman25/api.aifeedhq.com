@@ -433,6 +433,223 @@ export async function handleMetaOAuthCallback(params: {
 }
 
 /**
+ * Generates LinkedIn or X (PKCE) OAuth 2.0 authorization URL.
+ */
+export async function buildSocialOAuthAuthorizeUrl(params: {
+  tenantId: string;
+  workspaceId: string;
+  platform: 'facebook' | 'instagram' | 'linkedin' | 'x';
+}): Promise<{ authorizeUrl: string }> {
+  if (params.platform === 'facebook' || params.platform === 'instagram') {
+    return buildMetaOAuthAuthorizeUrl({
+      tenantId: params.tenantId,
+      workspaceId: params.workspaceId,
+      platform: params.platform,
+    });
+  }
+
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  const ws = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!ws) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  await assertChannelQuotaAvailable(params.tenantId, params.platform);
+
+  const backendBase = (
+    process.env.BACKEND_URL?.trim() ||
+    process.env.BETTER_AUTH_URL?.trim() ||
+    `http://localhost:${Number(process.env.PORT) || 5000}`
+  ).replace(/\/+$/, '');
+  const redirectUri = `${backendBase}/api/v1/channels/callback/${params.platform}`;
+
+  if (params.platform === 'linkedin') {
+    const clientId = process.env.LINKEDIN_CLIENT_ID?.trim() || '';
+    if (!clientId) {
+      throw new AppError(
+        'LINKEDIN_CLIENT_ID is not configured in backend/.env. Use direct token connection or configure LinkedIn OAuth.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const state = signOAuthState({
+      tenantId: params.tenantId,
+      workspaceId: params.workspaceId,
+      platform: 'linkedin',
+      exp: Date.now() + 15 * 60 * 1000,
+    });
+    const url = new URL('https://www.linkedin.com/oauth/v2/authorization');
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('client_id', clientId);
+    url.searchParams.set('redirect_uri', redirectUri);
+    url.searchParams.set(
+      'scope',
+      'openid profile email w_member_social w_organization_social r_organization_social',
+    );
+    url.searchParams.set('state', state);
+    return { authorizeUrl: url.toString() };
+  }
+
+  // X (Twitter) OAuth 2.0 PKCE
+  const xClientId = process.env.X_CLIENT_ID?.trim() || '';
+  if (!xClientId) {
+    throw new AppError(
+      'X_CLIENT_ID is not configured in backend/.env. Use direct token connection or configure X OAuth.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+  const codeVerifier = crypto.randomBytes(32).toString('base64url');
+  const codeChallenge = crypto
+    .createHash('sha256')
+    .update(codeVerifier)
+    .digest('base64url');
+  const state = signOAuthState({
+    tenantId: params.tenantId,
+    workspaceId: params.workspaceId,
+    platform: 'x',
+    codeVerifier,
+    exp: Date.now() + 15 * 60 * 1000,
+  });
+
+  const url = new URL('https://twitter.com/i/oauth2/authorize');
+  url.searchParams.set('response_type', 'code');
+  url.searchParams.set('client_id', xClientId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('scope', 'tweet.read tweet.write users.read dm.write offline.access');
+  url.searchParams.set('state', state);
+  url.searchParams.set('code_challenge', codeChallenge);
+  url.searchParams.set('code_challenge_method', 'S256');
+  return { authorizeUrl: url.toString() };
+}
+
+/**
+ * Handles OAuth callback for `linkedin` and `x` channels.
+ */
+export async function handleLinkedInOrXOAuthCallback(params: {
+  platform: 'linkedin' | 'x';
+  code: string;
+  state: string;
+}): Promise<{ redirectUrl: string }> {
+  const parsed = verifyOAuthState<{
+    tenantId: string;
+    workspaceId: string;
+    platform: 'linkedin' | 'x';
+    codeVerifier?: string;
+  }>(params.state);
+
+  const backendBase = (
+    process.env.BACKEND_URL?.trim() ||
+    process.env.BETTER_AUTH_URL?.trim() ||
+    `http://localhost:${Number(process.env.PORT) || 5000}`
+  ).replace(/\/+$/, '');
+  const redirectUri = `${backendBase}/api/v1/channels/callback/${params.platform}`;
+  const frontendBase = getAllowedOrigins()[0] || 'http://localhost:3000';
+
+  if (params.platform === 'linkedin') {
+    const clientId = process.env.LINKEDIN_CLIENT_ID?.trim() || '';
+    const clientSecret = process.env.LINKEDIN_CLIENT_SECRET?.trim() || '';
+    if (!clientId || !clientSecret) {
+      throw new AppError('LinkedIn OAuth credentials not configured', 400, 'VALIDATION_ERROR');
+    }
+
+    const tokenRes = await fetch('https://www.linkedin.com/oauth/v2/accessToken', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: params.code,
+        redirect_uri: redirectUri,
+        client_id: clientId,
+        client_secret: clientSecret,
+      }),
+    });
+    const tokenJson = (await tokenRes.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+    };
+    if (!tokenRes.ok || !tokenJson.access_token) {
+      throw new AppError('LinkedIn OAuth token exchange failed', 502, 'UPSTREAM_PROVIDER_ERROR');
+    }
+
+    const userRes = await fetch('https://api.linkedin.com/v2/userinfo', {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    });
+    const userJson = (await userRes.json()) as { sub?: string; name?: string };
+    const authorUrn = userJson.sub ? `urn:li:person:${userJson.sub}` : 'urn:li:person:me';
+
+    await connectChannel({
+      tenantId: parsed.tenantId,
+      workspaceId: parsed.workspaceId,
+      platform: 'linkedin',
+      externalAccountId: authorUrn,
+      displayName: userJson.name || 'LinkedIn Profile',
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token,
+    });
+
+    return { redirectUrl: `${frontendBase}/dashboard?oauth=linkedin&connected=1` };
+  }
+
+  // X (Twitter) OAuth 2.0 PKCE exchange
+  const xClientId = process.env.X_CLIENT_ID?.trim() || '';
+  const xClientSecret = process.env.X_CLIENT_SECRET?.trim() || '';
+  if (!xClientId) {
+    throw new AppError('X_CLIENT_ID not configured', 400, 'VALIDATION_ERROR');
+  }
+  const basicAuth = xClientSecret
+    ? `Basic ${Buffer.from(`${xClientId}:${xClientSecret}`).toString('base64')}`
+    : '';
+  const tokenRes = await fetch('https://api.twitter.com/2/oauth2/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      ...(basicAuth ? { Authorization: basicAuth } : {}),
+    },
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      code: params.code,
+      redirect_uri: redirectUri,
+      client_id: xClientId,
+      code_verifier: parsed.codeVerifier || '',
+    }),
+  });
+  const tokenJson = (await tokenRes.json()) as {
+    access_token?: string;
+    refresh_token?: string;
+  };
+  if (!tokenRes.ok || !tokenJson.access_token) {
+    throw new AppError('X OAuth token exchange failed', 502, 'UPSTREAM_PROVIDER_ERROR');
+  }
+
+  const meRes = await fetch('https://api.twitter.com/2/users/me', {
+    headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+  });
+  const meJson = (await meRes.json()) as {
+    data?: { id?: string; username?: string; name?: string };
+  };
+  const xUserId = meJson.data?.id || 'x-account';
+  await connectChannel({
+    tenantId: parsed.tenantId,
+    workspaceId: parsed.workspaceId,
+    platform: 'x',
+    externalAccountId: xUserId,
+    displayName: meJson.data?.username
+      ? `@${meJson.data.username}`
+      : meJson.data?.name || xUserId,
+    accessToken: tokenJson.access_token,
+    refreshToken: tokenJson.refresh_token,
+  });
+
+  return { redirectUrl: `${frontendBase}/dashboard?oauth=x&connected=1` };
+}
+
+/**
  * Keeps legacy `WorkspaceConfig.fbPageId` synced into `SocialChannel(platform: 'facebook')`.
  */
 export async function syncLegacyFacebookChannelFromWorkspace(

@@ -175,6 +175,13 @@ export async function claimDistributedKeyOnce(
   return true;
 }
 
+/**
+ * Exposes active Redis client (or null when running with in-memory fallback).
+ */
+export function getRedisClient(): RedisClientType | null {
+  return isRedisConnected() ? redisClient : null;
+}
+
 export async function consumeRateLimit(
   key: string,
   limit: number,
