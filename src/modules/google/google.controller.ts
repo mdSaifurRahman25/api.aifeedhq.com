@@ -22,7 +22,7 @@ export async function getBrainHandler(req: Request, res: Response): Promise<void
       req.tenant!.id,
       extractWorkspaceId(req),
     );
-    const brain = await getAiBrain(googleDocBrainId);
+    const brain = await getAiBrain(googleDocBrainId, { tenantId: req.tenant!.id });
     sendApiSuccess(req, res, serializeBrainResponse(brain));
   } catch (err) {
     sendControllerError(res, err, 'Failed to fetch Google Doc AI Brain');
@@ -35,8 +35,11 @@ export async function refreshBrainHandler(req: Request, res: Response): Promise<
       req.tenant!.id,
       extractWorkspaceId(req),
     );
-    invalidateBrainCache(googleDocBrainId);
-    const brain = await getAiBrain(googleDocBrainId, { forceRefresh: true });
+    await invalidateBrainCache(googleDocBrainId, req.tenant!.id);
+    const brain = await getAiBrain(googleDocBrainId, {
+      forceRefresh: true,
+      tenantId: req.tenant!.id,
+    });
     sendApiSuccess(req, res, serializeBrainResponse(brain, true));
   } catch (err) {
     sendControllerError(res, err, 'Failed to refresh Google Doc AI Brain');

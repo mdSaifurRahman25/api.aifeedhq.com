@@ -1,21 +1,26 @@
 import { docs_v1 } from 'googleapis';
+import { cacheDel, cacheGetJson, cacheSetJson } from '../../config/redis.js';
 import { getDocsClient, GoogleConfigError } from './googleAuth.service.js';
 
-const BRAIN_CACHE_TTL_MS = 5 * 60 * 1000;
+const BRAIN_CACHE_TTL_SECONDS = 5 * 60;
+const BRAIN_CACHE_TTL_MS = BRAIN_CACHE_TTL_SECONDS * 1000;
 
 export interface CachedBrain {
   documentId: string;
   title: string;
   content: string;
-  fetchedAt: Date;
-  expiresAt: Date;
+  fetchedAt: string;
+  expiresAt: string;
 }
 
 export interface BrainResult extends CachedBrain {
   cached: boolean;
 }
 
-const brainCache = new Map<string, CachedBrain>();
+function brainCacheKey(documentId: string, tenantId?: string): string {
+  const scope = tenantId?.trim() || 'global';
+  return `brain:${scope}:${documentId.trim()}`;
+}
 
 function extractParagraphText(paragraph: docs_v1.Schema$Paragraph): string {
   const parts: string[] = [];
@@ -66,25 +71,28 @@ function extractStructuralElements(elements: docs_v1.Schema$StructuralElement[] 
 }
 
 /**
- * Fetches the live "AI Brain" instructions from Google Docs API v1 with a 5-minute cache.
+ * Fetches the live "AI Brain" instructions from Google Docs API v1 with a 5-minute tenant-scoped Redis cache.
  */
 export async function getAiBrain(
   documentId: string,
-  options: { forceRefresh?: boolean } = {},
+  options: { forceRefresh?: boolean; tenantId?: string } = {},
 ): Promise<BrainResult> {
   const docId = documentId.trim();
   if (!docId) {
     throw new GoogleConfigError('Google Doc Brain ID is not configured.', 400);
   }
 
+  const key = brainCacheKey(docId, options.tenantId);
   const now = Date.now();
-  const existing = brainCache.get(docId);
 
-  if (!options.forceRefresh && existing && existing.expiresAt.getTime() > now) {
-    return {
-      ...existing,
-      cached: true,
-    };
+  if (!options.forceRefresh) {
+    const existing = await cacheGetJson<CachedBrain>(key);
+    if (existing && new Date(existing.expiresAt).getTime() > now) {
+      return {
+        ...existing,
+        cached: true,
+      };
+    }
   }
 
   const docs = getDocsClient();
@@ -93,8 +101,8 @@ export async function getAiBrain(
 
   const lines = extractStructuralElements(doc.body?.content);
   const content = lines.join('\n').trim();
-  const fetchedAt = new Date(now);
-  const expiresAt = new Date(now + BRAIN_CACHE_TTL_MS);
+  const fetchedAt = new Date(now).toISOString();
+  const expiresAt = new Date(now + BRAIN_CACHE_TTL_MS).toISOString();
 
   const record: CachedBrain = {
     documentId: docId,
@@ -104,7 +112,7 @@ export async function getAiBrain(
     expiresAt,
   };
 
-  brainCache.set(docId, record);
+  await cacheSetJson(key, record, BRAIN_CACHE_TTL_SECONDS);
 
   return {
     ...record,
@@ -113,12 +121,12 @@ export async function getAiBrain(
 }
 
 /**
- * Clears cached Google Doc AI Brain content for one document or all cached documents.
+ * Clears cached Google Doc AI Brain content for a tenant document.
  */
-export function invalidateBrainCache(documentId?: string): void {
-  if (documentId) {
-    brainCache.delete(documentId.trim());
-    return;
-  }
-  brainCache.clear();
+export async function invalidateBrainCache(
+  documentId: string,
+  tenantId?: string,
+): Promise<void> {
+  if (!documentId.trim()) return;
+  await cacheDel(brainCacheKey(documentId, tenantId));
 }

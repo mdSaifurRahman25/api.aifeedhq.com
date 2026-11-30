@@ -4,9 +4,11 @@ import cors from 'cors';
 import express, { Express, Request, Response } from 'express';
 import { isDbConnected } from './config/db.js';
 import { getAllowedOrigins } from './config/env.js';
+import { isRedisConnected } from './config/redis.js';
 import { auth } from './core/auth.js';
 import { adminRouter } from './modules/admin/admin.routes.js';
 import { authRouter } from './modules/auth/auth.routes.js';
+import { billingRouter } from './modules/billing/billing.routes.js';
 import { contentRouter } from './modules/content/content.routes.js';
 import { googleRouter } from './modules/google/google.routes.js';
 import { interactionLogsRouter } from './modules/interactions/interactions.routes.js';
@@ -61,6 +63,7 @@ export function createApp(): Express {
     res.json({
       ok: true,
       db: isDbConnected() ? 'connected' : 'disconnected',
+      redis: isRedisConnected() ? 'connected' : 'fallback',
     });
   });
 
@@ -74,6 +77,7 @@ export function createApp(): Express {
   app.use('/api/v1/logs', postLogsRouter);
   app.use('/api/v1/logs', interactionLogsRouter);
   app.use('/api/v1/webhooks', webhooksRouter);
+  app.use('/api/v1/billing', billingRouter);
   app.use('/api/v1/admin', adminRouter);
 
   // Backward-compatible /api/* mounts (tenant-isolated with legacy JSON payloads)

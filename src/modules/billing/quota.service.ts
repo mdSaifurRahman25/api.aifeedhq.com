@@ -1,0 +1,328 @@
+import { AppError } from '../../core/errors.js';
+import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
+import {
+  IPlan,
+  ISubscription,
+  IUsageLedger,
+  Plan,
+  PlanCode,
+  Subscription,
+  UsageLedger,
+} from './billing.model.js';
+
+export interface DefaultPlanSeed {
+  code: PlanCode;
+  name: string;
+  description: string;
+  priceBdt: number;
+  priceUsd: number;
+  monthlyPostLimit: number;
+  monthlyReplyLimit: number;
+  maxWorkspaces: number;
+  maxChannels: number;
+  allowedPlatforms: string[];
+}
+
+export const DEFAULT_PLANS: DefaultPlanSeed[] = [
+  {
+    code: 'free',
+    name: 'Free Starter',
+    description: 'Try autonomous AI scheduling & replies on 1 workspace.',
+    priceBdt: 0,
+    priceUsd: 0,
+    monthlyPostLimit: 10,
+    monthlyReplyLimit: 30,
+    maxWorkspaces: 1,
+    maxChannels: 2,
+    allowedPlatforms: ['facebook'],
+  },
+  {
+    code: 'starter',
+    name: 'Starter',
+    description: 'Consistent daily publishing for growing brands.',
+    priceBdt: 1490,
+    priceUsd: 15,
+    monthlyPostLimit: 60,
+    monthlyReplyLimit: 300,
+    maxWorkspaces: 3,
+    maxChannels: 6,
+    allowedPlatforms: ['facebook', 'instagram'],
+  },
+  {
+    code: 'growth',
+    name: 'Growth',
+    description: 'Multi-channel automation with higher AI & video quotas.',
+    priceBdt: 3990,
+    priceUsd: 39,
+    monthlyPostLimit: 250,
+    monthlyReplyLimit: 1500,
+    maxWorkspaces: 10,
+    maxChannels: 20,
+    allowedPlatforms: ['facebook', 'instagram', 'linkedin', 'x'],
+  },
+  {
+    code: 'agency',
+    name: 'Agency',
+    description: 'High-volume multi-brand automation across all 6 channels.',
+    priceBdt: 9990,
+    priceUsd: 99,
+    monthlyPostLimit: 1000,
+    monthlyReplyLimit: 10000,
+    maxWorkspaces: 50,
+    maxChannels: 100,
+    allowedPlatforms: [
+      'facebook',
+      'instagram',
+      'linkedin',
+      'pinterest',
+      'x',
+      'tiktok',
+    ],
+  },
+];
+
+let plansSeeded = false;
+
+/**
+ * Ensures the 4 canonical SaaS plans exist in MongoDB (idempotent).
+ */
+export async function ensureDefaultPlans(): Promise<void> {
+  if (plansSeeded) {
+    const count = await Plan.countDocuments({});
+    if (count >= DEFAULT_PLANS.length) return;
+  }
+
+  for (const seed of DEFAULT_PLANS) {
+    await Plan.findOneAndUpdate(
+      { code: seed.code },
+      { $setOnInsert: { ...seed, isActive: true } },
+      { upsert: true, returnDocument: 'after' },
+    );
+  }
+  plansSeeded = true;
+}
+
+export function getCurrentPeriodKey(date = new Date()): string {
+  const year = date.getUTCFullYear();
+  const month = String(date.getUTCMonth() + 1).padStart(2, '0');
+  return `${year}-${month}`;
+}
+
+function getMonthBounds(date = new Date()): { start: Date; end: Date } {
+  const start = new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1, 0, 0, 0));
+  const end = new Date(
+    Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1, 0, 0, 0),
+  );
+  return { start, end };
+}
+
+const GRACE_PERIOD_MS = 3 * 24 * 60 * 60 * 1000;
+
+/**
+ * Ensures a tenant has an active `Subscription` (default `free`) and current-month `UsageLedger`.
+ * Also enforces 3-day grace period expiration back to `free` quotas.
+ */
+export async function ensureTenantBillingState(tenantId: string): Promise<{
+  plan: IPlan;
+  subscription: ISubscription;
+  ledger: IUsageLedger;
+}> {
+  await ensureDefaultPlans();
+
+  const { start, end } = getMonthBounds();
+  let subscription = await Subscription.findOneAndUpdate(
+    { tenantId },
+    {
+      $setOnInsert: {
+        tenantId,
+        planCode: 'free',
+        status: 'free',
+        provider: 'none',
+        currentPeriodStart: start,
+        currentPeriodEnd: end,
+      },
+    },
+    { upsert: true, returnDocument: 'after' },
+  );
+
+  // Grace-period enforcement for expired paid terms
+  const nowMs = Date.now();
+  if (
+    subscription.planCode !== 'free' &&
+    subscription.currentPeriodEnd &&
+    nowMs > subscription.currentPeriodEnd.getTime() + GRACE_PERIOD_MS &&
+    (subscription.status === 'past_due' ||
+      subscription.status === 'cancelled' ||
+      (subscription.provider === 'eps' && subscription.status === 'active'))
+  ) {
+    subscription.planCode = 'free';
+    subscription.status = 'expired';
+    await subscription.save();
+  }
+
+  const effectivePlanCode: PlanCode =
+    subscription.status === 'active' || subscription.status === 'past_due'
+      ? subscription.planCode
+      : 'free';
+
+  const plan =
+    (await Plan.findOne({ code: effectivePlanCode })) ||
+    (await Plan.findOne({ code: 'free' }));
+
+  if (!plan) {
+    throw new AppError('Billing plans are not initialized', 500, 'INTERNAL_ERROR');
+  }
+
+  const periodKey = getCurrentPeriodKey();
+  const ledger = await UsageLedger.findOneAndUpdate(
+    { tenantId, periodKey },
+    {
+      $setOnInsert: {
+        tenantId,
+        periodKey,
+        postLimit: plan.monthlyPostLimit,
+        postsUsed: 0,
+        replyLimit: plan.monthlyReplyLimit,
+        repliesUsed: 0,
+      },
+    },
+    { upsert: true, returnDocument: 'after' },
+  );
+
+  return { plan, subscription, ledger };
+}
+
+/**
+ * Atomically reserves 1 post generation/publish unit before calling paid AI/FFmpeg actions.
+ * Throws HTTP 402 `QUOTA_EXCEEDED` if the monthly limit is reached.
+ */
+export async function reservePostQuota(tenantId: string): Promise<IUsageLedger> {
+  if (!tenantId) {
+    throw new AppError('Organization context required for quota check', 403, 'FORBIDDEN');
+  }
+
+  const { ledger } = await ensureTenantBillingState(tenantId);
+  const periodKey = getCurrentPeriodKey();
+
+  const updated = await UsageLedger.findOneAndUpdate(
+    {
+      tenantId,
+      periodKey,
+      $expr: { $lt: ['$postsUsed', '$postLimit'] },
+    },
+    { $inc: { postsUsed: 1 } },
+    { returnDocument: 'after' },
+  );
+
+  if (!updated) {
+    throw new AppError(
+      `Monthly post limit (${ledger.postsUsed}/${ledger.postLimit}) reached. Upgrade your plan to continue.`,
+      402,
+      'QUOTA_EXCEEDED',
+      {
+        limit: ledger.postLimit,
+        used: ledger.postsUsed,
+        resource: 'posts',
+      },
+    );
+  }
+
+  return updated;
+}
+
+/**
+ * Releases 1 reserved post quota unit if generation fails before consuming paid generation/publishing.
+ */
+export async function releasePostQuota(tenantId: string): Promise<void> {
+  if (!tenantId) return;
+  const periodKey = getCurrentPeriodKey();
+  await UsageLedger.findOneAndUpdate(
+    { tenantId, periodKey, postsUsed: { $gt: 0 } },
+    { $inc: { postsUsed: -1 } },
+  );
+}
+
+/**
+ * Atomically reserves 1 comment/DM auto-reply unit before calling LLM auto-reply.
+ * Returns `{ reserved: false }` when exhausted so callers can still log safely without throwing.
+ */
+export async function reserveReplyQuota(
+  tenantId: string,
+): Promise<{ reserved: boolean; ledger: IUsageLedger }> {
+  const { ledger } = await ensureTenantBillingState(tenantId);
+  const periodKey = getCurrentPeriodKey();
+
+  const updated = await UsageLedger.findOneAndUpdate(
+    {
+      tenantId,
+      periodKey,
+      $expr: { $lt: ['$repliesUsed', '$replyLimit'] },
+    },
+    { $inc: { repliesUsed: 1 } },
+    { returnDocument: 'after' },
+  );
+
+  if (!updated) {
+    return { reserved: false, ledger };
+  }
+  return { reserved: true, ledger: updated };
+}
+
+/**
+ * Ensures the tenant has not exceeded its plan's `maxWorkspaces` allowance.
+ */
+export async function assertWorkspaceQuotaAvailable(tenantId: string): Promise<void> {
+  const { plan } = await ensureTenantBillingState(tenantId);
+  const currentCount = await WorkspaceConfig.countDocuments({ tenantId });
+  if (currentCount >= plan.maxWorkspaces) {
+    throw new AppError(
+      `Workspace limit (${currentCount}/${plan.maxWorkspaces}) reached on ${plan.name} plan. Upgrade to add more workspaces.`,
+      402,
+      'QUOTA_EXCEEDED',
+      {
+        limit: plan.maxWorkspaces,
+        used: currentCount,
+        resource: 'workspaces',
+      },
+    );
+  }
+}
+
+/**
+ * Allows `SUPER_ADMIN` to grant promotional quota overrides on the current month's ledger.
+ */
+export async function overrideTenantQuota(params: {
+  tenantId: string;
+  postLimit?: number;
+  replyLimit?: number;
+}): Promise<IUsageLedger> {
+  await ensureTenantBillingState(params.tenantId);
+  const periodKey = getCurrentPeriodKey();
+
+  const setFields: Record<string, number> = {};
+  if (typeof params.postLimit === 'number' && params.postLimit >= 0) {
+    setFields.postLimit = Math.floor(params.postLimit);
+  }
+  if (typeof params.replyLimit === 'number' && params.replyLimit >= 0) {
+    setFields.replyLimit = Math.floor(params.replyLimit);
+  }
+
+  if (Object.keys(setFields).length === 0) {
+    throw new AppError(
+      'Provide postLimit and/or replyLimit to override quota',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const updated = await UsageLedger.findOneAndUpdate(
+    { tenantId: params.tenantId, periodKey },
+    { $set: setFields },
+    { returnDocument: 'after' },
+  );
+
+  if (!updated) {
+    throw new AppError('Usage ledger not found', 404, 'NOT_FOUND');
+  }
+  return updated;
+}

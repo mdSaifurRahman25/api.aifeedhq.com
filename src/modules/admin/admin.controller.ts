@@ -7,6 +7,7 @@ import {
   listAuditLogs,
   listPlatformUsers,
   listTenantsForAdmin,
+  overrideTenantQuotaForAdmin,
   retryFailedPostLog,
   updateTenantStatus,
   updateUserPlatformRole,
@@ -114,5 +115,26 @@ export async function updatePlatformUserRoleHandler(
     sendApiSuccess(req, res, { user });
   } catch (err) {
     sendControllerError(res, err, 'Failed to update user platform role');
+  }
+}
+
+export async function overrideTenantQuotaHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const tenantId = String(req.params.tenantId || '');
+    const body = (req.body || {}) as { postLimit?: number; replyLimit?: number };
+    const usage = await overrideTenantQuotaForAdmin({
+      tenantId,
+      postLimit: body.postLimit,
+      replyLimit: body.replyLimit,
+      actorUserId: req.auth!.user.id,
+      actorRole: req.auth!.user.platformRole,
+      ip: req.ip,
+    });
+    sendApiSuccess(req, res, { usage });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to override organization quota');
   }
 }

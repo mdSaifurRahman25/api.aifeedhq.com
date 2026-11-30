@@ -60,7 +60,7 @@ export async function resolveBrainContentForGeneration(params: {
     config?.googleDocBrainId?.trim() ||
     process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
     '';
-  const brain = await getAiBrain(docId);
+  const brain = await getAiBrain(docId, { tenantId: params.tenantId });
   return brain.content;
 }
 

@@ -6,6 +6,7 @@ import {
   listAdminTenantsHandler,
   listAuditLogsHandler,
   listPlatformUsersHandler,
+  overrideTenantQuotaHandler,
   retryPostJobHandler,
   updatePlatformUserRoleHandler,
   updateTenantStatusHandler,
@@ -41,4 +42,9 @@ adminRouter.patch(
   '/users/:userId/role',
   requirePlatformRole(['SUPER_ADMIN']),
   updatePlatformUserRoleHandler,
+);
+adminRouter.post(
+  '/tenants/:tenantId/quota-override',
+  requirePlatformRole(['SUPER_ADMIN']),
+  overrideTenantQuotaHandler,
 );

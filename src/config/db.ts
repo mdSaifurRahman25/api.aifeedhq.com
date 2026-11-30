@@ -86,6 +86,9 @@ async function migrateMultiPageIndexesAndBackfill(db: Db): Promise<void> {
       '../modules/tenants/tenants.service.js'
     );
     await backfillLegacyTenantRecords();
+
+    const { ensureDefaultPlans } = await import('../modules/billing/quota.service.js');
+    await ensureDefaultPlans();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     console.warn('[db] Multi-page/tenant migration warning:', msg);

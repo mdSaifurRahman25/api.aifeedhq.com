@@ -1,4 +1,5 @@
 import { decryptSecret } from '../../core/crypto.js';
+import { reserveReplyQuota } from '../billing/quota.service.js';
 import {
   generateCommentReply,
   generateInboxReply,
@@ -77,8 +78,29 @@ async function handleCommentEvent(
     return;
   }
 
+  if (workspace.tenantId) {
+    const quota = await reserveReplyQuota(workspace.tenantId);
+    if (!quota.reserved) {
+      await InteractionLog.create({
+        tenantId: workspace.tenantId,
+        userId: workspace.userId,
+        workspaceId: workspace._id.toString(),
+        fbPageId: workspace.fbPageId,
+        type: 'comment',
+        senderId: value.from?.id || 'unknown',
+        senderName: value.from?.name || '',
+        postId: value.post_id || '',
+        userText: value.message,
+        aiReplyText: '[QUOTA_EXCEEDED: Auto-reply skipped]',
+        fbReplyId: '',
+        timestamp: new Date(),
+      });
+      return;
+    }
+  }
+
   const [brain, postCaption] = await Promise.all([
-    getAiBrain(docId),
+    getAiBrain(docId, { tenantId: workspace.tenantId }),
     fetchPostCaption(value.post_id || '', accessToken),
   ]);
 
@@ -132,6 +154,27 @@ async function handleMessagingEvent(
     return;
   }
 
+  if (workspace.tenantId) {
+    const quota = await reserveReplyQuota(workspace.tenantId);
+    if (!quota.reserved) {
+      await InteractionLog.create({
+        tenantId: workspace.tenantId,
+        userId: workspace.userId,
+        workspaceId: workspace._id.toString(),
+        fbPageId: workspace.fbPageId,
+        type: 'message',
+        senderId,
+        senderName: '',
+        postId: '',
+        userText,
+        aiReplyText: '[QUOTA_EXCEEDED: Auto-reply skipped]',
+        fbReplyId: '',
+        timestamp: new Date(),
+      });
+      return;
+    }
+  }
+
   const existingConversation = await MessengerConversation.findOne({
     userId: workspace.userId,
     pageId: workspace.fbPageId,
@@ -143,7 +186,7 @@ async function handleMessagingEvent(
     content: turn.content,
   }));
 
-  const brain = await getAiBrain(docId);
+  const brain = await getAiBrain(docId, { tenantId: workspace.tenantId });
   const aiReply = await generateInboxReply({
     brainContent: brain.content,
     history,

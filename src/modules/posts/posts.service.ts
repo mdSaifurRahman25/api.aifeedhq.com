@@ -1,5 +1,6 @@
 import { decryptSecret } from '../../core/crypto.js';
 import { AppError } from '../../core/errors.js';
+import { reservePostQuota } from '../billing/quota.service.js';
 import { generateContentForPost } from '../content/content.service.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
@@ -136,7 +137,7 @@ export async function syncWorkspacePosts(
     return summary;
   }
 
-  const brain = await getAiBrain(googleDocBrainId);
+  const brain = await getAiBrain(googleDocBrainId, { tenantId: workspace.tenantId });
 
   for (const row of pendingRows) {
     summary.processed += 1;
@@ -165,6 +166,10 @@ export async function syncWorkspacePosts(
     await updateSheetRow(googleSheetId, row.rowIndex, { status: 'Processing' });
 
     try {
+      if (workspace.tenantId) {
+        await reservePostQuota(workspace.tenantId);
+      }
+
       const generated = await generateContentForPost({
         postType: row.postType,
         topic: row.postTopic,

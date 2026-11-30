@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { encryptSecret } from '../../core/crypto.js';
 import { AppError } from '../../core/errors.js';
+import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
 import { IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
 
 export interface WorkspaceInputBody {
@@ -106,6 +107,8 @@ export async function createWorkspace(
   userId: string,
   body: WorkspaceInputBody,
 ): Promise<IWorkspaceConfig> {
+  await assertWorkspaceQuotaAvailable(tenantId);
+
   const fbPageId = body.fbPageId?.trim() || '';
 
   if (fbPageId) {

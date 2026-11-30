@@ -9,6 +9,8 @@ import {
   PlatformUserRecord,
 } from '../../core/userLookup.js';
 import { PostLog } from '../posts/posts.model.js';
+import { overrideTenantQuota } from '../billing/quota.service.js';
+import { serializeUsageLedger } from '../billing/billing.view.js';
 import { Tenant, TenantMember, TenantStatus } from '../tenants/tenants.model.js';
 import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
@@ -292,4 +294,44 @@ export async function updateUserPlatformRole(params: {
     ...target,
     platformRole: params.platformRole,
   });
+}
+
+export async function overrideTenantQuotaForAdmin(params: {
+  tenantId: string;
+  postLimit?: number;
+  replyLimit?: number;
+  actorUserId: string;
+  actorRole: PlatformRole;
+  ip?: string;
+}) {
+  if (!mongoose.Types.ObjectId.isValid(params.tenantId)) {
+    throw new AppError('Invalid tenant ID', 400, 'VALIDATION_ERROR');
+  }
+  const tenant = await Tenant.findById(params.tenantId);
+  if (!tenant) {
+    throw new AppError('Organization not found', 404, 'NOT_FOUND');
+  }
+
+  const updatedLedger = await overrideTenantQuota({
+    tenantId: params.tenantId,
+    postLimit: params.postLimit,
+    replyLimit: params.replyLimit,
+  });
+
+  await recordAuditLog({
+    actorUserId: params.actorUserId,
+    actorRole: params.actorRole,
+    tenantId: params.tenantId,
+    action: 'TENANT_QUOTA_OVERRIDE',
+    targetType: 'UsageLedger',
+    targetId: updatedLedger._id.toString(),
+    metadata: {
+      postLimit: updatedLedger.postLimit,
+      replyLimit: updatedLedger.replyLimit,
+      periodKey: updatedLedger.periodKey,
+    },
+    ip: params.ip,
+  });
+
+  return serializeUsageLedger(updatedLedger);
 }

@@ -1,5 +1,7 @@
 import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
+import { releasePostQuota, reservePostQuota } from '../billing/quota.service.js';
+import { GoogleConfigError } from '../google/googleAuth.service.js';
 import { PostType } from '../posts/posts.model.js';
 import {
   generateContentForPost,
@@ -7,6 +9,7 @@ import {
   resolveBrainContentForGeneration,
 } from './content.service.js';
 import { serializeCapabilities, serializeGeneratedContent } from './content.view.js';
+import { AiConfigError } from './textGenerator.service.js';
 
 const VALID_TYPES = new Set<PostType>([
   'Text',
@@ -40,19 +43,29 @@ export async function generateContentHandler(req: Request, res: Response): Promi
       throw new AppError('topic is required', 400, 'VALIDATION_ERROR');
     }
 
-    const brainContent = await resolveBrainContentForGeneration({
-      tenantId: req.tenant!.id,
-      workspaceId: body.workspaceId,
-      brainText: body.brainText,
-    });
+    // Atomically reserve 1 post quota unit BEFORE running AI/FFmpeg generation
+    await reservePostQuota(req.tenant!.id);
 
-    const result = await generateContentForPost({
-      postType,
-      topic,
-      brainContent,
-    });
+    try {
+      const brainContent = await resolveBrainContentForGeneration({
+        tenantId: req.tenant!.id,
+        workspaceId: body.workspaceId,
+        brainText: body.brainText,
+      });
 
-    sendApiSuccess(req, res, serializeGeneratedContent(result));
+      const result = await generateContentForPost({
+        postType,
+        topic,
+        brainContent,
+      });
+
+      sendApiSuccess(req, res, serializeGeneratedContent(result));
+    } catch (genErr) {
+      if (genErr instanceof AiConfigError || genErr instanceof GoogleConfigError) {
+        await releasePostQuota(req.tenant!.id);
+      }
+      throw genErr;
+    }
   } catch (err) {
     sendControllerError(res, err, 'Content generation failed');
   }

@@ -9,8 +9,16 @@ import {
 
 export const googleRouter = Router();
 
-googleRouter.use(requireAuth, requireTenantContext);
-
-googleRouter.get('/brain', getBrainHandler);
-googleRouter.post('/brain/refresh', refreshBrainHandler);
-googleRouter.get('/sheets/preview', previewSheetsHandler);
+googleRouter.get('/brain', requireAuth, requireTenantContext, getBrainHandler);
+googleRouter.post(
+  '/brain/refresh',
+  requireAuth,
+  requireTenantContext,
+  refreshBrainHandler,
+);
+googleRouter.get(
+  '/sheets/preview',
+  requireAuth,
+  requireTenantContext,
+  previewSheetsHandler,
+);
