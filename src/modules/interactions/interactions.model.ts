@@ -1,4 +1,5 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
+import { SocialPlatform } from '../../channels/types.js';
 
 export type InteractionType = 'comment' | 'message';
 
@@ -6,6 +7,9 @@ export interface IInteractionLog extends Document {
   tenantId: string;
   userId: string;
   workspaceId: string;
+  channelId: string;
+  platform: SocialPlatform;
+  externalEventId: string;
   fbPageId: string;
   type: InteractionType;
   senderId: string;
@@ -22,6 +26,13 @@ const interactionLogSchema = new Schema<IInteractionLog>(
     tenantId: { type: String, default: '', index: true },
     userId: { type: String, required: true, index: true },
     workspaceId: { type: String, default: '', index: true },
+    channelId: { type: String, default: '', index: true },
+    platform: {
+      type: String,
+      default: 'facebook',
+      enum: ['facebook', 'instagram', 'linkedin', 'pinterest', 'x', 'tiktok'],
+    },
+    externalEventId: { type: String, default: '' },
     fbPageId: { type: String, default: '' },
     type: {
       type: String,
@@ -43,6 +54,13 @@ const interactionLogSchema = new Schema<IInteractionLog>(
 );
 
 interactionLogSchema.index({ tenantId: 1, timestamp: -1 });
+interactionLogSchema.index(
+  { platform: 1, externalEventId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: { externalEventId: { $gt: '' } },
+  },
+);
 
 export const InteractionLog: Model<IInteractionLog> =
   (mongoose.models.InteractionLog as Model<IInteractionLog>) ||

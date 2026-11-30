@@ -1,5 +1,13 @@
-import { decryptSecret } from '../../core/crypto.js';
+import { getSocialChannelAdapter } from '../../channels/registry.js';
+import { SocialPlatform } from '../../channels/types.js';
+import { claimDistributedKeyOnce } from '../../config/redis.js';
 import { reserveReplyQuota } from '../billing/quota.service.js';
+import { ISocialChannel, SocialChannel } from '../channels/channels.model.js';
+import {
+  getDecryptedChannelToken,
+  markChannelTokenExpiredIfAuthError,
+  syncLegacyFacebookChannelFromWorkspace,
+} from '../channels/channels.service.js';
 import {
   generateCommentReply,
   generateInboxReply,
@@ -7,11 +15,6 @@ import {
 import { getAiBrain } from '../google/brain.service.js';
 import { MessengerConversation } from '../interactions/conversation.model.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
-import {
-  fetchPostCaption,
-  replyToComment,
-  sendMessengerMessage,
-} from '../posts/metaPublisher.service.js';
 import { isTenantActive } from '../posts/posts.service.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 
@@ -22,12 +25,17 @@ export interface MetaWebhookPayload {
     changes?: Array<{
       field?: string;
       value?: {
+        // Facebook feed comment fields
         item?: string;
         verb?: string;
         comment_id?: string;
         post_id?: string;
         message?: string;
-        from?: { id?: string; name?: string };
+        from?: { id?: string; name?: string; username?: string };
+        // Instagram comments fields
+        id?: string;
+        text?: string;
+        media?: { id?: string };
       };
     }>;
     messaging?: Array<{
@@ -38,37 +46,82 @@ export interface MetaWebhookPayload {
   }>;
 }
 
-export async function verifyFacebookSubscribeToken(token: string): Promise<boolean> {
+export async function verifyMetaWebhookSubscribeToken(token: string): Promise<boolean> {
   const envVerifyToken = process.env.META_WEBHOOK_VERIFY_TOKEN?.trim();
   if (envVerifyToken && token === envVerifyToken) {
     return true;
   }
-  return Boolean(await WorkspaceConfig.exists({ webhookVerifyToken: token }));
+  const [matchesChannel, matchesWorkspace] = await Promise.all([
+    SocialChannel.exists({ webhookVerifyToken: token }),
+    WorkspaceConfig.exists({ webhookVerifyToken: token }),
+  ]);
+  return Boolean(matchesChannel || matchesWorkspace);
 }
 
-async function resolveWorkspaceByPageId(
-  pageId: string,
-): Promise<IWorkspaceConfig | null> {
-  if (!pageId) return null;
-  return WorkspaceConfig.findOne({ fbPageId: pageId });
+async function resolveChannelAndWorkspace(
+  platform: SocialPlatform,
+  externalAccountId: string,
+): Promise<{ channel: ISocialChannel; workspace: IWorkspaceConfig } | null> {
+  if (!externalAccountId) return null;
+
+  let channel: ISocialChannel | null = await SocialChannel.findOne({
+    platform,
+    externalAccountId,
+    status: { $ne: 'disconnected' },
+  });
+
+  if (!channel && platform === 'facebook') {
+    const legacyWs = await WorkspaceConfig.findOne({ fbPageId: externalAccountId });
+    if (legacyWs) {
+      channel = await syncLegacyFacebookChannelFromWorkspace(legacyWs);
+    }
+  }
+
+  if (!channel) return null;
+  const workspace = await WorkspaceConfig.findById(channel.workspaceId);
+  if (!workspace) return null;
+
+  return { channel, workspace };
 }
 
-async function handleCommentEvent(
-  workspace: IWorkspaceConfig,
-  value: NonNullable<
-    NonNullable<NonNullable<MetaWebhookPayload['entry']>[number]['changes']>[number]['value']
-  >,
-): Promise<void> {
-  if (!workspace.autoCommentReplyEnabled) return;
-  if (value.item !== 'comment' || value.verb !== 'add') return;
-  if (!value.comment_id || !value.message) return;
+async function claimWebhookEventOnce(
+  platform: SocialPlatform,
+  externalEventId: string,
+): Promise<boolean> {
+  if (!externalEventId) return true;
+  const cacheKey = `webhook:seen:${platform}:${externalEventId}`;
+  const claimedInMemoryOrRedis = await claimDistributedKeyOnce(cacheKey, 3600);
+  if (!claimedInMemoryOrRedis) {
+    return false;
+  }
+  const seenInDb = await InteractionLog.exists({ platform, externalEventId });
+  return !seenInDb;
+}
 
-  // Prevent infinite auto-reply loops by ignoring comments authored by the connected Page.
-  if (value.from?.id && value.from.id === workspace.fbPageId) {
+async function handleNormalizedCommentEvent(params: {
+  channel: ISocialChannel;
+  workspace: IWorkspaceConfig;
+  commentId: string;
+  postId: string;
+  commentText: string;
+  senderId: string;
+  senderName: string;
+}): Promise<void> {
+  const { channel, workspace } = params;
+  if (!channel.autoCommentReplyEnabled) return;
+  if (!params.commentId || !params.commentText) return;
+
+  // Mandatory loop protection BEFORE touching Redis/AI/quota
+  if (params.senderId && params.senderId === channel.externalAccountId) {
     return;
   }
 
-  const accessToken = decryptSecret(workspace.fbPageAccessToken);
+  const isFresh = await claimWebhookEventOnce(channel.platform, params.commentId);
+  if (!isFresh) {
+    return;
+  }
+
+  const accessToken = getDecryptedChannelToken(channel);
   const docId =
     workspace.googleDocBrainId?.trim() ||
     process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
@@ -78,19 +131,22 @@ async function handleCommentEvent(
     return;
   }
 
-  if (workspace.tenantId) {
-    const quota = await reserveReplyQuota(workspace.tenantId);
+  if (channel.tenantId) {
+    const quota = await reserveReplyQuota(channel.tenantId);
     if (!quota.reserved) {
       await InteractionLog.create({
-        tenantId: workspace.tenantId,
+        tenantId: channel.tenantId,
         userId: workspace.userId,
         workspaceId: workspace._id.toString(),
-        fbPageId: workspace.fbPageId,
+        channelId: channel._id.toString(),
+        platform: channel.platform,
+        externalEventId: params.commentId,
+        fbPageId: channel.externalAccountId,
         type: 'comment',
-        senderId: value.from?.id || 'unknown',
-        senderName: value.from?.name || '',
-        postId: value.post_id || '',
-        userText: value.message,
+        senderId: params.senderId || 'unknown',
+        senderName: params.senderName,
+        postId: params.postId,
+        userText: params.commentText,
         aiReplyText: '[QUOTA_EXCEEDED: Auto-reply skipped]',
         fbReplyId: '',
         timestamp: new Date(),
@@ -99,52 +155,80 @@ async function handleCommentEvent(
     }
   }
 
+  const adapter = getSocialChannelAdapter(channel.platform);
   const [brain, postCaption] = await Promise.all([
-    getAiBrain(docId, { tenantId: workspace.tenantId }),
-    fetchPostCaption(value.post_id || '', accessToken),
+    getAiBrain(docId, { tenantId: channel.tenantId }),
+    adapter.fetchPostCaption(params.postId, accessToken),
   ]);
 
   const aiReply = await generateCommentReply({
     brainContent: brain.content,
     postCaption,
-    commentText: value.message,
-    commenterName: value.from?.name,
+    commentText: params.commentText,
+    commenterName: params.senderName,
   });
 
-  const fbReplyId = await replyToComment(value.comment_id, aiReply, accessToken);
+  let remoteReplyId = '';
+  try {
+    remoteReplyId = await adapter.replyToComment(
+      {
+        id: channel._id.toString(),
+        platform: channel.platform,
+        externalAccountId: channel.externalAccountId,
+        displayName: channel.displayName,
+      },
+      accessToken,
+      params.commentId,
+      aiReply,
+    );
+  } catch (err) {
+    await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
+    throw err;
+  }
 
   await InteractionLog.create({
-    tenantId: workspace.tenantId || '',
+    tenantId: channel.tenantId,
     userId: workspace.userId,
     workspaceId: workspace._id.toString(),
-    fbPageId: workspace.fbPageId,
+    channelId: channel._id.toString(),
+    platform: channel.platform,
+    externalEventId: params.commentId,
+    fbPageId: channel.externalAccountId,
     type: 'comment',
-    senderId: value.from?.id || 'unknown',
-    senderName: value.from?.name || '',
-    postId: value.post_id || '',
-    userText: value.message,
+    senderId: params.senderId || 'unknown',
+    senderName: params.senderName,
+    postId: params.postId,
+    userText: params.commentText,
     aiReplyText: aiReply,
-    fbReplyId,
+    fbReplyId: remoteReplyId,
     timestamp: new Date(),
   });
 }
 
-async function handleMessagingEvent(
-  workspace: IWorkspaceConfig,
-  event: NonNullable<
-    NonNullable<MetaWebhookPayload['entry']>[number]['messaging']
-  >[number],
-): Promise<void> {
-  if (!workspace.autoInboxReplyEnabled) return;
-  if (event.message?.is_echo) return;
+async function handleNormalizedMessagingEvent(params: {
+  channel: ISocialChannel;
+  workspace: IWorkspaceConfig;
+  senderId: string;
+  userText: string;
+  messageId: string;
+  isEcho?: boolean;
+}): Promise<void> {
+  const { channel, workspace } = params;
+  if (!channel.autoInboxReplyEnabled) return;
+  if (params.isEcho) return;
+  if (!params.senderId || !params.userText) return;
 
-  const senderId = event.sender?.id;
-  const userText = event.message?.text?.trim();
-  if (!senderId || !userText || senderId === workspace.fbPageId) {
+  // Mandatory loop protection BEFORE touching Redis/AI/quota
+  if (params.senderId === channel.externalAccountId) {
     return;
   }
 
-  const accessToken = decryptSecret(workspace.fbPageAccessToken);
+  const isFresh = await claimWebhookEventOnce(channel.platform, params.messageId);
+  if (!isFresh) {
+    return;
+  }
+
+  const accessToken = getDecryptedChannelToken(channel);
   const docId =
     workspace.googleDocBrainId?.trim() ||
     process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
@@ -154,19 +238,22 @@ async function handleMessagingEvent(
     return;
   }
 
-  if (workspace.tenantId) {
-    const quota = await reserveReplyQuota(workspace.tenantId);
+  if (channel.tenantId) {
+    const quota = await reserveReplyQuota(channel.tenantId);
     if (!quota.reserved) {
       await InteractionLog.create({
-        tenantId: workspace.tenantId,
+        tenantId: channel.tenantId,
         userId: workspace.userId,
         workspaceId: workspace._id.toString(),
-        fbPageId: workspace.fbPageId,
+        channelId: channel._id.toString(),
+        platform: channel.platform,
+        externalEventId: params.messageId,
+        fbPageId: channel.externalAccountId,
         type: 'message',
-        senderId,
+        senderId: params.senderId,
         senderName: '',
         postId: '',
-        userText,
+        userText: params.userText,
         aiReplyText: '[QUOTA_EXCEEDED: Auto-reply skipped]',
         fbReplyId: '',
         timestamp: new Date(),
@@ -177,8 +264,8 @@ async function handleMessagingEvent(
 
   const existingConversation = await MessengerConversation.findOne({
     userId: workspace.userId,
-    pageId: workspace.fbPageId,
-    senderId,
+    pageId: channel.externalAccountId,
+    senderId: params.senderId,
   });
 
   const history = (existingConversation?.messages || []).map((turn) => ({
@@ -186,29 +273,49 @@ async function handleMessagingEvent(
     content: turn.content,
   }));
 
-  const brain = await getAiBrain(docId, { tenantId: workspace.tenantId });
+  const brain = await getAiBrain(docId, { tenantId: channel.tenantId });
   const aiReply = await generateInboxReply({
     brainContent: brain.content,
     history,
-    userMessage: userText,
+    userMessage: params.userText,
   });
 
-  const fbReplyId = await sendMessengerMessage(
-    workspace.fbPageId,
-    senderId,
-    aiReply,
-    accessToken,
-  );
+  const adapter = getSocialChannelAdapter(channel.platform);
+  let remoteReplyId = '';
+  try {
+    remoteReplyId = await adapter.replyToMessage(
+      {
+        id: channel._id.toString(),
+        platform: channel.platform,
+        externalAccountId: channel.externalAccountId,
+        displayName: channel.displayName,
+      },
+      accessToken,
+      params.senderId,
+      aiReply,
+    );
+  } catch (err) {
+    await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
+    throw err;
+  }
 
   const now = new Date();
   await MessengerConversation.findOneAndUpdate(
-    { userId: workspace.userId, pageId: workspace.fbPageId, senderId },
     {
-      $set: { tenantId: workspace.tenantId || '' },
+      userId: workspace.userId,
+      pageId: channel.externalAccountId,
+      senderId: params.senderId,
+    },
+    {
+      $set: {
+        tenantId: channel.tenantId,
+        channelId: channel._id.toString(),
+        platform: channel.platform,
+      },
       $push: {
         messages: {
           $each: [
-            { role: 'user', content: userText, timestamp: now },
+            { role: 'user', content: params.userText, timestamp: now },
             { role: 'assistant', content: aiReply, timestamp: now },
           ],
           $slice: -30,
@@ -216,60 +323,117 @@ async function handleMessagingEvent(
       },
       $setOnInsert: {
         userId: workspace.userId,
-        pageId: workspace.fbPageId,
-        senderId,
+        pageId: channel.externalAccountId,
+        senderId: params.senderId,
       },
     },
     { upsert: true },
   );
 
   await InteractionLog.create({
-    tenantId: workspace.tenantId || '',
+    tenantId: channel.tenantId,
     userId: workspace.userId,
     workspaceId: workspace._id.toString(),
-    fbPageId: workspace.fbPageId,
+    channelId: channel._id.toString(),
+    platform: channel.platform,
+    externalEventId: params.messageId,
+    fbPageId: channel.externalAccountId,
     type: 'message',
-    senderId,
+    senderId: params.senderId,
     senderName: '',
     postId: '',
-    userText,
+    userText: params.userText,
     aiReplyText: aiReply,
-    fbReplyId,
+    fbReplyId: remoteReplyId,
     timestamp: now,
   });
 }
 
 /**
- * Processes incoming Meta `feed` (comment) and `messages` (Messenger DM) webhook entries.
+ * Processes incoming Meta `facebook` (`page`) and `instagram` webhooks via `SocialChannel` adapters.
  */
-export async function processFacebookWebhook(payload: MetaWebhookPayload): Promise<void> {
-  if (payload.object !== 'page' || !Array.isArray(payload.entry)) {
+export async function processMetaSocialWebhook(
+  platformHint: SocialPlatform,
+  payload: MetaWebhookPayload,
+): Promise<void> {
+  if (!Array.isArray(payload.entry)) {
+    return;
+  }
+
+  const resolvedPlatform: SocialPlatform =
+    payload.object === 'instagram'
+      ? 'instagram'
+      : payload.object === 'page'
+        ? 'facebook'
+        : platformHint;
+
+  if (resolvedPlatform !== 'facebook' && resolvedPlatform !== 'instagram') {
     return;
   }
 
   for (const entry of payload.entry) {
-    const pageId = entry.id || '';
-    const workspace = await resolveWorkspaceByPageId(pageId);
-    if (!workspace || !(await isTenantActive(workspace.tenantId))) {
+    const accountId = entry.id || '';
+    const found = await resolveChannelAndWorkspace(resolvedPlatform, accountId);
+    if (!found) continue;
+    const { channel, workspace } = found;
+
+    if (!(await isTenantActive(channel.tenantId))) {
       continue;
     }
 
     for (const change of entry.changes || []) {
-      if (change.field === 'feed' && change.value) {
+      const val = change.value;
+      if (!val) continue;
+
+      if (resolvedPlatform === 'facebook' && change.field === 'feed') {
+        if (val.item !== 'comment' || val.verb !== 'add') continue;
         try {
-          await handleCommentEvent(workspace, change.value);
+          await handleNormalizedCommentEvent({
+            channel,
+            workspace,
+            commentId: val.comment_id || '',
+            postId: val.post_id || '',
+            commentText: val.message || '',
+            senderId: val.from?.id || '',
+            senderName: val.from?.name || '',
+          });
         } catch (err) {
-          console.error('[webhook] Comment auto-reply error:', err);
+          console.error('[webhook:facebook] Comment auto-reply error:', err);
+        }
+      } else if (resolvedPlatform === 'instagram' && change.field === 'comments') {
+        try {
+          await handleNormalizedCommentEvent({
+            channel,
+            workspace,
+            commentId: val.id || val.comment_id || '',
+            postId: val.media?.id || val.post_id || '',
+            commentText: val.text || val.message || '',
+            senderId: val.from?.id || '',
+            senderName: val.from?.username || val.from?.name || '',
+          });
+        } catch (err) {
+          console.error('[webhook:instagram] Comment auto-reply error:', err);
         }
       }
     }
 
     for (const messagingEvent of entry.messaging || []) {
       try {
-        await handleMessagingEvent(workspace, messagingEvent);
+        await handleNormalizedMessagingEvent({
+          channel,
+          workspace,
+          senderId: messagingEvent.sender?.id || '',
+          userText: messagingEvent.message?.text?.trim() || '',
+          messageId: messagingEvent.message?.mid || '',
+          isEcho: messagingEvent.message?.is_echo,
+        });
       } catch (err) {
-        console.error('[webhook] Messenger auto-reply error:', err);
+        console.error(`[webhook:${resolvedPlatform}] DM auto-reply error:`, err);
       }
     }
   }
+}
+
+export async function processFacebookWebhook(payload: MetaWebhookPayload): Promise<void> {
+  return processMetaSocialWebhook('facebook', payload);
 }

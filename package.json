@@ -12,7 +12,7 @@
     "start": "node dist/index.js",
     "typecheck": "tsc --noEmit",
     "check:env": "tsx src/scripts/checkEnv.ts",
-    "test": "npm run typecheck && tsx --test src/tests/slice2-rbac.test.ts src/tests/slice3-billing.test.ts"
+    "test": "npm run typecheck && tsx --test src/tests/slice2-rbac.test.ts src/tests/slice3-billing.test.ts src/tests/slice4-channels.test.ts"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.27",

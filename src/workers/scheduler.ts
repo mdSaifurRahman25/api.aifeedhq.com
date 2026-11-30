@@ -1,5 +1,5 @@
 import cron, { ScheduledTask } from 'node-cron';
-import { decryptSecret } from '../core/crypto.js';
+import { SocialChannel } from '../modules/channels/channels.model.js';
 import {
   isTenantActive,
   processQueuedStoriesForWorkspace,
@@ -12,7 +12,7 @@ let mainCronTask: ScheduledTask | null = null;
 let storyCronTask: ScheduledTask | null = null;
 
 /**
- * Runs scheduled post processing across all workspaces where `autoPostEnabled` is true.
+ * Runs scheduled post processing across all workspaces that have `autoPostEnabled` channels.
  */
 export async function syncAllEnabledWorkspaces(): Promise<void> {
   if (isSyncRunning) {
@@ -21,16 +21,27 @@ export async function syncAllEnabledWorkspaces(): Promise<void> {
 
   isSyncRunning = true;
   try {
-    const workspaces = await WorkspaceConfig.find({ autoPostEnabled: true });
+    const enabledWorkspaceIds = await SocialChannel.distinct('workspaceId', {
+      autoPostEnabled: true,
+      status: 'connected',
+    });
+
+    const workspaces = await WorkspaceConfig.find({
+      $or: [
+        { _id: { $in: enabledWorkspaceIds } },
+        { autoPostEnabled: true },
+      ],
+    });
+
     for (const workspace of workspaces) {
       try {
         if (!(await isTenantActive(workspace.tenantId))) {
           continue;
         }
-        const result = await syncWorkspacePosts(workspace);
+        const result = await syncWorkspacePosts(workspace, { requireAutoPost: true });
         if (result.processed > 0 || result.storiesPublished > 0) {
           console.log(
-            `[cron] Synced page "${workspace.name}" (${workspace.fbPageId}): processed=${result.processed}, ok=${result.scheduledOrPublished}, failed=${result.failed}, stories=${result.storiesPublished}`,
+            `[cron] Synced workspace "${workspace.name}": processed=${result.processed}, ok=${result.scheduledOrPublished}, failed=${result.failed}, stories=${result.storiesPublished}`,
           );
         }
       } catch (err) {
@@ -44,16 +55,14 @@ export async function syncAllEnabledWorkspaces(): Promise<void> {
 }
 
 async function publishDueStoriesAcrossWorkspaces(): Promise<void> {
-  const workspaces = await WorkspaceConfig.find({ autoPostEnabled: true });
+  const workspaces = await WorkspaceConfig.find({});
   for (const workspace of workspaces) {
     if (!(await isTenantActive(workspace.tenantId))) continue;
-    const token = decryptSecret(workspace.fbPageAccessToken);
-    if (!workspace.fbPageId || !token) continue;
     const sheetId =
       workspace.googleSheetId?.trim() ||
       process.env.DEFAULT_GOOGLE_SHEET_ID?.trim() ||
       '';
-    await processQueuedStoriesForWorkspace(workspace, token, sheetId);
+    await processQueuedStoriesForWorkspace(workspace, sheetId);
   }
 }
 

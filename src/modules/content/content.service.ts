@@ -29,6 +29,7 @@ export interface GeneratedContentOutput {
   caption: string;
   mediaPath: string;
   mediaUrl: string;
+  mediaUrls?: string[];
   plan: GeneratedPostPlan;
 }
 
@@ -98,6 +99,31 @@ export async function generateContentForPost(params: {
       caption: plan.caption,
       mediaPath: img.filePath,
       mediaUrl: img.publicUrl,
+      plan,
+    };
+  }
+
+  if (params.postType === 'Carousel') {
+    const prompts =
+      plan.scenes && plan.scenes.length > 0
+        ? plan.scenes.slice(0, 4).map((s) => s.visualPrompt || params.topic)
+        : [params.topic, `${params.topic} — key takeaway`];
+
+    const mediaUrls: string[] = [];
+    let firstPath = '';
+    for (const p of prompts) {
+      const img = await generateImage({ prompt: p, aspectRatio: '1:1' });
+      if (!firstPath) firstPath = img.filePath;
+      mediaUrls.push(img.publicUrl);
+    }
+
+    return {
+      postType: params.postType,
+      topic: params.topic,
+      caption: plan.caption,
+      mediaPath: firstPath,
+      mediaUrl: mediaUrls[0] || '',
+      mediaUrls,
       plan,
     };
   }

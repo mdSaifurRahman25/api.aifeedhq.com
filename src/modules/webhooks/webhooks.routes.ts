@@ -1,10 +1,15 @@
 import { Router } from 'express';
 import {
-  receiveFacebookWebhookHandler,
-  verifyFacebookWebhookHandler,
+  receiveSocialWebhookHandler,
+  verifySocialWebhookHandler,
 } from './webhooks.controller.js';
 
 export const webhooksRouter = Router();
 
-webhooksRouter.get('/facebook', verifyFacebookWebhookHandler);
-webhooksRouter.post('/facebook', receiveFacebookWebhookHandler);
+// Canonical multi-platform webhook endpoints (/api/v1/webhooks/social/:platform)
+webhooksRouter.get('/social/:platform', verifySocialWebhookHandler);
+webhooksRouter.post('/social/:platform', receiveSocialWebhookHandler());
+
+// Backward-compatible Meta Facebook endpoint (/api/webhooks/facebook)
+webhooksRouter.get('/facebook', verifySocialWebhookHandler);
+webhooksRouter.post('/facebook', receiveSocialWebhookHandler('facebook'));

@@ -78,7 +78,18 @@ async function migrateMultiPageIndexesAndBackfill(db: Db): Promise<void> {
     }
 
     if (postExists) {
-      await postCollection.createIndex({ workspaceId: 1, postId: 1 }, { unique: true });
+      const postIndexes2 = await postCollection.indexes();
+      const legacyWsPostUnique = postIndexes2.find(
+        (idx) => idx.name === 'workspaceId_1_postId_1',
+      );
+      if (legacyWsPostUnique) {
+        await postCollection.dropIndex('workspaceId_1_postId_1');
+        console.log('[db] Dropped workspaceId_1_postId_1 index for multi-channel support');
+      }
+      await postCollection.createIndex(
+        { workspaceId: 1, channelId: 1, postId: 1 },
+        { unique: true },
+      );
     }
 
     // Backfill personal Tenants and `tenantId` onto legacy WorkspaceConfig / logs.
@@ -86,6 +97,11 @@ async function migrateMultiPageIndexesAndBackfill(db: Db): Promise<void> {
       '../modules/tenants/tenants.service.js'
     );
     await backfillLegacyTenantRecords();
+
+    const { backfillSocialChannelsFromWorkspaces } = await import(
+      '../modules/channels/channels.service.js'
+    );
+    await backfillSocialChannelsFromWorkspaces();
 
     const { ensureDefaultPlans } = await import('../modules/billing/quota.service.js');
     await ensureDefaultPlans();

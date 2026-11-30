@@ -1,4 +1,5 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
+import { SocialPlatform } from '../../channels/types.js';
 
 export interface IConversationTurn {
   role: 'user' | 'assistant';
@@ -9,6 +10,8 @@ export interface IConversationTurn {
 export interface IMessengerConversation extends Document {
   tenantId: string;
   userId: string;
+  channelId: string;
+  platform: SocialPlatform;
   pageId: string;
   senderId: string;
   messages: IConversationTurn[];
@@ -29,6 +32,12 @@ const messengerConversationSchema = new Schema<IMessengerConversation>(
   {
     tenantId: { type: String, default: '', index: true },
     userId: { type: String, required: true },
+    channelId: { type: String, default: '', index: true },
+    platform: {
+      type: String,
+      default: 'facebook',
+      enum: ['facebook', 'instagram', 'linkedin', 'pinterest', 'x', 'tiktok'],
+    },
     pageId: { type: String, required: true },
     senderId: { type: String, required: true },
     messages: { type: [conversationTurnSchema], default: [] },

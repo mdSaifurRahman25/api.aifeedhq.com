@@ -146,6 +146,35 @@ export async function cacheDel(key: string): Promise<void> {
   }
 }
 
+/**
+ * Atomically claims a key once for `ttlSeconds` (`SET key 1 NX EX ttl`).
+ * Returns `true` for the first caller, `false` for duplicates within TTL.
+ */
+export async function claimDistributedKeyOnce(
+  key: string,
+  ttlSeconds: number,
+): Promise<boolean> {
+  if (isRedisConnected() && redisClient) {
+    try {
+      const result = await redisClient.set(key, '1', { NX: true, EX: ttlSeconds });
+      return result === 'OK';
+    } catch {
+      // Fall back to synchronous in-memory map
+    }
+  }
+
+  const now = Date.now();
+  const existing = memoryCache.get(key);
+  if (existing && existing.expiresAt > now) {
+    return false;
+  }
+  memoryCache.set(key, {
+    value: '1',
+    expiresAt: now + ttlSeconds * 1000,
+  });
+  return true;
+}
+
 export async function consumeRateLimit(
   key: string,
   limit: number,

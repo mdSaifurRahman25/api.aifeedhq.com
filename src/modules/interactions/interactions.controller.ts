@@ -10,7 +10,9 @@ export async function getInteractionLogsHandler(
   try {
     const workspaceId =
       typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
-    const logs = await listInteractionLogs(req.tenant!.id, workspaceId);
+    const channelId =
+      typeof req.query.channelId === 'string' ? req.query.channelId : undefined;
+    const logs = await listInteractionLogs(req.tenant!.id, workspaceId, channelId);
     sendApiSuccess(req, res, serializeInteractionLogs(logs));
   } catch (err) {
     sendControllerError(res, err, 'Failed to load interaction logs');

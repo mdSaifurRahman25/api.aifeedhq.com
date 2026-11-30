@@ -1,0 +1,523 @@
+import crypto from 'node:crypto';
+import mongoose from 'mongoose';
+import { getSocialChannelAdapter } from '../../channels/registry.js';
+import { SocialPlatform } from '../../channels/types.js';
+import { getAllowedOrigins } from '../../config/env.js';
+import { decryptSecret, encryptSecret } from '../../core/crypto.js';
+import { AppError } from '../../core/errors.js';
+import { assertChannelQuotaAvailable } from '../billing/quota.service.js';
+import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
+import { ISocialChannel, SocialChannel, SocialChannelStatus } from './channels.model.js';
+
+export interface ConnectChannelInput {
+  tenantId: string;
+  workspaceId: string;
+  platform: SocialPlatform;
+  externalAccountId: string;
+  displayName?: string;
+  accessToken: string;
+  refreshToken?: string;
+  webhookVerifyToken?: string;
+  scopes?: string[];
+  autoPostEnabled?: boolean;
+  autoCommentReplyEnabled?: boolean;
+  autoInboxReplyEnabled?: boolean;
+  verifyWithProvider?: boolean;
+}
+
+export interface UpdateChannelInput {
+  displayName?: string;
+  accessToken?: string;
+  refreshToken?: string;
+  webhookVerifyToken?: string;
+  autoPostEnabled?: boolean;
+  autoCommentReplyEnabled?: boolean;
+  autoInboxReplyEnabled?: boolean;
+  status?: SocialChannelStatus;
+}
+
+function getOAuthStateSecret(): string {
+  const secret = process.env.BETTER_AUTH_SECRET || process.env.ENCRYPTION_KEY;
+  if (!secret) {
+    throw new AppError('BETTER_AUTH_SECRET is required for OAuth state signing', 500, 'INTERNAL_ERROR');
+  }
+  return secret;
+}
+
+function signOAuthState(payload: Record<string, unknown>): string {
+  const data = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getOAuthStateSecret())
+    .update(data)
+    .digest('base64url');
+  return `${data}.${sig}`;
+}
+
+function verifyOAuthState<T>(state: string): T {
+  const [data, sig] = state.split('.');
+  if (!data || !sig) {
+    throw new AppError('Invalid OAuth state', 400, 'VALIDATION_ERROR');
+  }
+  const expectedSig = crypto
+    .createHmac('sha256', getOAuthStateSecret())
+    .update(data)
+    .digest('base64url');
+
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    throw new AppError('Tampered OAuth state signature', 401, 'UNAUTHORIZED');
+  }
+
+  const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as T & {
+    exp?: number;
+  };
+  if (parsed.exp && Date.now() > parsed.exp) {
+    throw new AppError('OAuth state expired. Restart connection.', 400, 'VALIDATION_ERROR');
+  }
+  return parsed;
+}
+
+export async function listChannels(
+  tenantId: string,
+  workspaceId?: string,
+): Promise<ISocialChannel[]> {
+  const filter: Record<string, unknown> = { tenantId };
+  if (workspaceId && workspaceId.trim()) {
+    filter.workspaceId = workspaceId.trim();
+  }
+  return SocialChannel.find(filter).sort({ createdAt: 1 });
+}
+
+export async function connectChannel(
+  input: ConnectChannelInput,
+): Promise<ISocialChannel> {
+  if (!mongoose.Types.ObjectId.isValid(input.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+
+  const workspace = await WorkspaceConfig.findOne({
+    _id: input.workspaceId,
+    tenantId: input.tenantId,
+  });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  const adapter = getSocialChannelAdapter(input.platform);
+  const cleanExternalId = input.externalAccountId.trim();
+  const cleanToken = input.accessToken.trim();
+  if (!cleanExternalId || !cleanToken) {
+    throw new AppError(
+      'externalAccountId and accessToken are required',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  let resolvedExternalId = cleanExternalId;
+  let resolvedDisplayName = input.displayName?.trim() || cleanExternalId;
+
+  if (input.verifyWithProvider) {
+    const check = await adapter.validateCredentials(cleanExternalId, cleanToken);
+    resolvedExternalId = check.externalAccountId;
+    if (!input.displayName?.trim() && check.displayName) {
+      resolvedDisplayName = check.displayName;
+    }
+  }
+
+  const existing = await SocialChannel.findOne({
+    tenantId: input.tenantId,
+    platform: input.platform,
+    externalAccountId: resolvedExternalId,
+  });
+
+  if (existing && existing.workspaceId !== input.workspaceId) {
+    throw new AppError(
+      `${input.platform} account ${resolvedExternalId} is already connected to another workspace in this organization.`,
+      409,
+      'CONFLICT',
+    );
+  }
+
+  if (!existing) {
+    await assertChannelQuotaAvailable(input.tenantId, input.platform);
+  }
+
+  const encryptedAccessToken = encryptSecret(cleanToken);
+  const encryptedRefreshToken = input.refreshToken?.trim()
+    ? encryptSecret(input.refreshToken.trim())
+    : existing?.encryptedRefreshToken || '';
+
+  if (existing) {
+    existing.displayName = resolvedDisplayName;
+    existing.encryptedAccessToken = encryptedAccessToken;
+    existing.encryptedRefreshToken = encryptedRefreshToken;
+    if (typeof input.webhookVerifyToken === 'string') {
+      existing.webhookVerifyToken = input.webhookVerifyToken.trim();
+    }
+    if (typeof input.autoPostEnabled === 'boolean') {
+      existing.autoPostEnabled = input.autoPostEnabled;
+    }
+    if (typeof input.autoCommentReplyEnabled === 'boolean') {
+      existing.autoCommentReplyEnabled = input.autoCommentReplyEnabled;
+    }
+    if (typeof input.autoInboxReplyEnabled === 'boolean') {
+      existing.autoInboxReplyEnabled = input.autoInboxReplyEnabled;
+    }
+    if (Array.isArray(input.scopes)) {
+      existing.scopes = input.scopes;
+    }
+    existing.status = 'connected';
+    await existing.save();
+    return existing;
+  }
+
+  return SocialChannel.create({
+    tenantId: input.tenantId,
+    workspaceId: input.workspaceId,
+    platform: input.platform,
+    externalAccountId: resolvedExternalId,
+    displayName: resolvedDisplayName,
+    encryptedAccessToken,
+    encryptedRefreshToken,
+    scopes: input.scopes || [],
+    webhookVerifyToken: input.webhookVerifyToken?.trim() || '',
+    autoPostEnabled: input.autoPostEnabled ?? true,
+    autoCommentReplyEnabled: input.autoCommentReplyEnabled ?? false,
+    autoInboxReplyEnabled: input.autoInboxReplyEnabled ?? false,
+    status: 'connected',
+  });
+}
+
+export async function updateChannel(params: {
+  tenantId: string;
+  channelId: string;
+  patch: UpdateChannelInput;
+}): Promise<ISocialChannel> {
+  if (!mongoose.Types.ObjectId.isValid(params.channelId)) {
+    throw new AppError('Invalid channel ID', 400, 'VALIDATION_ERROR');
+  }
+
+  const setFields: Record<string, unknown> = {};
+  if (typeof params.patch.displayName === 'string' && params.patch.displayName.trim()) {
+    setFields.displayName = params.patch.displayName.trim();
+  }
+  if (typeof params.patch.accessToken === 'string' && params.patch.accessToken.trim()) {
+    setFields.encryptedAccessToken = encryptSecret(params.patch.accessToken.trim());
+    setFields.status = 'connected';
+  }
+  if (typeof params.patch.refreshToken === 'string' && params.patch.refreshToken.trim()) {
+    setFields.encryptedRefreshToken = encryptSecret(params.patch.refreshToken.trim());
+  }
+  if (typeof params.patch.webhookVerifyToken === 'string') {
+    setFields.webhookVerifyToken = params.patch.webhookVerifyToken.trim();
+  }
+  if (typeof params.patch.autoPostEnabled === 'boolean') {
+    setFields.autoPostEnabled = params.patch.autoPostEnabled;
+  }
+  if (typeof params.patch.autoCommentReplyEnabled === 'boolean') {
+    setFields.autoCommentReplyEnabled = params.patch.autoCommentReplyEnabled;
+  }
+  if (typeof params.patch.autoInboxReplyEnabled === 'boolean') {
+    setFields.autoInboxReplyEnabled = params.patch.autoInboxReplyEnabled;
+  }
+  if (
+    params.patch.status === 'connected' ||
+    params.patch.status === 'token_expired' ||
+    params.patch.status === 'disconnected'
+  ) {
+    setFields.status = params.patch.status;
+  }
+
+  const updated = await SocialChannel.findOneAndUpdate(
+    { _id: params.channelId, tenantId: params.tenantId },
+    { $set: setFields },
+    { returnDocument: 'after' },
+  );
+
+  if (!updated) {
+    throw new AppError('SocialChannel not found', 404, 'NOT_FOUND');
+  }
+  return updated;
+}
+
+export async function disconnectChannel(
+  tenantId: string,
+  channelId: string,
+): Promise<void> {
+  if (!mongoose.Types.ObjectId.isValid(channelId)) {
+    throw new AppError('Invalid channel ID', 400, 'VALIDATION_ERROR');
+  }
+  const deleted = await SocialChannel.findOneAndDelete({
+    _id: channelId,
+    tenantId,
+  });
+  if (!deleted) {
+    throw new AppError('SocialChannel not found', 404, 'NOT_FOUND');
+  }
+}
+
+/**
+ * Generates Meta OAuth 2.0 authorization URL covering Facebook Pages + Instagram Business Accounts.
+ */
+export async function buildMetaOAuthAuthorizeUrl(params: {
+  tenantId: string;
+  workspaceId: string;
+  platform: 'facebook' | 'instagram';
+}): Promise<{ authorizeUrl: string }> {
+  const appId = process.env.META_APP_ID?.trim() || '';
+  if (!appId) {
+    throw new AppError(
+      'META_APP_ID is not configured in backend/.env. Use direct token connection or set META_APP_ID.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  const ws = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!ws) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  await assertChannelQuotaAvailable(params.tenantId, params.platform);
+
+  const backendBase = (
+    process.env.BACKEND_URL?.trim() ||
+    process.env.BETTER_AUTH_URL?.trim() ||
+    `http://localhost:${Number(process.env.PORT) || 5000}`
+  ).replace(/\/+$/, '');
+  const redirectUri = `${backendBase}/api/v1/channels/callback/${params.platform}`;
+  const version = process.env.META_GRAPH_API_VERSION?.trim() || 'v21.0';
+
+  const scopes =
+    params.platform === 'instagram'
+      ? [
+          'pages_show_list',
+          'pages_read_engagement',
+          'instagram_basic',
+          'instagram_content_publish',
+          'instagram_manage_comments',
+          'instagram_manage_messages',
+        ]
+      : [
+          'pages_show_list',
+          'pages_manage_posts',
+          'pages_read_engagement',
+          'pages_messaging',
+        ];
+
+  const state = signOAuthState({
+    tenantId: params.tenantId,
+    workspaceId: params.workspaceId,
+    platform: params.platform,
+    exp: Date.now() + 15 * 60 * 1000,
+  });
+
+  const url = new URL(`https://www.facebook.com/${version}/dialog/oauth`);
+  url.searchParams.set('client_id', appId);
+  url.searchParams.set('redirect_uri', redirectUri);
+  url.searchParams.set('scope', scopes.join(','));
+  url.searchParams.set('state', state);
+  url.searchParams.set('response_type', 'code');
+
+  return { authorizeUrl: url.toString() };
+}
+
+/**
+ * Exchanges Meta OAuth `code` for Page/Instagram tokens and saves encrypted `SocialChannel` rows.
+ */
+export async function handleMetaOAuthCallback(params: {
+  platform: 'facebook' | 'instagram';
+  code: string;
+  state: string;
+}): Promise<{ redirectUrl: string; connectedCount: number }> {
+  const parsed = verifyOAuthState<{
+    tenantId: string;
+    workspaceId: string;
+    platform: 'facebook' | 'instagram';
+  }>(params.state);
+
+  const appId = process.env.META_APP_ID?.trim() || '';
+  const appSecret = process.env.META_APP_SECRET?.trim() || '';
+  if (!appId || !appSecret) {
+    throw new AppError(
+      'META_APP_ID and META_APP_SECRET must be configured for Meta OAuth',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const backendBase = (
+    process.env.BACKEND_URL?.trim() ||
+    process.env.BETTER_AUTH_URL?.trim() ||
+    `http://localhost:${Number(process.env.PORT) || 5000}`
+  ).replace(/\/+$/, '');
+  const redirectUri = `${backendBase}/api/v1/channels/callback/${params.platform}`;
+  const version = process.env.META_GRAPH_API_VERSION?.trim() || 'v21.0';
+
+  const tokenUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
+  tokenUrl.searchParams.set('client_id', appId);
+  tokenUrl.searchParams.set('client_secret', appSecret);
+  tokenUrl.searchParams.set('redirect_uri', redirectUri);
+  tokenUrl.searchParams.set('code', params.code);
+
+  const tokenRes = await fetch(tokenUrl.toString());
+  const tokenData = (await tokenRes.json()) as {
+    access_token?: string;
+    error?: { message?: string };
+  };
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new AppError(
+      tokenData.error?.message || 'Failed to exchange Meta OAuth code',
+      502,
+      'UPSTREAM_PROVIDER_ERROR',
+    );
+  }
+
+  const accountsUrl = `https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&access_token=${encodeURIComponent(
+    tokenData.access_token,
+  )}`;
+  const accountsRes = await fetch(accountsUrl);
+  const accountsData = (await accountsRes.json()) as {
+    data?: Array<{
+      id: string;
+      name?: string;
+      access_token?: string;
+      instagram_business_account?: {
+        id: string;
+        username?: string;
+        name?: string;
+      };
+    }>;
+  };
+
+  let connectedCount = 0;
+  for (const page of accountsData.data || []) {
+    if (!page.access_token) continue;
+    if (params.platform === 'facebook') {
+      await connectChannel({
+        tenantId: parsed.tenantId,
+        workspaceId: parsed.workspaceId,
+        platform: 'facebook',
+        externalAccountId: page.id,
+        displayName: page.name || page.id,
+        accessToken: page.access_token,
+      });
+      connectedCount += 1;
+    } else if (page.instagram_business_account?.id) {
+      const ig = page.instagram_business_account;
+      await connectChannel({
+        tenantId: parsed.tenantId,
+        workspaceId: parsed.workspaceId,
+        platform: 'instagram',
+        externalAccountId: ig.id,
+        displayName: ig.username ? `@${ig.username}` : ig.name || ig.id,
+        accessToken: page.access_token,
+      });
+      connectedCount += 1;
+    }
+  }
+
+  const frontendBase = getAllowedOrigins()[0] || 'http://localhost:3000';
+  return {
+    redirectUrl: `${frontendBase}/dashboard?oauth=${params.platform}&connected=${connectedCount}`,
+    connectedCount,
+  };
+}
+
+/**
+ * Keeps legacy `WorkspaceConfig.fbPageId` synced into `SocialChannel(platform: 'facebook')`.
+ */
+export async function syncLegacyFacebookChannelFromWorkspace(
+  workspace: IWorkspaceConfig,
+): Promise<ISocialChannel | null> {
+  const pageId = workspace.fbPageId?.trim();
+  const tenantId = workspace.tenantId?.trim();
+  if (!pageId || !tenantId) return null;
+
+  const workspaceId = workspace._id.toString();
+  const existing = await SocialChannel.findOne({
+    tenantId,
+    platform: 'facebook',
+    externalAccountId: pageId,
+  });
+
+  if (existing) {
+    existing.displayName = workspace.name || existing.displayName || pageId;
+    if (workspace.fbPageAccessToken) {
+      existing.encryptedAccessToken = workspace.fbPageAccessToken;
+    }
+    if (workspace.webhookVerifyToken) {
+      existing.webhookVerifyToken = workspace.webhookVerifyToken;
+    }
+    existing.autoPostEnabled = workspace.autoPostEnabled;
+    existing.autoCommentReplyEnabled = workspace.autoCommentReplyEnabled;
+    existing.autoInboxReplyEnabled = workspace.autoInboxReplyEnabled;
+    existing.status = 'connected';
+    await existing.save();
+    return existing;
+  }
+
+  return SocialChannel.create({
+    tenantId,
+    workspaceId,
+    platform: 'facebook',
+    externalAccountId: pageId,
+    displayName: workspace.name || pageId,
+    encryptedAccessToken: workspace.fbPageAccessToken || '',
+    webhookVerifyToken: workspace.webhookVerifyToken || '',
+    autoPostEnabled: workspace.autoPostEnabled,
+    autoCommentReplyEnabled: workspace.autoCommentReplyEnabled,
+    autoInboxReplyEnabled: workspace.autoInboxReplyEnabled,
+    status: 'connected',
+  });
+}
+
+/**
+ * Startup migration helper: creates `SocialChannel` rows from existing `WorkspaceConfig` Facebook setups.
+ */
+export async function backfillSocialChannelsFromWorkspaces(): Promise<void> {
+  const workspaces = await WorkspaceConfig.find({
+    tenantId: { $gt: '' },
+    fbPageId: { $gt: '' },
+  });
+  for (const ws of workspaces) {
+    await syncLegacyFacebookChannelFromWorkspace(ws);
+  }
+}
+
+/**
+ * Marks a channel as `token_expired` when an upstream OAuth token fails with 401/190.
+ */
+export async function markChannelTokenExpiredIfAuthError(
+  channelId: string,
+  err: unknown,
+): Promise<void> {
+  const msg = err instanceof Error ? err.message : String(err);
+  const statusCode =
+    err && typeof err === 'object' && 'statusCode' in err
+      ? Number((err as { statusCode?: unknown }).statusCode)
+      : 0;
+
+  if (
+    statusCode === 401 ||
+    msg.includes('Error validating access token') ||
+    msg.includes('Session has expired') ||
+    msg.includes('code 190')
+  ) {
+    await SocialChannel.findByIdAndUpdate(channelId, {
+      $set: { status: 'token_expired' },
+    });
+  }
+}
+
+export function getDecryptedChannelToken(channel: ISocialChannel): string {
+  return decryptSecret(channel.encryptedAccessToken);
+}

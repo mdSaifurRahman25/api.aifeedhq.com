@@ -2,6 +2,8 @@ import mongoose from 'mongoose';
 import { encryptSecret } from '../../core/crypto.js';
 import { AppError } from '../../core/errors.js';
 import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
+import { SocialChannel } from '../channels/channels.model.js';
+import { syncLegacyFacebookChannelFromWorkspace } from '../channels/channels.service.js';
 import { IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
 
 export interface WorkspaceInputBody {
@@ -123,7 +125,7 @@ export async function createWorkspace(
   }
 
   const fields = buildUpdateFields(body);
-  return WorkspaceConfig.create({
+  const created = await WorkspaceConfig.create({
     tenantId,
     userId,
     name: (typeof fields.name === 'string' && fields.name) || 'Facebook Page',
@@ -136,6 +138,8 @@ export async function createWorkspace(
     autoCommentReplyEnabled: fields.autoCommentReplyEnabled ?? false,
     autoInboxReplyEnabled: fields.autoInboxReplyEnabled ?? false,
   });
+  await syncLegacyFacebookChannelFromWorkspace(created);
+  return created;
 }
 
 export async function updateWorkspace(
@@ -174,6 +178,7 @@ export async function updateWorkspace(
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
 
+  await syncLegacyFacebookChannelFromWorkspace(updated);
   return updated;
 }
 
@@ -186,6 +191,7 @@ export async function deleteWorkspace(tenantId: string, id: string): Promise<voi
   if (!deleted) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
+  await SocialChannel.deleteMany({ tenantId, workspaceId: id });
 }
 
 export async function upsertLegacyWorkspace(
@@ -197,7 +203,7 @@ export async function upsertLegacyWorkspace(
   const fields = buildUpdateFields(body);
 
   if (!existing) {
-    return WorkspaceConfig.create({
+    const created = await WorkspaceConfig.create({
       tenantId,
       userId,
       name: (typeof fields.name === 'string' && fields.name) || 'Primary Page',
@@ -210,11 +216,17 @@ export async function upsertLegacyWorkspace(
       autoCommentReplyEnabled: fields.autoCommentReplyEnabled ?? false,
       autoInboxReplyEnabled: fields.autoInboxReplyEnabled ?? false,
     });
+    await syncLegacyFacebookChannelFromWorkspace(created);
+    return created;
   }
 
-  return WorkspaceConfig.findOneAndUpdate(
+  const updated = await WorkspaceConfig.findOneAndUpdate(
     { _id: existing._id, tenantId },
     { $set: fields },
     { returnDocument: 'after' },
   );
+  if (updated) {
+    await syncLegacyFacebookChannelFromWorkspace(updated);
+  }
+  return updated;
 }

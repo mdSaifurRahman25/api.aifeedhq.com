@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
+import { assertChannelSupportsPostType } from '../../channels/registry.js';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { releasePostQuota, reservePostQuota } from '../billing/quota.service.js';
+import { SocialChannel } from '../channels/channels.model.js';
 import { GoogleConfigError } from '../google/googleAuth.service.js';
 import { PostType } from '../posts/posts.model.js';
 import {
@@ -14,6 +16,7 @@ import { AiConfigError } from './textGenerator.service.js';
 const VALID_TYPES = new Set<PostType>([
   'Text',
   'Image',
+  'Carousel',
   'Reel',
   'Story',
   'Long_Video',
@@ -32,6 +35,7 @@ export async function generateContentHandler(req: Request, res: Response): Promi
   try {
     const body = req.body as Partial<{
       workspaceId: string;
+      channelId: string;
       postType: PostType;
       topic: string;
       brainText: string;
@@ -41,6 +45,17 @@ export async function generateContentHandler(req: Request, res: Response): Promi
     const topic = body.topic?.trim() || '';
     if (!topic) {
       throw new AppError('topic is required', 400, 'VALIDATION_ERROR');
+    }
+
+    if (body.channelId) {
+      const channel = await SocialChannel.findOne({
+        _id: body.channelId,
+        tenantId: req.tenant!.id,
+      });
+      if (!channel) {
+        throw new AppError('SocialChannel not found', 404, 'NOT_FOUND');
+      }
+      assertChannelSupportsPostType(channel.platform, postType);
     }
 
     // Atomically reserve 1 post quota unit BEFORE running AI/FFmpeg generation

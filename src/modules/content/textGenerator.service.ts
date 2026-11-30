@@ -203,6 +203,8 @@ export async function generatePostPlan(params: {
   const schemaHintByType: Record<PostType, string> = {
     Text: '{"caption": "..."}',
     Image: '{"caption": "...", "imagePrompt": "..."}',
+    Carousel:
+      '{"caption": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 4}]}',
     Reel: '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 5}]}',
     Story: '{"caption": "...", "imagePrompt": "...", "voiceoverScript": "..."}',
     Long_Video:

@@ -9,6 +9,7 @@ import { auth } from './core/auth.js';
 import { adminRouter } from './modules/admin/admin.routes.js';
 import { authRouter } from './modules/auth/auth.routes.js';
 import { billingRouter } from './modules/billing/billing.routes.js';
+import { channelsRouter } from './modules/channels/channels.routes.js';
 import { contentRouter } from './modules/content/content.routes.js';
 import { googleRouter } from './modules/google/google.routes.js';
 import { interactionLogsRouter } from './modules/interactions/interactions.routes.js';
@@ -71,6 +72,7 @@ export function createApp(): Express {
   app.use('/api/v1', authRouter);
   app.use('/api/v1/tenants', tenantsRouter);
   app.use('/api/v1/workspaces', workspacesRouter);
+  app.use('/api/v1/channels', channelsRouter);
   app.use('/api/v1', googleRouter);
   app.use('/api/v1', contentRouter);
   app.use('/api/v1/posts', postsRouter);

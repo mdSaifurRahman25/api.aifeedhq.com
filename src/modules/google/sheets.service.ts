@@ -39,6 +39,7 @@ export interface SheetRowUpdate {
 const VALID_POST_TYPES = new Set<PostType>([
   'Text',
   'Image',
+  'Carousel',
   'Reel',
   'Story',
   'Long_Video',

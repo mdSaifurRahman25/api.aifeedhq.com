@@ -1,4 +1,6 @@
 import { AppError } from '../../core/errors.js';
+import { SocialPlatform } from '../../channels/types.js';
+import { SocialChannel } from '../channels/channels.model.js';
 import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
   IPlan,
@@ -34,7 +36,7 @@ export const DEFAULT_PLANS: DefaultPlanSeed[] = [
     monthlyReplyLimit: 30,
     maxWorkspaces: 1,
     maxChannels: 2,
-    allowedPlatforms: ['facebook'],
+    allowedPlatforms: ['facebook', 'instagram'],
   },
   {
     code: 'starter',
@@ -99,6 +101,10 @@ export async function ensureDefaultPlans(): Promise<void> {
       { upsert: true, returnDocument: 'after' },
     );
   }
+  await Plan.updateOne(
+    { code: 'free', allowedPlatforms: { $nin: ['instagram'] } },
+    { $addToSet: { allowedPlatforms: 'instagram' } },
+  );
   plansSeeded = true;
 }
 
@@ -283,6 +289,45 @@ export async function assertWorkspaceQuotaAvailable(tenantId: string): Promise<v
         limit: plan.maxWorkspaces,
         used: currentCount,
         resource: 'workspaces',
+      },
+    );
+  }
+}
+
+/**
+ * Ensures the tenant is allowed to connect `platform` and has remaining `maxChannels` capacity.
+ */
+export async function assertChannelQuotaAvailable(
+  tenantId: string,
+  platform: SocialPlatform,
+): Promise<void> {
+  const { plan } = await ensureTenantBillingState(tenantId);
+  if (!plan.allowedPlatforms.includes(platform)) {
+    throw new AppError(
+      `Platform "${platform}" is not included in your ${plan.name} plan. Upgrade to connect ${platform}.`,
+      402,
+      'QUOTA_EXCEEDED',
+      {
+        platform,
+        allowedPlatforms: plan.allowedPlatforms,
+        resource: 'channels',
+      },
+    );
+  }
+
+  const currentCount = await SocialChannel.countDocuments({
+    tenantId,
+    status: { $ne: 'disconnected' },
+  });
+  if (currentCount >= plan.maxChannels) {
+    throw new AppError(
+      `SocialChannel limit (${currentCount}/${plan.maxChannels}) reached on ${plan.name} plan. Upgrade to connect more channels.`,
+      402,
+      'QUOTA_EXCEEDED',
+      {
+        limit: plan.maxChannels,
+        used: currentCount,
+        resource: 'channels',
       },
     );
   }
