@@ -1,0 +1,76 @@
+import path from 'node:path';
+import { toNodeHandler } from 'better-auth/node';
+import cors from 'cors';
+import express, { Express, Request, Response } from 'express';
+import { isDbConnected } from './config/db.js';
+import { getAllowedOrigins } from './config/env.js';
+import { auth } from './core/auth.js';
+import { authRouter } from './modules/auth/auth.routes.js';
+import { contentRouter } from './modules/content/content.routes.js';
+import { googleRouter } from './modules/google/google.routes.js';
+import { interactionLogsRouter } from './modules/interactions/interactions.routes.js';
+import { postLogsRouter, postsRouter } from './modules/posts/posts.routes.js';
+import { webhooksRouter } from './modules/webhooks/webhooks.routes.js';
+import {
+  legacyWorkspaceRouter,
+  workspacesRouter,
+} from './modules/workspaces/workspaces.routes.js';
+
+/**
+ * Creates and configures the Express 5 application instance with Modular MVC routes.
+ */
+export function createApp(): Express {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  const allowedOrigins = getAllowedOrigins();
+  app.use(
+    cors({
+      origin: (origin, callback) => {
+        if (!origin || allowedOrigins.includes(origin.replace(/\/+$/, ''))) {
+          callback(null, true);
+          return;
+        }
+        callback(new Error(`Origin ${origin} is not allowed by CORS`));
+      },
+      credentials: true,
+      methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Tenant-Id'],
+    }),
+  );
+
+  // Mount Better Auth handler before express.json() so it can consume raw request streams.
+  app.all('/api/auth/*splat', toNodeHandler(auth));
+
+  app.use(
+    express.json({
+      verify: (req, _res, buf) => {
+        (req as Request).rawBody = buf;
+      },
+    }),
+  );
+  app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
+
+  app.get('/', (_req: Request, res: Response) => {
+    res.json({ ok: true, service: 'api.aifeedhq.com' });
+  });
+
+  app.get('/health', (_req: Request, res: Response) => {
+    res.json({
+      ok: true,
+      db: isDbConnected() ? 'connected' : 'disconnected',
+    });
+  });
+
+  app.use('/api', authRouter);
+  app.use('/api/workspaces', workspacesRouter);
+  app.use('/api/workspace', legacyWorkspaceRouter);
+  app.use('/api', googleRouter);
+  app.use('/api', contentRouter);
+  app.use('/api/posts', postsRouter);
+  app.use('/api/logs', postLogsRouter);
+  app.use('/api/logs', interactionLogsRouter);
+  app.use('/api/webhooks', webhooksRouter);
+
+  return app;
+}

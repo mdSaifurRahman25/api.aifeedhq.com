@@ -1,0 +1,57 @@
+import { Request, Response } from 'express';
+import { sendControllerError } from '../../core/errors.js';
+import { resolveWorkspaceGoogleIds } from '../workspaces/workspaces.service.js';
+import { getAiBrain, invalidateBrainCache } from './brain.service.js';
+import { serializeBrainResponse, serializeSheetPreview } from './google.view.js';
+import { getSheetRows } from './sheets.service.js';
+
+function extractWorkspaceId(req: Request): string | undefined {
+  if (typeof req.query.workspaceId === 'string' && req.query.workspaceId.trim()) {
+    return req.query.workspaceId.trim();
+  }
+  const body = req.body as { workspaceId?: unknown } | undefined;
+  if (body && typeof body.workspaceId === 'string' && body.workspaceId.trim()) {
+    return body.workspaceId.trim();
+  }
+  return undefined;
+}
+
+export async function getBrainHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const { googleDocBrainId } = await resolveWorkspaceGoogleIds(
+      req.auth!.user.id,
+      extractWorkspaceId(req),
+    );
+    const brain = await getAiBrain(googleDocBrainId);
+    res.json(serializeBrainResponse(brain));
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to fetch Google Doc AI Brain');
+  }
+}
+
+export async function refreshBrainHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const { googleDocBrainId } = await resolveWorkspaceGoogleIds(
+      req.auth!.user.id,
+      extractWorkspaceId(req),
+    );
+    invalidateBrainCache(googleDocBrainId);
+    const brain = await getAiBrain(googleDocBrainId, { forceRefresh: true });
+    res.json(serializeBrainResponse(brain, true));
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to refresh Google Doc AI Brain');
+  }
+}
+
+export async function previewSheetsHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const { googleSheetId } = await resolveWorkspaceGoogleIds(
+      req.auth!.user.id,
+      extractWorkspaceId(req),
+    );
+    const sheet = await getSheetRows(googleSheetId);
+    res.json(serializeSheetPreview(sheet));
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to read Google Sheet rows');
+  }
+}

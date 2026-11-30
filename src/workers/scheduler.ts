@@ -1,0 +1,80 @@
+import cron, { ScheduledTask } from 'node-cron';
+import { decryptSecret } from '../core/crypto.js';
+import {
+  processQueuedStoriesForWorkspace,
+  syncWorkspacePosts,
+} from '../modules/posts/posts.service.js';
+import { WorkspaceConfig } from '../modules/workspaces/workspaces.model.js';
+
+let isSyncRunning = false;
+let mainCronTask: ScheduledTask | null = null;
+let storyCronTask: ScheduledTask | null = null;
+
+/**
+ * Runs scheduled post processing across all workspaces where `autoPostEnabled` is true.
+ */
+export async function syncAllEnabledWorkspaces(): Promise<void> {
+  if (isSyncRunning) {
+    return;
+  }
+
+  isSyncRunning = true;
+  try {
+    const workspaces = await WorkspaceConfig.find({ autoPostEnabled: true });
+    for (const workspace of workspaces) {
+      try {
+        const result = await syncWorkspacePosts(workspace);
+        if (result.processed > 0 || result.storiesPublished > 0) {
+          console.log(
+            `[cron] Synced page "${workspace.name}" (${workspace.fbPageId}): processed=${result.processed}, ok=${result.scheduledOrPublished}, failed=${result.failed}, stories=${result.storiesPublished}`,
+          );
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[cron] Workspace "${workspace.name}" sync failed: ${msg}`);
+      }
+    }
+  } finally {
+    isSyncRunning = false;
+  }
+}
+
+async function publishDueStoriesAcrossWorkspaces(): Promise<void> {
+  const workspaces = await WorkspaceConfig.find({ autoPostEnabled: true });
+  for (const workspace of workspaces) {
+    const token = decryptSecret(workspace.fbPageAccessToken);
+    if (!workspace.fbPageId || !token) continue;
+    const sheetId =
+      workspace.googleSheetId?.trim() ||
+      process.env.DEFAULT_GOOGLE_SHEET_ID?.trim() ||
+      '';
+    await processQueuedStoriesForWorkspace(workspace, token, sheetId);
+  }
+}
+
+/**
+ * Starts background `node-cron` workers for scheduled posting (10m) and exact-time Stories (1m).
+ */
+export function startSchedulerCron(): void {
+  if (process.env.DISABLE_CRON === 'true') {
+    return;
+  }
+  if (!mainCronTask) {
+    mainCronTask = cron.schedule('*/10 * * * *', () => {
+      void syncAllEnabledWorkspaces();
+    });
+  }
+  if (!storyCronTask) {
+    storyCronTask = cron.schedule('* * * * *', () => {
+      void publishDueStoriesAcrossWorkspaces();
+    });
+  }
+  console.log('[cron] Scheduler workers active (sync: */10 * * * *, stories: * * * * *)');
+}
+
+export function stopSchedulerCron(): void {
+  mainCronTask?.stop();
+  storyCronTask?.stop();
+  mainCronTask = null;
+  storyCronTask = null;
+}

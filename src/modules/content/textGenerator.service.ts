@@ -1,0 +1,291 @@
+import { PostType } from '../posts/posts.model.js';
+
+export type TextProvider = 'openrouter' | 'deepseek' | 'gemini';
+
+export interface VideoScenePlan {
+  visualPrompt: string;
+  narration: string;
+  durationSec: number;
+}
+
+export interface GeneratedPostPlan {
+  caption: string;
+  imagePrompt?: string;
+  voiceoverScript?: string;
+  scenes?: VideoScenePlan[];
+  provider: TextProvider;
+}
+
+export class AiConfigError extends Error {
+  readonly statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = 'AiConfigError';
+    this.statusCode = statusCode;
+  }
+}
+
+/**
+ * Returns the active LLM provider based on `AI_TEXT_PROVIDER` or configured API keys.
+ */
+export function getAvailableTextProvider(): TextProvider | null {
+  const preferred = process.env.AI_TEXT_PROVIDER?.trim().toLowerCase();
+  if (preferred === 'openrouter' && process.env.OPENROUTER_API_KEY) return 'openrouter';
+  if (preferred === 'deepseek' && process.env.DEEPSEEK_API_KEY) return 'deepseek';
+  if (preferred === 'gemini' && process.env.GEMINI_API_KEY) return 'gemini';
+
+  if (process.env.OPENROUTER_API_KEY) return 'openrouter';
+  if (process.env.GEMINI_API_KEY) return 'gemini';
+  if (process.env.DEEPSEEK_API_KEY) return 'deepseek';
+  return null;
+}
+
+interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+async function callOpenAiCompatible(
+  url: string,
+  apiKey: string,
+  model: string,
+  messages: ChatMessage[],
+  extraHeaders: Record<string, string> = {},
+): Promise<string> {
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${apiKey}`,
+      ...extraHeaders,
+    },
+    body: JSON.stringify({
+      model,
+      messages,
+      temperature: 0.7,
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`LLM API error (${res.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+  };
+  const content = data.choices?.[0]?.message?.content?.trim();
+  if (!content) {
+    throw new Error('LLM API returned an empty completion');
+  }
+  return content;
+}
+
+async function callGemini(messages: ChatMessage[]): Promise<string> {
+  const apiKey = process.env.GEMINI_API_KEY!;
+  const model = process.env.GEMINI_TEXT_MODEL || 'gemini-2.5-flash';
+  const systemText = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+
+  const contents = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    model,
+  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+      contents,
+      generationConfig: { temperature: 0.7 },
+    }),
+  });
+
+  if (!res.ok) {
+    const errText = await res.text();
+    throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 300)}`);
+  }
+
+  const data = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+  };
+  const text = data.candidates?.[0]?.content?.parts
+    ?.map((p) => p.text || '')
+    .join('')
+    .trim();
+
+  if (!text) {
+    throw new Error('Gemini API returned an empty response');
+  }
+  return text;
+}
+
+async function runTextCompletion(
+  messages: ChatMessage[],
+): Promise<{ content: string; provider: TextProvider }> {
+  const provider = getAvailableTextProvider();
+  if (!provider) {
+    throw new AiConfigError(
+      'No AI text API key is configured. Set OPENROUTER_API_KEY, GEMINI_API_KEY, or DEEPSEEK_API_KEY in backend/.env.',
+      400,
+    );
+  }
+
+  if (provider === 'openrouter') {
+    const content = await callOpenAiCompatible(
+      'https://openrouter.ai/api/v1/chat/completions',
+      process.env.OPENROUTER_API_KEY!,
+      process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash',
+      messages,
+      { 'X-Title': 'AIFeedHQ' },
+    );
+    return { content, provider };
+  }
+
+  if (provider === 'deepseek') {
+    const content = await callOpenAiCompatible(
+      'https://api.deepseek.com/chat/completions',
+      process.env.DEEPSEEK_API_KEY!,
+      process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+      messages,
+    );
+    return { content, provider };
+  }
+
+  const content = await callGemini(messages);
+  return { content, provider };
+}
+
+function parseJsonObject<T>(raw: string): T {
+  const cleaned = raw
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  const jsonSlice = start >= 0 && end > start ? cleaned.slice(start, end + 1) : cleaned;
+  return JSON.parse(jsonSlice) as T;
+}
+
+function buildSystemPrompt(brainContent: string): string {
+  const trimmed = brainContent.trim();
+  if (!trimmed) {
+    throw new AiConfigError(
+      'Google Doc AI Brain content is empty. Populate your connected Google Doc before generating content.',
+      400,
+    );
+  }
+  return trimmed;
+}
+
+/**
+ * Generates structured Facebook post content (caption, image prompt, and/or video scenes)
+ * strictly governed by the live Google Doc AI Brain.
+ */
+export async function generatePostPlan(params: {
+  brainContent: string;
+  postType: PostType;
+  topic: string;
+}): Promise<GeneratedPostPlan> {
+  const systemPrompt = buildSystemPrompt(params.brainContent);
+
+  const schemaHintByType: Record<PostType, string> = {
+    Text: '{"caption": "..."}',
+    Image: '{"caption": "...", "imagePrompt": "..."}',
+    Reel: '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 5}]}',
+    Story: '{"caption": "...", "imagePrompt": "...", "voiceoverScript": "..."}',
+    Long_Video:
+      '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 8}]}',
+  };
+
+  const userPrompt = [
+    `Post_Type: ${params.postType}`,
+    `Post_Topic: ${params.topic}`,
+    '',
+    'Return strictly valid JSON matching this shape (no extra wrapper text):',
+    schemaHintByType[params.postType],
+  ].join('\n');
+
+  const { content, provider } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  const parsed = parseJsonObject<Omit<GeneratedPostPlan, 'provider'>>(content);
+  if (!parsed.caption || typeof parsed.caption !== 'string') {
+    throw new Error('LLM output did not include a valid "caption" field');
+  }
+
+  return {
+    ...parsed,
+    provider,
+  };
+}
+
+/**
+ * Generates a comment auto-reply governed by the live Google Doc AI Brain.
+ */
+export async function generateCommentReply(params: {
+  brainContent: string;
+  postCaption: string;
+  commentText: string;
+  commenterName?: string;
+}): Promise<string> {
+  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const userPrompt = [
+    'Event: Facebook Page Post Comment',
+    params.commenterName ? `Commenter: ${params.commenterName}` : '',
+    params.postCaption ? `Post Caption: ${params.postCaption}` : '',
+    `User Comment: ${params.commentText}`,
+    '',
+    'Return only the final reply text.',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { content } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  return content;
+}
+
+/**
+ * Generates a Messenger DM reply using conversation history and the live Google Doc AI Brain.
+ */
+export async function generateInboxReply(params: {
+  brainContent: string;
+  history: Array<{ role: 'user' | 'assistant'; content: string }>;
+  userMessage: string;
+  senderName?: string;
+}): Promise<string> {
+  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const recentHistory: ChatMessage[] = params.history.slice(-10).map((turn) => ({
+    role: turn.role,
+    content: turn.content,
+  }));
+
+  const currentMessage = params.senderName
+    ? `[Messenger User: ${params.senderName}] ${params.userMessage}`
+    : params.userMessage;
+
+  const { content } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    ...recentHistory,
+    { role: 'user', content: currentMessage },
+  ]);
+
+  return content;
+}

@@ -1,0 +1,211 @@
+import mongoose from 'mongoose';
+import { encryptSecret } from '../../core/crypto.js';
+import { AppError } from '../../core/errors.js';
+import { IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
+
+export interface WorkspaceInputBody {
+  workspaceId?: string;
+  name?: string;
+  googleSheetId?: string;
+  googleDocBrainId?: string;
+  fbPageId?: string;
+  fbPageAccessToken?: string;
+  webhookVerifyToken?: string;
+  autoPostEnabled?: boolean;
+  autoCommentReplyEnabled?: boolean;
+  autoInboxReplyEnabled?: boolean;
+}
+
+interface WorkspaceUpdateFields {
+  name?: string;
+  googleSheetId?: string;
+  googleDocBrainId?: string;
+  fbPageId?: string;
+  fbPageAccessToken?: string;
+  webhookVerifyToken?: string;
+  autoPostEnabled?: boolean;
+  autoCommentReplyEnabled?: boolean;
+  autoInboxReplyEnabled?: boolean;
+}
+
+function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
+  const updateFields: WorkspaceUpdateFields = {};
+  if (typeof body.name === 'string' && body.name.trim()) {
+    updateFields.name = body.name.trim();
+  }
+  if (typeof body.googleSheetId === 'string') {
+    updateFields.googleSheetId = body.googleSheetId.trim();
+  }
+  if (typeof body.googleDocBrainId === 'string') {
+    updateFields.googleDocBrainId = body.googleDocBrainId.trim();
+  }
+  if (typeof body.fbPageId === 'string') {
+    updateFields.fbPageId = body.fbPageId.trim();
+  }
+  if (typeof body.webhookVerifyToken === 'string') {
+    updateFields.webhookVerifyToken = body.webhookVerifyToken.trim();
+  }
+  if (typeof body.autoPostEnabled === 'boolean') {
+    updateFields.autoPostEnabled = body.autoPostEnabled;
+  }
+  if (typeof body.autoCommentReplyEnabled === 'boolean') {
+    updateFields.autoCommentReplyEnabled = body.autoCommentReplyEnabled;
+  }
+  if (typeof body.autoInboxReplyEnabled === 'boolean') {
+    updateFields.autoInboxReplyEnabled = body.autoInboxReplyEnabled;
+  }
+  if (typeof body.fbPageAccessToken === 'string' && body.fbPageAccessToken.trim() !== '') {
+    updateFields.fbPageAccessToken = encryptSecret(body.fbPageAccessToken.trim());
+  }
+  return updateFields;
+}
+
+/**
+ * Resolves a workspace belonging to `userId` by optional `workspaceId`, or falls back to the first one.
+ */
+export async function resolveUserWorkspace(
+  userId: string,
+  workspaceId?: string,
+): Promise<IWorkspaceConfig | null> {
+  const trimmedId = workspaceId?.trim();
+  if (trimmedId) {
+    if (!mongoose.Types.ObjectId.isValid(trimmedId)) {
+      return null;
+    }
+    return WorkspaceConfig.findOne({ _id: trimmedId, userId });
+  }
+  return WorkspaceConfig.findOne({ userId }).sort({ createdAt: 1 });
+}
+
+/**
+ * Resolves effective Google Sheet and Doc Brain IDs for a user workspace with env defaults.
+ */
+export async function resolveWorkspaceGoogleIds(
+  userId: string,
+  workspaceId?: string,
+): Promise<{ googleSheetId: string; googleDocBrainId: string }> {
+  const config = await resolveUserWorkspace(userId, workspaceId);
+  return {
+    googleSheetId:
+      config?.googleSheetId?.trim() || process.env.DEFAULT_GOOGLE_SHEET_ID?.trim() || '',
+    googleDocBrainId:
+      config?.googleDocBrainId?.trim() ||
+      process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
+      '',
+  };
+}
+
+export async function listUserWorkspaces(userId: string): Promise<IWorkspaceConfig[]> {
+  return WorkspaceConfig.find({ userId }).sort({ createdAt: 1 });
+}
+
+export async function createWorkspace(
+  userId: string,
+  body: WorkspaceInputBody,
+): Promise<IWorkspaceConfig> {
+  const fbPageId = body.fbPageId?.trim() || '';
+
+  if (fbPageId) {
+    const duplicate = await WorkspaceConfig.findOne({ userId, fbPageId });
+    if (duplicate) {
+      throw new AppError(
+        `Facebook Page ID ${fbPageId} is already connected in "${duplicate.name}".`,
+        409,
+        'CONFLICT',
+      );
+    }
+  }
+
+  const fields = buildUpdateFields(body);
+  return WorkspaceConfig.create({
+    userId,
+    name: (typeof fields.name === 'string' && fields.name) || 'Facebook Page',
+    googleSheetId: fields.googleSheetId ?? '',
+    googleDocBrainId: fields.googleDocBrainId ?? '',
+    fbPageId,
+    fbPageAccessToken: fields.fbPageAccessToken ?? '',
+    webhookVerifyToken: fields.webhookVerifyToken ?? '',
+    autoPostEnabled: fields.autoPostEnabled ?? false,
+    autoCommentReplyEnabled: fields.autoCommentReplyEnabled ?? false,
+    autoInboxReplyEnabled: fields.autoInboxReplyEnabled ?? false,
+  });
+}
+
+export async function updateWorkspace(
+  userId: string,
+  id: string,
+  body: WorkspaceInputBody,
+): Promise<IWorkspaceConfig> {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
+  }
+
+  const fbPageId = body.fbPageId?.trim();
+  if (fbPageId) {
+    const duplicate = await WorkspaceConfig.findOne({
+      userId,
+      fbPageId,
+      _id: { $ne: id },
+    });
+    if (duplicate) {
+      throw new AppError(
+        `Facebook Page ID ${fbPageId} is already used by "${duplicate.name}".`,
+        409,
+        'CONFLICT',
+      );
+    }
+  }
+
+  const fields = buildUpdateFields(body);
+  const updated = await WorkspaceConfig.findOneAndUpdate(
+    { _id: id, userId },
+    { $set: fields },
+    { returnDocument: 'after' },
+  );
+
+  if (!updated) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  return updated;
+}
+
+export async function deleteWorkspace(userId: string, id: string): Promise<void> {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
+  }
+
+  const deleted = await WorkspaceConfig.findOneAndDelete({ _id: id, userId });
+  if (!deleted) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+}
+
+export async function upsertLegacyWorkspace(
+  userId: string,
+  body: WorkspaceInputBody,
+): Promise<IWorkspaceConfig | null> {
+  const existing = await resolveUserWorkspace(userId, body.workspaceId);
+  const fields = buildUpdateFields(body);
+
+  if (!existing) {
+    return WorkspaceConfig.create({
+      userId,
+      name: (typeof fields.name === 'string' && fields.name) || 'Primary Page',
+      googleSheetId: fields.googleSheetId ?? '',
+      googleDocBrainId: fields.googleDocBrainId ?? '',
+      fbPageId: fields.fbPageId ?? '',
+      fbPageAccessToken: fields.fbPageAccessToken ?? '',
+      webhookVerifyToken: fields.webhookVerifyToken ?? '',
+      autoPostEnabled: fields.autoPostEnabled ?? false,
+      autoCommentReplyEnabled: fields.autoCommentReplyEnabled ?? false,
+      autoInboxReplyEnabled: fields.autoInboxReplyEnabled ?? false,
+    });
+  }
+
+  return WorkspaceConfig.findOneAndUpdate(
+    { _id: existing._id, userId },
+    { $set: fields },
+    { returnDocument: 'after' },
+  );
+}

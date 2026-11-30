@@ -1,0 +1,58 @@
+import { decryptSecret, maskSecret } from '../../core/crypto.js';
+import { IWorkspaceConfig } from './workspaces.model.js';
+
+/**
+ * Serializes a workspace document while strictly masking `fbPageAccessToken`.
+ */
+export function serializeWorkspace(doc: IWorkspaceConfig | null) {
+  const defaultSheetId = process.env.DEFAULT_GOOGLE_SHEET_ID || '';
+  const defaultDocBrainId = process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID || '';
+
+  if (!doc) {
+    return {
+      id: '',
+      name: 'Primary Page',
+      googleSheetId: defaultSheetId,
+      googleDocBrainId: defaultDocBrainId,
+      fbPageId: '',
+      hasFbPageAccessToken: false,
+      fbPageAccessTokenPreview: '',
+      webhookVerifyToken: '',
+      autoPostEnabled: false,
+      autoCommentReplyEnabled: false,
+      autoInboxReplyEnabled: false,
+    };
+  }
+
+  let decryptedToken = '';
+  try {
+    decryptedToken = decryptSecret(doc.fbPageAccessToken);
+  } catch {
+    decryptedToken = '';
+  }
+
+  return {
+    id: doc._id.toString(),
+    name: doc.name || 'Primary Page',
+    googleSheetId: doc.googleSheetId || defaultSheetId,
+    googleDocBrainId: doc.googleDocBrainId || defaultDocBrainId,
+    fbPageId: doc.fbPageId,
+    hasFbPageAccessToken: Boolean(decryptedToken),
+    fbPageAccessTokenPreview: maskSecret(decryptedToken),
+    webhookVerifyToken: doc.webhookVerifyToken,
+    autoPostEnabled: doc.autoPostEnabled,
+    autoCommentReplyEnabled: doc.autoCommentReplyEnabled,
+    autoInboxReplyEnabled: doc.autoInboxReplyEnabled,
+    createdAt: doc.createdAt,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+/**
+ * Serializes a list of workspaces for list responses.
+ */
+export function serializeWorkspaces(docs: IWorkspaceConfig[]) {
+  return {
+    workspaces: docs.map((doc) => serializeWorkspace(doc)),
+  };
+}
