@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { sendControllerError } from '../../core/errors.js';
+import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { resolveWorkspaceGoogleIds } from '../workspaces/workspaces.service.js';
 import { getAiBrain, invalidateBrainCache } from './brain.service.js';
 import { serializeBrainResponse, serializeSheetPreview } from './google.view.js';
@@ -19,11 +19,11 @@ function extractWorkspaceId(req: Request): string | undefined {
 export async function getBrainHandler(req: Request, res: Response): Promise<void> {
   try {
     const { googleDocBrainId } = await resolveWorkspaceGoogleIds(
-      req.auth!.user.id,
+      req.tenant!.id,
       extractWorkspaceId(req),
     );
     const brain = await getAiBrain(googleDocBrainId);
-    res.json(serializeBrainResponse(brain));
+    sendApiSuccess(req, res, serializeBrainResponse(brain));
   } catch (err) {
     sendControllerError(res, err, 'Failed to fetch Google Doc AI Brain');
   }
@@ -32,12 +32,12 @@ export async function getBrainHandler(req: Request, res: Response): Promise<void
 export async function refreshBrainHandler(req: Request, res: Response): Promise<void> {
   try {
     const { googleDocBrainId } = await resolveWorkspaceGoogleIds(
-      req.auth!.user.id,
+      req.tenant!.id,
       extractWorkspaceId(req),
     );
     invalidateBrainCache(googleDocBrainId);
     const brain = await getAiBrain(googleDocBrainId, { forceRefresh: true });
-    res.json(serializeBrainResponse(brain, true));
+    sendApiSuccess(req, res, serializeBrainResponse(brain, true));
   } catch (err) {
     sendControllerError(res, err, 'Failed to refresh Google Doc AI Brain');
   }
@@ -46,11 +46,11 @@ export async function refreshBrainHandler(req: Request, res: Response): Promise<
 export async function previewSheetsHandler(req: Request, res: Response): Promise<void> {
   try {
     const { googleSheetId } = await resolveWorkspaceGoogleIds(
-      req.auth!.user.id,
+      req.tenant!.id,
       extractWorkspaceId(req),
     );
     const sheet = await getSheetRows(googleSheetId);
-    res.json(serializeSheetPreview(sheet));
+    sendApiSuccess(req, res, serializeSheetPreview(sheet));
   } catch (err) {
     sendControllerError(res, err, 'Failed to read Google Sheet rows');
   }

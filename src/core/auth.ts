@@ -24,6 +24,16 @@ export const auth = betterAuth({
     client: getMongoClient(),
   }),
   trustedOrigins: getAllowedOrigins(),
+  user: {
+    additionalFields: {
+      platformRole: {
+        type: 'string',
+        required: false,
+        defaultValue: 'USER',
+        input: false,
+      },
+    },
+  },
   emailAndPassword: {
     enabled: true,
   },

@@ -3,6 +3,7 @@ import mongoose, { Document, Model, Schema } from 'mongoose';
 export type InteractionType = 'comment' | 'message';
 
 export interface IInteractionLog extends Document {
+  tenantId: string;
   userId: string;
   workspaceId: string;
   fbPageId: string;
@@ -18,6 +19,7 @@ export interface IInteractionLog extends Document {
 
 const interactionLogSchema = new Schema<IInteractionLog>(
   {
+    tenantId: { type: String, default: '', index: true },
     userId: { type: String, required: true, index: true },
     workspaceId: { type: String, default: '', index: true },
     fbPageId: { type: String, default: '' },
@@ -39,6 +41,8 @@ const interactionLogSchema = new Schema<IInteractionLog>(
     collection: 'interaction_logs',
   },
 );
+
+interactionLogSchema.index({ tenantId: 1, timestamp: -1 });
 
 export const InteractionLog: Model<IInteractionLog> =
   (mongoose.models.InteractionLog as Model<IInteractionLog>) ||

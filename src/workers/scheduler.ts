@@ -1,6 +1,7 @@
 import cron, { ScheduledTask } from 'node-cron';
 import { decryptSecret } from '../core/crypto.js';
 import {
+  isTenantActive,
   processQueuedStoriesForWorkspace,
   syncWorkspacePosts,
 } from '../modules/posts/posts.service.js';
@@ -23,6 +24,9 @@ export async function syncAllEnabledWorkspaces(): Promise<void> {
     const workspaces = await WorkspaceConfig.find({ autoPostEnabled: true });
     for (const workspace of workspaces) {
       try {
+        if (!(await isTenantActive(workspace.tenantId))) {
+          continue;
+        }
         const result = await syncWorkspacePosts(workspace);
         if (result.processed > 0 || result.storiesPublished > 0) {
           console.log(
@@ -42,6 +46,7 @@ export async function syncAllEnabledWorkspaces(): Promise<void> {
 async function publishDueStoriesAcrossWorkspaces(): Promise<void> {
   const workspaces = await WorkspaceConfig.find({ autoPostEnabled: true });
   for (const workspace of workspaces) {
+    if (!(await isTenantActive(workspace.tenantId))) continue;
     const token = decryptSecret(workspace.fbPageAccessToken);
     if (!workspace.fbPageId || !token) continue;
     const sheetId =

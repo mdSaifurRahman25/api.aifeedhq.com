@@ -1,5 +1,7 @@
 import { Router } from 'express';
+import { requireTenantRole } from '../../middleware/rbac.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
+import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
   createWorkspaceHandler,
   deleteWorkspaceHandler,
@@ -12,14 +14,22 @@ import {
 export const workspacesRouter = Router();
 export const legacyWorkspaceRouter = Router();
 
-workspacesRouter.use(requireAuth);
-legacyWorkspaceRouter.use(requireAuth);
+workspacesRouter.use(requireAuth, requireTenantContext);
+legacyWorkspaceRouter.use(requireAuth, requireTenantContext);
 
 workspacesRouter.get('/', listWorkspacesHandler);
-workspacesRouter.post('/', createWorkspaceHandler);
-workspacesRouter.put('/:id', updateWorkspaceHandler);
-workspacesRouter.delete('/:id', deleteWorkspaceHandler);
+workspacesRouter.post('/', requireTenantRole(['TENANT_ADMIN']), createWorkspaceHandler);
+workspacesRouter.put('/:id', requireTenantRole(['TENANT_ADMIN']), updateWorkspaceHandler);
+workspacesRouter.delete(
+  '/:id',
+  requireTenantRole(['TENANT_ADMIN']),
+  deleteWorkspaceHandler,
+);
 
 // Backward-compatible single-workspace endpoints (/api/workspace)
 legacyWorkspaceRouter.get('/', getLegacyWorkspaceHandler);
-legacyWorkspaceRouter.put('/', saveLegacyWorkspaceHandler);
+legacyWorkspaceRouter.put(
+  '/',
+  requireTenantRole(['TENANT_ADMIN']),
+  saveLegacyWorkspaceHandler,
+);

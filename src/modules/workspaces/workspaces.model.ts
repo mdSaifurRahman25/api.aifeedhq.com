@@ -1,6 +1,7 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
 
 export interface IWorkspaceConfig extends Document {
+  tenantId: string;
   userId: string;
   name: string;
   googleSheetId: string;
@@ -17,6 +18,7 @@ export interface IWorkspaceConfig extends Document {
 
 const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
   {
+    tenantId: { type: String, default: '', index: true },
     userId: { type: String, required: true, index: true },
     name: { type: String, default: 'Primary Page' },
     googleSheetId: { type: String, default: '' },
@@ -34,6 +36,7 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
   },
 );
 
+workspaceConfigSchema.index({ tenantId: 1, createdAt: 1 });
 workspaceConfigSchema.index({ userId: 1, createdAt: 1 });
 
 export const WorkspaceConfig: Model<IWorkspaceConfig> =

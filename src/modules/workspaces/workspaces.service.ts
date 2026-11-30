@@ -61,10 +61,10 @@ function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
 }
 
 /**
- * Resolves a workspace belonging to `userId` by optional `workspaceId`, or falls back to the first one.
+ * Resolves a workspace strictly scoped to `tenantId`.
  */
-export async function resolveUserWorkspace(
-  userId: string,
+export async function resolveTenantWorkspace(
+  tenantId: string,
   workspaceId?: string,
 ): Promise<IWorkspaceConfig | null> {
   const trimmedId = workspaceId?.trim();
@@ -72,19 +72,19 @@ export async function resolveUserWorkspace(
     if (!mongoose.Types.ObjectId.isValid(trimmedId)) {
       return null;
     }
-    return WorkspaceConfig.findOne({ _id: trimmedId, userId });
+    return WorkspaceConfig.findOne({ _id: trimmedId, tenantId });
   }
-  return WorkspaceConfig.findOne({ userId }).sort({ createdAt: 1 });
+  return WorkspaceConfig.findOne({ tenantId }).sort({ createdAt: 1 });
 }
 
 /**
- * Resolves effective Google Sheet and Doc Brain IDs for a user workspace with env defaults.
+ * Resolves effective Google Sheet and Doc Brain IDs for a tenant workspace with env defaults.
  */
 export async function resolveWorkspaceGoogleIds(
-  userId: string,
+  tenantId: string,
   workspaceId?: string,
 ): Promise<{ googleSheetId: string; googleDocBrainId: string }> {
-  const config = await resolveUserWorkspace(userId, workspaceId);
+  const config = await resolveTenantWorkspace(tenantId, workspaceId);
   return {
     googleSheetId:
       config?.googleSheetId?.trim() || process.env.DEFAULT_GOOGLE_SHEET_ID?.trim() || '',
@@ -95,18 +95,21 @@ export async function resolveWorkspaceGoogleIds(
   };
 }
 
-export async function listUserWorkspaces(userId: string): Promise<IWorkspaceConfig[]> {
-  return WorkspaceConfig.find({ userId }).sort({ createdAt: 1 });
+export async function listTenantWorkspaces(
+  tenantId: string,
+): Promise<IWorkspaceConfig[]> {
+  return WorkspaceConfig.find({ tenantId }).sort({ createdAt: 1 });
 }
 
 export async function createWorkspace(
+  tenantId: string,
   userId: string,
   body: WorkspaceInputBody,
 ): Promise<IWorkspaceConfig> {
   const fbPageId = body.fbPageId?.trim() || '';
 
   if (fbPageId) {
-    const duplicate = await WorkspaceConfig.findOne({ userId, fbPageId });
+    const duplicate = await WorkspaceConfig.findOne({ tenantId, fbPageId });
     if (duplicate) {
       throw new AppError(
         `Facebook Page ID ${fbPageId} is already connected in "${duplicate.name}".`,
@@ -118,6 +121,7 @@ export async function createWorkspace(
 
   const fields = buildUpdateFields(body);
   return WorkspaceConfig.create({
+    tenantId,
     userId,
     name: (typeof fields.name === 'string' && fields.name) || 'Facebook Page',
     googleSheetId: fields.googleSheetId ?? '',
@@ -132,7 +136,7 @@ export async function createWorkspace(
 }
 
 export async function updateWorkspace(
-  userId: string,
+  tenantId: string,
   id: string,
   body: WorkspaceInputBody,
 ): Promise<IWorkspaceConfig> {
@@ -143,7 +147,7 @@ export async function updateWorkspace(
   const fbPageId = body.fbPageId?.trim();
   if (fbPageId) {
     const duplicate = await WorkspaceConfig.findOne({
-      userId,
+      tenantId,
       fbPageId,
       _id: { $ne: id },
     });
@@ -158,7 +162,7 @@ export async function updateWorkspace(
 
   const fields = buildUpdateFields(body);
   const updated = await WorkspaceConfig.findOneAndUpdate(
-    { _id: id, userId },
+    { _id: id, tenantId },
     { $set: fields },
     { returnDocument: 'after' },
   );
@@ -170,26 +174,28 @@ export async function updateWorkspace(
   return updated;
 }
 
-export async function deleteWorkspace(userId: string, id: string): Promise<void> {
+export async function deleteWorkspace(tenantId: string, id: string): Promise<void> {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
   }
 
-  const deleted = await WorkspaceConfig.findOneAndDelete({ _id: id, userId });
+  const deleted = await WorkspaceConfig.findOneAndDelete({ _id: id, tenantId });
   if (!deleted) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
 }
 
 export async function upsertLegacyWorkspace(
+  tenantId: string,
   userId: string,
   body: WorkspaceInputBody,
 ): Promise<IWorkspaceConfig | null> {
-  const existing = await resolveUserWorkspace(userId, body.workspaceId);
+  const existing = await resolveTenantWorkspace(tenantId, body.workspaceId);
   const fields = buildUpdateFields(body);
 
   if (!existing) {
     return WorkspaceConfig.create({
+      tenantId,
       userId,
       name: (typeof fields.name === 'string' && fields.name) || 'Primary Page',
       googleSheetId: fields.googleSheetId ?? '',
@@ -204,7 +210,7 @@ export async function upsertLegacyWorkspace(
   }
 
   return WorkspaceConfig.findOneAndUpdate(
-    { _id: existing._id, userId },
+    { _id: existing._id, tenantId },
     { $set: fields },
     { returnDocument: 'after' },
   );

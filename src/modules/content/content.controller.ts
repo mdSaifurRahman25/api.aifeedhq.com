@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { AppError, sendControllerError } from '../../core/errors.js';
+import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PostType } from '../posts/posts.model.js';
 import {
   generateContentForPost,
@@ -16,10 +16,10 @@ const VALID_TYPES = new Set<PostType>([
   'Long_Video',
 ]);
 
-export async function getCapabilitiesHandler(_req: Request, res: Response): Promise<void> {
+export async function getCapabilitiesHandler(req: Request, res: Response): Promise<void> {
   try {
     const capabilities = await getMediaCapabilities();
-    res.json(serializeCapabilities(capabilities));
+    sendApiSuccess(req, res, serializeCapabilities(capabilities));
   } catch (err) {
     sendControllerError(res, err, 'Failed to detect media capabilities');
   }
@@ -41,7 +41,7 @@ export async function generateContentHandler(req: Request, res: Response): Promi
     }
 
     const brainContent = await resolveBrainContentForGeneration({
-      userId: req.auth!.user.id,
+      tenantId: req.tenant!.id,
       workspaceId: body.workspaceId,
       brainText: body.brainText,
     });
@@ -52,7 +52,7 @@ export async function generateContentHandler(req: Request, res: Response): Promi
       brainContent,
     });
 
-    res.json(serializeGeneratedContent(result));
+    sendApiSuccess(req, res, serializeGeneratedContent(result));
   } catch (err) {
     sendControllerError(res, err, 'Content generation failed');
   }

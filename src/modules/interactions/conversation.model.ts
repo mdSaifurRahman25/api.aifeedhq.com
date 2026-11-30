@@ -7,6 +7,7 @@ export interface IConversationTurn {
 }
 
 export interface IMessengerConversation extends Document {
+  tenantId: string;
   userId: string;
   pageId: string;
   senderId: string;
@@ -26,6 +27,7 @@ const conversationTurnSchema = new Schema<IConversationTurn>(
 
 const messengerConversationSchema = new Schema<IMessengerConversation>(
   {
+    tenantId: { type: String, default: '', index: true },
     userId: { type: String, required: true },
     pageId: { type: String, required: true },
     senderId: { type: String, required: true },

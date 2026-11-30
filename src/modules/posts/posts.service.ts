@@ -3,8 +3,9 @@ import { AppError } from '../../core/errors.js';
 import { generateContentForPost } from '../content/content.service.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
+import { Tenant } from '../tenants/tenants.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
-import { resolveUserWorkspace } from '../workspaces/workspaces.service.js';
+import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
 import { publishPostToMeta, publishStoryLive } from './metaPublisher.service.js';
 import { PostLog } from './posts.model.js';
 
@@ -21,11 +22,22 @@ export interface SyncSummary {
   }>;
 }
 
+export async function isTenantActive(tenantId?: string): Promise<boolean> {
+  if (!tenantId) return true;
+  const tenant = await Tenant.findById(tenantId).select('status').lean();
+  if (!tenant) return false;
+  return tenant.status === 'active';
+}
+
 export async function processQueuedStoriesForWorkspace(
   workspace: IWorkspaceConfig,
   accessToken: string,
   googleSheetId: string,
 ): Promise<number> {
+  if (!(await isTenantActive(workspace.tenantId))) {
+    return 0;
+  }
+
   const workspaceId = workspace._id.toString();
   const dueStories = await PostLog.find({
     workspaceId,
@@ -71,6 +83,14 @@ export async function processQueuedStoriesForWorkspace(
 export async function syncWorkspacePosts(
   workspace: IWorkspaceConfig,
 ): Promise<SyncSummary> {
+  if (!(await isTenantActive(workspace.tenantId))) {
+    throw new AppError(
+      `[${workspace.name}] Organization is suspended.`,
+      403,
+      'FORBIDDEN',
+    );
+  }
+
   const workspaceId = workspace._id.toString();
   const googleSheetId =
     workspace.googleSheetId?.trim() ||
@@ -127,6 +147,7 @@ export async function syncWorkspacePosts(
       { workspaceId, postId },
       {
         $set: {
+          tenantId: workspace.tenantId || '',
           userId: workspace.userId,
           fbPageId: workspace.fbPageId,
           sheetRowIndex: row.rowIndex,
@@ -215,13 +236,13 @@ export async function syncWorkspacePosts(
 }
 
 export async function triggerManualPostSync(params: {
-  userId: string;
+  tenantId: string;
   workspaceId?: string;
   syncAll?: boolean;
 }): Promise<SyncSummary> {
   if (params.syncAll) {
     const enabledWorkspaces = await WorkspaceConfig.find({
-      userId: params.userId,
+      tenantId: params.tenantId,
       autoPostEnabled: true,
     }).sort({ createdAt: 1 });
 
@@ -253,7 +274,7 @@ export async function triggerManualPostSync(params: {
     return combined;
   }
 
-  const workspace = await resolveUserWorkspace(params.userId, params.workspaceId);
+  const workspace = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
   if (!workspace) {
     throw new AppError(
       'Workspace is not configured yet. Save Google and Facebook settings first.',
@@ -265,8 +286,8 @@ export async function triggerManualPostSync(params: {
   return syncWorkspacePosts(workspace);
 }
 
-export async function listPostLogs(userId: string, workspaceId?: string) {
-  const filter: Record<string, unknown> = { userId };
+export async function listPostLogs(tenantId: string, workspaceId?: string) {
+  const filter: Record<string, unknown> = { tenantId };
   if (workspaceId && workspaceId.trim()) {
     filter.workspaceId = workspaceId.trim();
   }

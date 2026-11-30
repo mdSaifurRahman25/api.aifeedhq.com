@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { getAiBrain } from '../google/brain.service.js';
 import { PostType } from '../posts/posts.model.js';
-import { resolveUserWorkspace } from '../workspaces/workspaces.service.js';
+import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
 import {
   checkFfmpegAvailable,
   renderLongVideo,
@@ -46,7 +46,7 @@ export async function getMediaCapabilities() {
 }
 
 export async function resolveBrainContentForGeneration(params: {
-  userId: string;
+  tenantId: string;
   workspaceId?: string;
   brainText?: string;
 }): Promise<string> {
@@ -55,7 +55,7 @@ export async function resolveBrainContentForGeneration(params: {
     return overrideText;
   }
 
-  const config = await resolveUserWorkspace(params.userId, params.workspaceId);
+  const config = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
   const docId =
     config?.googleDocBrainId?.trim() ||
     process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||

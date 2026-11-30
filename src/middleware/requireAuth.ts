@@ -2,11 +2,15 @@ import { fromNodeHeaders } from 'better-auth/node';
 import { NextFunction, Request, Response } from 'express';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { auth, authBaseUrl } from '../core/auth.js';
+import { sendControllerError, AppError } from '../core/errors.js';
+import { findPlatformUserById, PlatformRole } from '../core/userLookup.js';
+import { TenantRole } from '../modules/tenants/tenants.model.js';
 
 export interface AuthenticatedUser {
   id: string;
   email?: string;
   name?: string;
+  platformRole: PlatformRole;
 }
 
 export interface AuthContext {
@@ -14,10 +18,19 @@ export interface AuthContext {
   user: AuthenticatedUser;
 }
 
+export interface TenantContext {
+  id: string;
+  name: string;
+  slug: string;
+  status: 'active' | 'suspended';
+  role: TenantRole;
+}
+
 declare global {
   namespace Express {
     interface Request {
       auth?: AuthContext;
+      tenant?: TenantContext;
       rawBody?: Buffer;
     }
   }
@@ -39,7 +52,7 @@ function looksLikeJwt(token: string): boolean {
 
 /**
  * Verifies incoming requests using either a Better Auth JWT (via JWKS)
- * or a Better Auth session (cookie or bearer session token).
+ * or a Better Auth session (cookie or bearer session token), and loads `platformRole`.
  */
 export async function requireAuth(
   req: Request,
@@ -56,16 +69,27 @@ export async function requireAuth(
       });
 
       if (!payload.sub) {
-        res.status(401).json({ error: 'Invalid JWT subject' });
+        sendControllerError(
+          res,
+          new AppError('Invalid JWT subject', 401, 'UNAUTHORIZED'),
+          'Unauthorized',
+          401,
+        );
         return;
       }
 
+      const dbUser = await findPlatformUserById(payload.sub);
       req.auth = {
         authType: 'jwt',
         user: {
           id: payload.sub,
-          email: typeof payload.email === 'string' ? payload.email : undefined,
-          name: typeof payload.name === 'string' ? payload.name : undefined,
+          email:
+            dbUser?.email ||
+            (typeof payload.email === 'string' ? payload.email : undefined),
+          name:
+            dbUser?.name ||
+            (typeof payload.name === 'string' ? payload.name : undefined),
+          platformRole: dbUser?.platformRole || 'USER',
         },
       };
       next();
@@ -77,20 +101,32 @@ export async function requireAuth(
     });
 
     if (!session) {
-      res.status(401).json({ error: 'Unauthorized' });
+      sendControllerError(
+        res,
+        new AppError('Unauthorized', 401, 'UNAUTHORIZED'),
+        'Unauthorized',
+        401,
+      );
       return;
     }
 
+    const dbUser = await findPlatformUserById(session.user.id);
     req.auth = {
       authType: 'session',
       user: {
         id: session.user.id,
-        email: session.user.email,
-        name: session.user.name,
+        email: dbUser?.email || session.user.email,
+        name: dbUser?.name || session.user.name,
+        platformRole: dbUser?.platformRole || 'USER',
       },
     };
     next();
   } catch {
-    res.status(401).json({ error: 'Unauthorized' });
+    sendControllerError(
+      res,
+      new AppError('Unauthorized', 401, 'UNAUTHORIZED'),
+      'Unauthorized',
+      401,
+    );
   }
 }

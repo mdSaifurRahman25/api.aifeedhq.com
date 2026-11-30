@@ -80,9 +80,15 @@ async function migrateMultiPageIndexesAndBackfill(db: Db): Promise<void> {
     if (postExists) {
       await postCollection.createIndex({ workspaceId: 1, postId: 1 }, { unique: true });
     }
+
+    // Backfill personal Tenants and `tenantId` onto legacy WorkspaceConfig / logs.
+    const { backfillLegacyTenantRecords } = await import(
+      '../modules/tenants/tenants.service.js'
+    );
+    await backfillLegacyTenantRecords();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn('[db] Multi-page migration warning:', msg);
+    console.warn('[db] Multi-page/tenant migration warning:', msg);
   }
 }
 

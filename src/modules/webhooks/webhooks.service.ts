@@ -11,6 +11,7 @@ import {
   replyToComment,
   sendMessengerMessage,
 } from '../posts/metaPublisher.service.js';
+import { isTenantActive } from '../posts/posts.service.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 
 export interface MetaWebhookPayload {
@@ -91,6 +92,7 @@ async function handleCommentEvent(
   const fbReplyId = await replyToComment(value.comment_id, aiReply, accessToken);
 
   await InteractionLog.create({
+    tenantId: workspace.tenantId || '',
     userId: workspace.userId,
     workspaceId: workspace._id.toString(),
     fbPageId: workspace.fbPageId,
@@ -159,6 +161,7 @@ async function handleMessagingEvent(
   await MessengerConversation.findOneAndUpdate(
     { userId: workspace.userId, pageId: workspace.fbPageId, senderId },
     {
+      $set: { tenantId: workspace.tenantId || '' },
       $push: {
         messages: {
           $each: [
@@ -178,6 +181,7 @@ async function handleMessagingEvent(
   );
 
   await InteractionLog.create({
+    tenantId: workspace.tenantId || '',
     userId: workspace.userId,
     workspaceId: workspace._id.toString(),
     fbPageId: workspace.fbPageId,
@@ -203,7 +207,7 @@ export async function processFacebookWebhook(payload: MetaWebhookPayload): Promi
   for (const entry of payload.entry) {
     const pageId = entry.id || '';
     const workspace = await resolveWorkspaceByPageId(pageId);
-    if (!workspace) {
+    if (!workspace || !(await isTenantActive(workspace.tenantId))) {
       continue;
     }
 

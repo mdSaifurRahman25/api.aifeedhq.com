@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { sendControllerError } from '../../core/errors.js';
+import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { listInteractionLogs } from './interactions.service.js';
 import { serializeInteractionLogs } from './interactions.view.js';
 
@@ -10,8 +10,8 @@ export async function getInteractionLogsHandler(
   try {
     const workspaceId =
       typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
-    const logs = await listInteractionLogs(req.auth!.user.id, workspaceId);
-    res.json(serializeInteractionLogs(logs));
+    const logs = await listInteractionLogs(req.tenant!.id, workspaceId);
+    sendApiSuccess(req, res, serializeInteractionLogs(logs));
   } catch (err) {
     sendControllerError(res, err, 'Failed to load interaction logs');
   }

@@ -1,0 +1,44 @@
+import { Router } from 'express';
+import { requirePlatformRole } from '../../middleware/rbac.js';
+import { requireAuth } from '../../middleware/requireAuth.js';
+import {
+  getTenantDiagnosticsHandler,
+  listAdminTenantsHandler,
+  listAuditLogsHandler,
+  listPlatformUsersHandler,
+  retryPostJobHandler,
+  updatePlatformUserRoleHandler,
+  updateTenantStatusHandler,
+} from './admin.controller.js';
+
+export const adminRouter = Router();
+
+adminRouter.use(requireAuth);
+adminRouter.use(requirePlatformRole(['PLATFORM_OPERATOR', 'SUPER_ADMIN']));
+
+// Support & Operator read/retry endpoints
+adminRouter.get('/tenants', listAdminTenantsHandler);
+adminRouter.get('/tenants/:tenantId/diagnostics', getTenantDiagnosticsHandler);
+adminRouter.post('/posts/:postLogId/retry', retryPostJobHandler);
+
+// SUPER_ADMIN-only mutations & audit logs
+adminRouter.patch(
+  '/tenants/:tenantId/status',
+  requirePlatformRole(['SUPER_ADMIN']),
+  updateTenantStatusHandler,
+);
+adminRouter.get(
+  '/audit-logs',
+  requirePlatformRole(['SUPER_ADMIN']),
+  listAuditLogsHandler,
+);
+adminRouter.get(
+  '/users',
+  requirePlatformRole(['SUPER_ADMIN']),
+  listPlatformUsersHandler,
+);
+adminRouter.patch(
+  '/users/:userId/role',
+  requirePlatformRole(['SUPER_ADMIN']),
+  updatePlatformUserRoleHandler,
+);

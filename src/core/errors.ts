@@ -1,4 +1,5 @@
-import { Response } from 'express';
+import crypto from 'node:crypto';
+import { Request, Response } from 'express';
 
 export type ApiErrorCode =
   | 'VALIDATION_ERROR'
@@ -33,35 +34,95 @@ export class AppError extends Error {
   }
 }
 
+function defaultCodeForStatus(statusCode: number): ApiErrorCode {
+  if (statusCode === 401) return 'UNAUTHORIZED';
+  if (statusCode === 402) return 'QUOTA_EXCEEDED';
+  if (statusCode === 403) return 'FORBIDDEN';
+  if (statusCode === 404) return 'NOT_FOUND';
+  if (statusCode === 409) return 'CONFLICT';
+  if (statusCode === 429) return 'RATE_LIMITED';
+  if (statusCode >= 502) return 'UPSTREAM_PROVIDER_ERROR';
+  if (statusCode >= 500) return 'INTERNAL_ERROR';
+  return 'VALIDATION_ERROR';
+}
+
 /**
- * Resolves status code & message from known domain/app errors without leaking internals.
+ * Resolves status code, canonical error code, message, and optional details.
  */
-export function getErrorStatusAndMessage(
+export function resolveErrorPayload(
   err: unknown,
   fallbackMessage: string,
   defaultStatus = 500,
-): { statusCode: number; message: string } {
+): {
+  statusCode: number;
+  code: ApiErrorCode;
+  message: string;
+  details?: Record<string, unknown>;
+} {
   if (err instanceof AppError) {
-    return { statusCode: err.statusCode, message: err.message };
+    return {
+      statusCode: err.statusCode,
+      code: err.code,
+      message: err.message,
+      details: err.details,
+    };
   }
+
   if (
     err instanceof Error &&
     'statusCode' in err &&
     typeof (err as { statusCode?: unknown }).statusCode === 'number'
   ) {
+    const statusCode = (err as { statusCode: number }).statusCode;
     return {
-      statusCode: (err as { statusCode: number }).statusCode,
+      statusCode,
+      code: defaultCodeForStatus(statusCode),
       message: err.message,
     };
   }
+
+  const message = err instanceof Error ? err.message : fallbackMessage;
   return {
     statusCode: defaultStatus,
-    message: err instanceof Error ? err.message : fallbackMessage,
+    code: defaultCodeForStatus(defaultStatus),
+    message,
   };
 }
 
+export function isV1Request(req: Request): boolean {
+  return req.originalUrl.startsWith('/api/v1');
+}
+
+export function getRequestId(req?: Request): string {
+  const headerId = req?.header('x-request-id')?.trim();
+  if (headerId) return headerId;
+  return `req_${crypto.randomBytes(8).toString('hex')}`;
+}
+
 /**
- * Sends a consistent error response compatible with existing frontend clients.
+ * Sends a canonical `/api/v1` success envelope or legacy `/api/*` raw payload.
+ */
+export function sendApiSuccess<T>(
+  req: Request,
+  res: Response,
+  data: T,
+  statusCode = 200,
+  meta?: Record<string, unknown>,
+): void {
+  if (isV1Request(req)) {
+    res.status(statusCode).json({
+      ok: true,
+      data,
+      ...(meta ? { meta } : {}),
+    });
+    return;
+  }
+  res.status(statusCode).json(data);
+}
+
+/**
+ * Sends a canonical `/api/v1` error envelope when hit under `/api/v1/*`,
+ * or legacy `{ error: string }` for `/api/*`.
  */
 export function sendControllerError(
   res: Response,
@@ -69,10 +130,26 @@ export function sendControllerError(
   fallbackMessage: string,
   defaultStatus = 500,
 ): void {
-  const { statusCode, message } = getErrorStatusAndMessage(
-    err,
-    fallbackMessage,
-    defaultStatus,
-  );
-  res.status(statusCode).json({ error: message });
+  const resolved = resolveErrorPayload(err, fallbackMessage, defaultStatus);
+  const req = res.req;
+
+  if (req && isV1Request(req)) {
+    const safeMessage =
+      resolved.statusCode >= 500 && resolved.code === 'INTERNAL_ERROR'
+        ? fallbackMessage
+        : resolved.message;
+
+    res.status(resolved.statusCode).json({
+      ok: false,
+      error: {
+        code: resolved.code,
+        message: safeMessage,
+        ...(resolved.details ? { details: resolved.details } : {}),
+        requestId: getRequestId(req),
+      },
+    });
+    return;
+  }
+
+  res.status(resolved.statusCode).json({ error: resolved.message });
 }
