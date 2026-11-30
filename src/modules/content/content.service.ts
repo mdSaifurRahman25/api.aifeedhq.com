@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import {
+  isObjectStorageConfigured,
+  uploadMediaToObjectStorage,
+} from '../../core/storage.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { PostType } from '../posts/posts.model.js';
 import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
@@ -12,7 +16,6 @@ import {
   renderStoryMedia,
 } from './ffmpeg.service.js';
 import {
-  buildPublicUploadUrl,
   generateImage,
   getAvailableImageProvider,
 } from './imageGenerator.service.js';
@@ -43,6 +46,7 @@ export async function getMediaCapabilities() {
     imageProvider: getAvailableImageProvider(),
     ttsProvider: getAvailableTtsProvider(),
     ffmpeg,
+    objectStorage: isObjectStorageConfigured() ? 'r2' : 'local',
   };
 }
 
@@ -145,26 +149,38 @@ export async function generateContentForPost(params: {
       if (voiceText) {
         const audioPath = path.join(tempDir, 'story-voice.mp3');
         await synthesizeSpeech(voiceText, audioPath);
-        const outputPath = path.join(UPLOADS_STORIES_DIR, `story-${jobId}.mp4`);
+        const filename = `story-${jobId}.mp4`;
+        const outputPath = path.join(UPLOADS_STORIES_DIR, filename);
         await renderStoryMedia({ imagePath: rawImgPath, audioPath, outputPath });
+        const stored = await uploadMediaToObjectStorage({
+          filePath: outputPath,
+          key: `stories/${filename}`,
+          contentType: 'video/mp4',
+        });
         return {
           postType: params.postType,
           topic: params.topic,
           caption: plan.caption,
-          mediaPath: outputPath,
-          mediaUrl: buildPublicUploadUrl(outputPath),
+          mediaPath: stored.filePath,
+          mediaUrl: stored.url,
           plan,
         };
       }
 
-      const outputPath = path.join(UPLOADS_STORIES_DIR, `story-${jobId}.jpg`);
+      const filename = `story-${jobId}.jpg`;
+      const outputPath = path.join(UPLOADS_STORIES_DIR, filename);
       await renderStoryMedia({ imagePath: rawImgPath, outputPath });
+      const stored = await uploadMediaToObjectStorage({
+        filePath: outputPath,
+        key: `stories/${filename}`,
+        contentType: 'image/jpeg',
+      });
       return {
         postType: params.postType,
         topic: params.topic,
         caption: plan.caption,
-        mediaPath: outputPath,
-        mediaUrl: buildPublicUploadUrl(outputPath),
+        mediaPath: stored.filePath,
+        mediaUrl: stored.url,
         plan,
       };
     }
@@ -194,7 +210,8 @@ export async function generateContentForPost(params: {
       const audioPath = path.join(tempDir, 'reel-voice.mp3');
       await synthesizeSpeech(narration, audioPath);
 
-      const outputPath = path.join(UPLOADS_VIDEOS_DIR, `reel-${jobId}.mp4`);
+      const filename = `reel-${jobId}.mp4`;
+      const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
       await renderReelVideo({
         imagePaths,
         audioPath,
@@ -203,12 +220,18 @@ export async function generateContentForPost(params: {
         tempDir,
       });
 
+      const stored = await uploadMediaToObjectStorage({
+        filePath: outputPath,
+        key: `videos/${filename}`,
+        contentType: 'video/mp4',
+      });
+
       return {
         postType: params.postType,
         topic: params.topic,
         caption: plan.caption,
-        mediaPath: outputPath,
-        mediaUrl: buildPublicUploadUrl(outputPath),
+        mediaPath: stored.filePath,
+        mediaUrl: stored.url,
         plan,
       };
     }
@@ -241,7 +264,8 @@ export async function generateContentForPost(params: {
     const audioPath = path.join(tempDir, 'long-voice.mp3');
     await synthesizeSpeech(narration, audioPath);
 
-    const outputPath = path.join(UPLOADS_VIDEOS_DIR, `video-${jobId}.mp4`);
+    const filename = `video-${jobId}.mp4`;
+    const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
     await renderLongVideo({
       scenes: renderedScenes,
       audioPath,
@@ -249,12 +273,18 @@ export async function generateContentForPost(params: {
       tempDir,
     });
 
+    const stored = await uploadMediaToObjectStorage({
+      filePath: outputPath,
+      key: `videos/${filename}`,
+      contentType: 'video/mp4',
+    });
+
     return {
       postType: params.postType,
       topic: params.topic,
       caption: plan.caption,
-      mediaPath: outputPath,
-      mediaUrl: buildPublicUploadUrl(outputPath),
+      mediaPath: stored.filePath,
+      mediaUrl: stored.url,
       plan,
     };
   } finally {

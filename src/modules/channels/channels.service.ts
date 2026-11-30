@@ -433,12 +433,12 @@ export async function handleMetaOAuthCallback(params: {
 }
 
 /**
- * Generates LinkedIn or X (PKCE) OAuth 2.0 authorization URL.
+ * Generates LinkedIn, Pinterest, TikTok (PKCE), or X (PKCE) OAuth 2.0 authorization URL.
  */
 export async function buildSocialOAuthAuthorizeUrl(params: {
   tenantId: string;
   workspaceId: string;
-  platform: 'facebook' | 'instagram' | 'linkedin' | 'x';
+  platform: SocialPlatform;
 }): Promise<{ authorizeUrl: string }> {
   if (params.platform === 'facebook' || params.platform === 'instagram') {
     return buildMetaOAuthAuthorizeUrl({
@@ -495,6 +495,62 @@ export async function buildSocialOAuthAuthorizeUrl(params: {
     return { authorizeUrl: url.toString() };
   }
 
+  if (params.platform === 'pinterest') {
+    const clientId = process.env.PINTEREST_CLIENT_ID?.trim() || '';
+    if (!clientId) {
+      throw new AppError(
+        'PINTEREST_CLIENT_ID is not configured in backend/.env. Use direct token connection or configure Pinterest OAuth.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const state = signOAuthState({
+      tenantId: params.tenantId,
+      workspaceId: params.workspaceId,
+      platform: 'pinterest',
+      exp: Date.now() + 15 * 60 * 1000,
+    });
+    const url = new URL('https://www.pinterest.com/oauth/');
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('client_id', clientId);
+    url.searchParams.set('redirect_uri', redirectUri);
+    url.searchParams.set('scope', 'boards:read,pins:read,pins:write,user_accounts:read');
+    url.searchParams.set('state', state);
+    return { authorizeUrl: url.toString() };
+  }
+
+  if (params.platform === 'tiktok') {
+    const clientKey = process.env.TIKTOK_CLIENT_KEY?.trim() || '';
+    if (!clientKey) {
+      throw new AppError(
+        'TIKTOK_CLIENT_KEY is not configured in backend/.env. Use direct token connection or configure TikTok OAuth.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const codeChallenge = crypto
+      .createHash('sha256')
+      .update(codeVerifier)
+      .digest('hex');
+    const state = signOAuthState({
+      tenantId: params.tenantId,
+      workspaceId: params.workspaceId,
+      platform: 'tiktok',
+      codeVerifier,
+      exp: Date.now() + 15 * 60 * 1000,
+    });
+    const url = new URL('https://www.tiktok.com/v2/auth/authorize/');
+    url.searchParams.set('client_key', clientKey);
+    url.searchParams.set('response_type', 'code');
+    url.searchParams.set('redirect_uri', redirectUri);
+    url.searchParams.set('scope', 'user.info.basic,video.publish,video.upload');
+    url.searchParams.set('state', state);
+    url.searchParams.set('code_challenge', codeChallenge);
+    url.searchParams.set('code_challenge_method', 'S256');
+    return { authorizeUrl: url.toString() };
+  }
+
   // X (Twitter) OAuth 2.0 PKCE
   const xClientId = process.env.X_CLIENT_ID?.trim() || '';
   if (!xClientId) {
@@ -529,17 +585,17 @@ export async function buildSocialOAuthAuthorizeUrl(params: {
 }
 
 /**
- * Handles OAuth callback for `linkedin` and `x` channels.
+ * Handles OAuth callback for `linkedin`, `pinterest`, `tiktok`, and `x` channels.
  */
-export async function handleLinkedInOrXOAuthCallback(params: {
-  platform: 'linkedin' | 'x';
+export async function handleExternalSocialOAuthCallback(params: {
+  platform: 'linkedin' | 'pinterest' | 'tiktok' | 'x';
   code: string;
   state: string;
 }): Promise<{ redirectUrl: string }> {
   const parsed = verifyOAuthState<{
     tenantId: string;
     workspaceId: string;
-    platform: 'linkedin' | 'x';
+    platform: 'linkedin' | 'pinterest' | 'tiktok' | 'x';
     codeVerifier?: string;
   }>(params.state);
 
@@ -594,6 +650,111 @@ export async function handleLinkedInOrXOAuthCallback(params: {
     });
 
     return { redirectUrl: `${frontendBase}/dashboard?oauth=linkedin&connected=1` };
+  }
+
+  if (params.platform === 'pinterest') {
+    const clientId = process.env.PINTEREST_CLIENT_ID?.trim() || '';
+    const clientSecret = process.env.PINTEREST_CLIENT_SECRET?.trim() || '';
+    if (!clientId || !clientSecret) {
+      throw new AppError('Pinterest OAuth credentials not configured', 400, 'VALIDATION_ERROR');
+    }
+
+    const tokenRes = await fetch('https://api.pinterest.com/v5/oauth/token', {
+      method: 'POST',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+      },
+      body: new URLSearchParams({
+        grant_type: 'authorization_code',
+        code: params.code,
+        redirect_uri: redirectUri,
+      }),
+    });
+    const tokenJson = (await tokenRes.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+    };
+    if (!tokenRes.ok || !tokenJson.access_token) {
+      throw new AppError('Pinterest OAuth token exchange failed', 502, 'UPSTREAM_PROVIDER_ERROR');
+    }
+
+    const boardsRes = await fetch('https://api.pinterest.com/v5/boards?page_size=5', {
+      headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+    });
+    const boardsJson = (await boardsRes.json()) as {
+      items?: Array<{ id?: string; name?: string }>;
+    };
+    const firstBoard = boardsJson.items?.[0];
+    if (!firstBoard?.id) {
+      throw new AppError(
+        'Pinterest account has no boards. Create a board first or connect manually by Board ID.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+
+    await connectChannel({
+      tenantId: parsed.tenantId,
+      workspaceId: parsed.workspaceId,
+      platform: 'pinterest',
+      externalAccountId: firstBoard.id,
+      displayName: firstBoard.name || firstBoard.id,
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token,
+    });
+
+    return { redirectUrl: `${frontendBase}/dashboard?oauth=pinterest&connected=1` };
+  }
+
+  if (params.platform === 'tiktok') {
+    const clientKey = process.env.TIKTOK_CLIENT_KEY?.trim() || '';
+    const clientSecret = process.env.TIKTOK_CLIENT_SECRET?.trim() || '';
+    if (!clientKey || !clientSecret) {
+      throw new AppError('TikTok OAuth credentials not configured', 400, 'VALIDATION_ERROR');
+    }
+
+    const tokenRes = await fetch('https://open.tiktokapis.com/v2/oauth/token/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        client_key: clientKey,
+        client_secret: clientSecret,
+        code: params.code,
+        grant_type: 'authorization_code',
+        redirect_uri: redirectUri,
+        code_verifier: parsed.codeVerifier || '',
+      }),
+    });
+    const tokenJson = (await tokenRes.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      open_id?: string;
+    };
+    if (!tokenRes.ok || !tokenJson.access_token) {
+      throw new AppError('TikTok OAuth token exchange failed', 502, 'UPSTREAM_PROVIDER_ERROR');
+    }
+
+    const userRes = await fetch(
+      'https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name',
+      { headers: { Authorization: `Bearer ${tokenJson.access_token}` } },
+    );
+    const userJson = (await userRes.json()) as {
+      data?: { user?: { open_id?: string; display_name?: string } };
+    };
+    const openId = userJson.data?.user?.open_id || tokenJson.open_id || 'tiktok-account';
+
+    await connectChannel({
+      tenantId: parsed.tenantId,
+      workspaceId: parsed.workspaceId,
+      platform: 'tiktok',
+      externalAccountId: openId,
+      displayName: userJson.data?.user?.display_name || openId,
+      accessToken: tokenJson.access_token,
+      refreshToken: tokenJson.refresh_token,
+    });
+
+    return { redirectUrl: `${frontendBase}/dashboard?oauth=tiktok&connected=1` };
   }
 
   // X (Twitter) OAuth 2.0 PKCE exchange

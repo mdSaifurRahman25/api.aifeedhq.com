@@ -1,6 +1,10 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  buildLocalPublicUploadUrl,
+  uploadMediaToObjectStorage,
+} from '../../core/storage.js';
 import { AiConfigError } from './textGenerator.service.js';
 
 export type ImageProvider = 'runware' | 'gemini';
@@ -126,18 +130,12 @@ async function generateWithGeminiImagen(
 }
 
 export function buildPublicUploadUrl(filePath: string): string {
-  const uploadsRoot = path.resolve(process.cwd(), 'uploads');
-  const relative = path.relative(uploadsRoot, filePath).split(path.sep).join('/');
-  const baseUrl = (
-    process.env.PUBLIC_BASE_URL ||
-    process.env.BACKEND_URL ||
-    `http://localhost:${Number(process.env.PORT) || 5000}`
-  ).replace(/\/+$/, '');
-  return `${baseUrl}/uploads/${relative}`;
+  return buildLocalPublicUploadUrl(filePath);
 }
 
 /**
- * Generates an image via Runware or Gemini Imagen and saves it to disk.
+ * Generates an image via Runware or Gemini Imagen and saves it to disk
+ * (plus Cloudflare R2 / S3 object storage when configured).
  */
 export async function generateImage(params: {
   prompt: string;
@@ -158,16 +156,31 @@ export async function generateImage(params: {
       ? await generateWithRunware(params.prompt, aspectRatio)
       : await generateWithGeminiImagen(params.prompt, aspectRatio);
 
+  const filename = `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`;
   const filePath =
-    params.outputFilePath ||
-    path.join(UPLOADS_IMAGES_DIR, `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`);
+    params.outputFilePath || path.join(UPLOADS_IMAGES_DIR, filename);
 
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, imageBuffer);
 
-  return {
+  if (params.outputFilePath) {
+    return {
+      filePath,
+      publicUrl: '',
+      provider,
+    };
+  }
+
+  const stored = await uploadMediaToObjectStorage({
     filePath,
-    publicUrl: params.outputFilePath ? '' : buildPublicUploadUrl(filePath),
+    buffer: imageBuffer,
+    key: `images/${filename}`,
+    contentType: 'image/png',
+  });
+
+  return {
+    filePath: stored.filePath,
+    publicUrl: stored.url,
     provider,
   };
 }

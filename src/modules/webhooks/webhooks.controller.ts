@@ -1,11 +1,40 @@
+import crypto from 'node:crypto';
 import { Request, Response } from 'express';
 import { SocialPlatform } from '../../channels/types.js';
 import { verifyMetaSignature } from '../../core/metaWebhook.js';
 import {
   MetaWebhookPayload,
   processMetaSocialWebhook,
+  processTikTokWebhook,
+  TikTokWebhookPayload,
   verifyMetaWebhookSubscribeToken,
 } from './webhooks.service.js';
+
+function verifyTikTokSignature(
+  rawBody: Buffer,
+  signatureHeader: string | undefined,
+  clientSecret: string,
+): boolean {
+  if (!signatureHeader || !clientSecret) return false;
+  let timestamp = '';
+  let signatureHex = '';
+  for (const part of signatureHeader.split(',')) {
+    const [k, v] = part.trim().split('=');
+    if (k === 't') timestamp = v || '';
+    if (k === 's') signatureHex = v || '';
+  }
+  if (!timestamp || !signatureHex) return false;
+
+  const signedPayload = `${timestamp}.${rawBody.toString('utf8')}`;
+  const expected = crypto
+    .createHmac('sha256', clientSecret)
+    .update(signedPayload, 'utf8')
+    .digest('hex');
+
+  const sigBuf = Buffer.from(signatureHex, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  return sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+}
 
 export async function verifySocialWebhookHandler(
   req: Request,
@@ -35,6 +64,27 @@ export function receiveSocialWebhookHandler(platformOverride?: SocialPlatform) {
       platformOverride ||
       String(req.params.platform || 'facebook').toLowerCase()
     ) as SocialPlatform;
+
+    if (platform === 'tiktok') {
+      const secret = process.env.TIKTOK_CLIENT_SECRET?.trim() || '';
+      if (!secret) {
+        res.status(500).json({ error: 'TIKTOK_CLIENT_SECRET is not configured' });
+        return;
+      }
+      const sigHeader = req.header('tiktok-signature');
+      const rawBody = req.rawBody;
+      if (!rawBody || !verifyTikTokSignature(rawBody, sigHeader, secret)) {
+        res.status(401).json({ error: 'Invalid TikTok webhook signature' });
+        return;
+      }
+
+      const payload = req.body as TikTokWebhookPayload;
+      res.status(200).send('EVENT_RECEIVED');
+      void processTikTokWebhook(payload).catch((err) => {
+        console.error('[webhook:tiktok] Async processing failed:', err);
+      });
+      return;
+    }
 
     if (platform !== 'facebook' && platform !== 'instagram') {
       res.status(400).json({ error: `Unsupported webhook platform: ${platform}` });

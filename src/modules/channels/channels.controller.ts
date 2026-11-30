@@ -6,7 +6,7 @@ import {
   buildSocialOAuthAuthorizeUrl,
   connectChannel,
   disconnectChannel,
-  handleLinkedInOrXOAuthCallback,
+  handleExternalSocialOAuthCallback,
   handleMetaOAuthCallback,
   listChannels,
   updateChannel,
@@ -86,18 +86,6 @@ export async function connectChannelHandler(req: Request, res: Response): Promis
 export async function startOAuthHandler(req: Request, res: Response): Promise<void> {
   try {
     const platform = parsePlatform(String(req.params.platform || ''));
-    if (
-      platform !== 'facebook' &&
-      platform !== 'instagram' &&
-      platform !== 'linkedin' &&
-      platform !== 'x'
-    ) {
-      throw new AppError(
-        'OAuth is currently enabled for facebook, instagram, linkedin, and x',
-        400,
-        'VALIDATION_ERROR',
-      );
-    }
     const workspaceId =
       typeof req.query.workspaceId === 'string' ? req.query.workspaceId : '';
     const result = await buildSocialOAuthAuthorizeUrl({
@@ -129,8 +117,13 @@ export async function oauthCallbackHandler(req: Request, res: Response): Promise
       res.redirect(result.redirectUrl);
       return;
     }
-    if (platformParam === 'linkedin' || platformParam === 'x') {
-      const result = await handleLinkedInOrXOAuthCallback({
+    if (
+      platformParam === 'linkedin' ||
+      platformParam === 'pinterest' ||
+      platformParam === 'tiktok' ||
+      platformParam === 'x'
+    ) {
+      const result = await handleExternalSocialOAuthCallback({
         platform: platformParam,
         code,
         state,

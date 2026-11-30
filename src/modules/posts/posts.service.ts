@@ -158,17 +158,22 @@ export async function scheduleInAppPost(params: {
 export async function claimNextDuePostJob(
   workerId: string,
   cutoff = new Date(),
+  options?: { tenantId?: string },
 ): Promise<IPostLog | null> {
   const now = new Date();
   const lockUntil = new Date(now.getTime() + 5 * 60 * 1000);
+  const query: Record<string, unknown> = {
+    status: 'QUEUED',
+    scheduledTime: { $lte: cutoff },
+    $or: [{ workerLockUntil: null }, { workerLockUntil: { $lt: now } }],
+  };
+  if (options?.tenantId) {
+    query.tenantId = options.tenantId;
+  }
 
   for (let attempts = 0; attempts < 5; attempts += 1) {
     const claimed = await PostLog.findOneAndUpdate(
-      {
-        status: 'QUEUED',
-        scheduledTime: { $lte: cutoff },
-        $or: [{ workerLockUntil: null }, { workerLockUntil: { $lt: now } }],
-      },
+      query,
       {
         $set: {
           status: 'Processing',
@@ -319,11 +324,14 @@ export async function executeClaimedPostJob(
     if (job.channelId) {
       await markChannelTokenExpiredIfAuthError(job.channelId, err);
     }
-    job.status = 'Failed';
-    job.errorLogs = err instanceof Error ? err.message : String(err);
-    job.workerLockOwner = '';
-    job.workerLockUntil = null;
-    await job.save();
+    await PostLog.findByIdAndUpdate(jobId, {
+      $set: {
+        status: 'Failed',
+        errorLogs: err instanceof Error ? err.message : String(err),
+        workerLockOwner: '',
+        workerLockUntil: null,
+      },
+    });
     return 'failed';
   } finally {
     await releaseDistributedLock(lockKey, workerId);
@@ -338,6 +346,7 @@ export async function drainDuePostJobs(
   workerId: string,
   maxBatch = 25,
   cutoff = new Date(),
+  options?: { tenantId?: string },
 ): Promise<WorkerDrainSummary> {
   const summary: WorkerDrainSummary = {
     workerId,
@@ -348,7 +357,7 @@ export async function drainDuePostJobs(
   };
 
   for (let i = 0; i < maxBatch; i += 1) {
-    const job = await claimNextDuePostJob(workerId, cutoff);
+    const job = await claimNextDuePostJob(workerId, cutoff, options);
     if (!job) break;
 
     summary.claimed += 1;

@@ -450,9 +450,9 @@ test('Slice 5: Distributed locks, LinkedIn & X channels, plan gating, and non-du
 
   // 6. Race 3 concurrent workers draining the queue — each job must run ONCE (zero double-posts)
   const [resA, resB, resC] = await Promise.all([
-    drainDuePostJobs('worker-alpha', 25),
-    drainDuePostJobs('worker-beta', 25),
-    drainDuePostJobs('worker-gamma', 25),
+    drainDuePostJobs('worker-alpha', 25, new Date(), { tenantId }),
+    drainDuePostJobs('worker-beta', 25, new Date(), { tenantId }),
+    drainDuePostJobs('worker-gamma', 25, new Date(), { tenantId }),
   ]);
 
   const totalClaimed = resA.claimed + resB.claimed + resC.claimed;
@@ -510,7 +510,9 @@ test('Slice 5: Distributed locks, LinkedIn & X channels, plan gating, and non-du
   const suspendedJobId = suspendQueueRes.json.data.job._id;
 
   await Tenant.updateOne({ _id: tenantId }, { $set: { status: 'suspended' } });
-  const suspendDrain = await drainDuePostJobs('worker-suspend', 10);
+  const suspendDrain = await drainDuePostJobs('worker-suspend', 10, new Date(), {
+    tenantId,
+  });
   assert.equal(suspendDrain.failed, 1);
   assert.equal(
     publishedRemoteCalls.length,

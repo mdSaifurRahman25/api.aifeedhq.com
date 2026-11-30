@@ -15,6 +15,7 @@ import {
 import { getAiBrain } from '../google/brain.service.js';
 import { MessengerConversation } from '../interactions/conversation.model.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
+import { PostLog } from '../posts/posts.model.js';
 import { isTenantActive } from '../posts/posts.service.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 
@@ -436,4 +437,69 @@ export async function processMetaSocialWebhook(
 
 export async function processFacebookWebhook(payload: MetaWebhookPayload): Promise<void> {
   return processMetaSocialWebhook('facebook', payload);
+}
+
+export interface TikTokWebhookPayload {
+  client_key?: string;
+  event?: string;
+  create_time?: number;
+  user_openid?: string;
+  content?: string | Record<string, unknown>;
+}
+
+/**
+ * Processes verified TikTok Content Posting webhook status callbacks idempotently.
+ */
+export async function processTikTokWebhook(payload: TikTokWebhookPayload): Promise<void> {
+  const eventType = String(payload.event || '').trim();
+  let parsedContent: Record<string, unknown> = {};
+  if (typeof payload.content === 'string') {
+    try {
+      parsedContent = JSON.parse(payload.content) as Record<string, unknown>;
+    } catch {
+      parsedContent = {};
+    }
+  } else if (payload.content && typeof payload.content === 'object') {
+    parsedContent = payload.content;
+  }
+
+  const publishId =
+    typeof parsedContent.publish_id === 'string' ? parsedContent.publish_id.trim() : '';
+  const eventKey = publishId
+    ? `${eventType}:${publishId}`
+    : `${eventType}:${payload.create_time || Date.now()}`;
+
+  if (!(await claimDistributedKeyOnce(`webhook:seen:tiktok:${eventKey}`, 3600))) {
+    return;
+  }
+
+  if (!publishId) {
+    return;
+  }
+
+  const post = await PostLog.findOne({
+    platform: 'tiktok',
+    fbPostId: publishId,
+  });
+  if (!post) {
+    return;
+  }
+
+  if (
+    eventType === 'post.publish.complete' ||
+    eventType === 'post.publish.publicly_available'
+  ) {
+    post.status = 'Published';
+    post.errorLogs = '';
+    if (typeof parsedContent.post_id === 'string' && parsedContent.post_id.trim()) {
+      post.fbPostId = parsedContent.post_id.trim();
+    }
+    await post.save();
+  } else if (eventType === 'post.publish.failed') {
+    post.status = 'Failed';
+    post.errorLogs =
+      (typeof parsedContent.reason === 'string' && parsedContent.reason) ||
+      'TikTok publishing failed via webhook callback';
+    await post.save();
+  }
 }
