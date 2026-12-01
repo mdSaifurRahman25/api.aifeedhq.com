@@ -1,6 +1,12 @@
 import { fromNodeHeaders } from 'better-auth/node';
 import { NextFunction, Request, Response } from 'express';
-import { createRemoteJWKSet, jwtVerify } from 'jose';
+import {
+  createLocalJWKSet,
+  createRemoteJWKSet,
+  JSONWebKeySet,
+  jwtVerify,
+  JWTPayload,
+} from 'jose';
 import { auth, authBaseUrl } from '../core/auth.js';
 import { sendControllerError, AppError } from '../core/errors.js';
 import { findPlatformUserById, PlatformRole } from '../core/userLookup.js';
@@ -37,7 +43,60 @@ declare global {
   }
 }
 
-const jwks = createRemoteJWKSet(new URL(`${authBaseUrl}/api/auth/jwks`));
+const remoteJwks = createRemoteJWKSet(new URL(`${authBaseUrl}/api/auth/jwks`));
+let cachedLocalJwks: ReturnType<typeof createLocalJWKSet> | null = null;
+
+async function refreshLocalJwks(): Promise<ReturnType<typeof createLocalJWKSet> | null> {
+  const getJwks = (
+    auth.api as unknown as {
+      getJwks?: () => Promise<JSONWebKeySet>;
+    }
+  ).getJwks;
+  if (typeof getJwks !== 'function') {
+    return null;
+  }
+  const keySet = await getJwks();
+  if (!keySet || !Array.isArray(keySet.keys) || keySet.keys.length === 0) {
+    return null;
+  }
+  cachedLocalJwks = createLocalJWKSet(keySet);
+  return cachedLocalJwks;
+}
+
+async function verifyBetterAuthJwt(token: string): Promise<JWTPayload> {
+  const verifyOpts = {
+    issuer: authBaseUrl,
+    audience: authBaseUrl,
+  };
+
+  try {
+    const jwks = cachedLocalJwks || (await refreshLocalJwks());
+    if (jwks) {
+      try {
+        const { payload } = await jwtVerify(token, jwks, verifyOpts);
+        return payload;
+      } catch (err) {
+        // Key rotation or first-time key generation: refresh local JWKS once.
+        const fresh = await refreshLocalJwks();
+        if (fresh) {
+          const { payload } = await jwtVerify(token, fresh, verifyOpts);
+          return payload;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    // Only fall back to remote JWKS if local lookup threw before verifying signature,
+    // not when a verified signature or claim check already rejected the token.
+    const code = (err as { code?: string })?.code || '';
+    if (code.startsWith('ERR_JWS_') || code.startsWith('ERR_JWT_')) {
+      throw err;
+    }
+  }
+
+  const { payload } = await jwtVerify(token, remoteJwks, verifyOpts);
+  return payload;
+}
 
 function extractBearerToken(req: Request): string | null {
   const header = req.headers.authorization;
@@ -64,10 +123,7 @@ export async function requireAuth(
     const bearerToken = extractBearerToken(req);
 
     if (bearerToken && looksLikeJwt(bearerToken)) {
-      const { payload } = await jwtVerify(bearerToken, jwks, {
-        issuer: authBaseUrl,
-        audience: authBaseUrl,
-      });
+      const payload = await verifyBetterAuthJwt(bearerToken);
 
       if (!payload.sub) {
         sendControllerError(
