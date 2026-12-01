@@ -16,10 +16,13 @@ import {
 } from '../modules/billing/billing.model.js';
 import { creditVerifiedPayment } from '../modules/billing/billing.service.js';
 import {
+  assertChannelQuotaAvailable,
+  assertWorkspaceQuotaAvailable,
   ensureTenantBillingState,
   getCurrentPeriodKey,
   reservePostQuota,
   reserveReplyQuota,
+  SUPER_ADMIN_UNLIMITED_LIMIT,
 } from '../modules/billing/quota.service.js';
 import { Tenant, TenantMember } from '../modules/tenants/tenants.model.js';
 import { WorkspaceConfig } from '../modules/workspaces/workspaces.model.js';
@@ -442,4 +445,70 @@ test('Slice 3: Atomic quota concurrency, RBAC billing guard, EPS & Stripe idempo
   assert.equal(r1.allowed, true);
   assert.equal(r2.allowed, true);
   assert.equal(r3.allowed, false);
+
+  // 8. Only SUPER_ADMIN-owned tenants bypass free quotas cleanly; PLATFORM_OPERATOR remains limited
+  const operatorUser = await signUpTestUser('platform-op');
+  const superAdminUser = await signUpTestUser('super-admin');
+
+  const usersCol = getDb().collection('user');
+  const setRole = async (uid: string, platformRole: string) => {
+    const conds: Array<Record<string, unknown>> = [{ id: uid }];
+    if (ObjectId.isValid(uid)) conds.push({ _id: new ObjectId(uid) });
+    await usersCol.updateOne({ $or: conds }, { $set: { platformRole } });
+  };
+  await setRole(operatorUser.id, 'PLATFORM_OPERATOR');
+  await setRole(superAdminUser.id, 'SUPER_ADMIN');
+
+  const opMe = await apiRequest<{ ok: boolean; data: { tenants: Array<{ id: string }> } }>(
+    '/api/v1/me',
+    { cookie: operatorUser.cookie },
+  );
+  const opTenantId = opMe.json.data.tenants[0].id;
+  createdTenantIds.push(opTenantId);
+
+  const saMe = await apiRequest<{ ok: boolean; data: { tenants: Array<{ id: string }> } }>(
+    '/api/v1/me',
+    { cookie: superAdminUser.cookie },
+  );
+  const saTenantId = saMe.json.data.tenants[0].id;
+  createdTenantIds.push(saTenantId);
+
+  // PLATFORM_OPERATOR on Free plan must still be blocked on unsupported platform & >10 posts
+  await assert.rejects(
+    () => assertChannelQuotaAvailable(opTenantId, 'tiktok'),
+    (err: unknown) => err instanceof AppError && err.code === 'QUOTA_EXCEEDED',
+  );
+  await ensureTenantBillingState(opTenantId);
+  await UsageLedger.updateOne(
+    { tenantId: opTenantId, periodKey },
+    { $set: { postsUsed: 10, postLimit: 10 } },
+  );
+  await assert.rejects(
+    () => reservePostQuota(opTenantId),
+    (err: unknown) => err instanceof AppError && err.code === 'QUOTA_EXCEEDED',
+  );
+
+  // SUPER_ADMIN gets unlimited posts, replies, workspaces, channels, and all 6 platforms
+  const saState = await ensureTenantBillingState(saTenantId);
+  assert.equal(saState.plan.monthlyPostLimit, SUPER_ADMIN_UNLIMITED_LIMIT);
+  assert.equal(saState.plan.maxChannels, SUPER_ADMIN_UNLIMITED_LIMIT);
+  assert.ok(saState.plan.allowedPlatforms.includes('tiktok'));
+
+  await assertWorkspaceQuotaAvailable(saTenantId);
+  await assertChannelQuotaAvailable(saTenantId, 'tiktok');
+  await assertChannelQuotaAvailable(saTenantId, 'linkedin');
+
+  // Even when DB ledger started with postsUsed=10 / repliesUsed=30, SUPER_ADMIN keeps reserving
+  await UsageLedger.updateOne(
+    { tenantId: saTenantId, periodKey },
+    { $set: { postsUsed: 10, repliesUsed: 30 } },
+  );
+  const post11 = await reservePostQuota(saTenantId);
+  const post12 = await reservePostQuota(saTenantId);
+  assert.equal(post11.postsUsed, 11);
+  assert.equal(post12.postsUsed, 12);
+
+  const reply31 = await reserveReplyQuota(saTenantId);
+  assert.equal(reply31.reserved, true);
+  assert.equal(reply31.ledger.repliesUsed, 31);
 });

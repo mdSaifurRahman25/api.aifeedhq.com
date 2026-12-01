@@ -1,6 +1,8 @@
 import { AppError } from '../../core/errors.js';
+import { findPlatformUserById } from '../../core/userLookup.js';
 import { SocialPlatform } from '../../channels/types.js';
 import { SocialChannel } from '../channels/channels.model.js';
+import { Tenant } from '../tenants/tenants.model.js';
 import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
   IPlan,
@@ -123,6 +125,26 @@ function getMonthBounds(date = new Date()): { start: Date; end: Date } {
 }
 
 const GRACE_PERIOD_MS = 3 * 24 * 60 * 60 * 1000;
+export const SUPER_ADMIN_UNLIMITED_LIMIT = 999_999_999;
+const ALL_SOCIAL_PLATFORMS = [
+  'facebook',
+  'instagram',
+  'linkedin',
+  'pinterest',
+  'x',
+  'tiktok',
+];
+
+/**
+ * Grants unlimited quota/platform access strictly to tenants owned by a `SUPER_ADMIN`.
+ */
+export async function isSuperAdminTenant(tenantId: string): Promise<boolean> {
+  if (!tenantId) return false;
+  const tenant = await Tenant.findById(tenantId).select('ownerUserId').lean();
+  if (!tenant?.ownerUserId) return false;
+  const owner = await findPlatformUserById(tenant.ownerUserId);
+  return owner?.platformRole === 'SUPER_ADMIN';
+}
 
 /**
  * Ensures a tenant has an active `Subscription` (default `free`) and current-month `UsageLedger`.
@@ -195,6 +217,25 @@ export async function ensureTenantBillingState(tenantId: string): Promise<{
     { upsert: true, returnDocument: 'after' },
   );
 
+  if (await isSuperAdminTenant(tenantId)) {
+    const unlimitedPlan = {
+      ...plan.toObject(),
+      name: 'Super Admin (Unlimited)',
+      description: 'Unlimited platform access reserved strictly for SUPER_ADMIN accounts.',
+      monthlyPostLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+      monthlyReplyLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+      maxWorkspaces: SUPER_ADMIN_UNLIMITED_LIMIT,
+      maxChannels: SUPER_ADMIN_UNLIMITED_LIMIT,
+      allowedPlatforms: [...ALL_SOCIAL_PLATFORMS],
+    } as unknown as IPlan;
+    const unlimitedLedger = {
+      ...ledger.toObject(),
+      postLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+      replyLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+    } as unknown as IUsageLedger;
+    return { plan: unlimitedPlan, subscription, ledger: unlimitedLedger };
+  }
+
   return { plan, subscription, ledger };
 }
 
@@ -209,6 +250,21 @@ export async function reservePostQuota(tenantId: string): Promise<IUsageLedger> 
 
   const { ledger } = await ensureTenantBillingState(tenantId);
   const periodKey = getCurrentPeriodKey();
+
+  if (await isSuperAdminTenant(tenantId)) {
+    const updated = await UsageLedger.findOneAndUpdate(
+      { tenantId, periodKey },
+      {
+        $inc: { postsUsed: 1 },
+        $set: {
+          postLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+          replyLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+        },
+      },
+      { returnDocument: 'after' },
+    );
+    return updated || ledger;
+  }
 
   const updated = await UsageLedger.findOneAndUpdate(
     {
@@ -258,6 +314,21 @@ export async function reserveReplyQuota(
   const { ledger } = await ensureTenantBillingState(tenantId);
   const periodKey = getCurrentPeriodKey();
 
+  if (await isSuperAdminTenant(tenantId)) {
+    const updated = await UsageLedger.findOneAndUpdate(
+      { tenantId, periodKey },
+      {
+        $inc: { repliesUsed: 1 },
+        $set: {
+          postLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+          replyLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
+        },
+      },
+      { returnDocument: 'after' },
+    );
+    return { reserved: true, ledger: updated || ledger };
+  }
+
   const updated = await UsageLedger.findOneAndUpdate(
     {
       tenantId,
@@ -278,6 +349,9 @@ export async function reserveReplyQuota(
  * Ensures the tenant has not exceeded its plan's `maxWorkspaces` allowance.
  */
 export async function assertWorkspaceQuotaAvailable(tenantId: string): Promise<void> {
+  if (await isSuperAdminTenant(tenantId)) {
+    return;
+  }
   const { plan } = await ensureTenantBillingState(tenantId);
   const currentCount = await WorkspaceConfig.countDocuments({ tenantId });
   if (currentCount >= plan.maxWorkspaces) {
@@ -301,6 +375,9 @@ export async function assertChannelQuotaAvailable(
   tenantId: string,
   platform: SocialPlatform,
 ): Promise<void> {
+  if (await isSuperAdminTenant(tenantId)) {
+    return;
+  }
   const { plan } = await ensureTenantBillingState(tenantId);
   if (!plan.allowedPlatforms.includes(platform)) {
     throw new AppError(
