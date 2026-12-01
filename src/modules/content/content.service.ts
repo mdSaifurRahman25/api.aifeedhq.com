@@ -18,6 +18,7 @@ import {
 import {
   generateImage,
   getAvailableImageProvider,
+  getRunwareModelChain,
 } from './imageGenerator.service.js';
 import {
   GeneratedPostPlan,
@@ -44,6 +45,7 @@ export async function getMediaCapabilities() {
   return {
     textProvider: getAvailableTextProvider(),
     imageProvider: getAvailableImageProvider(),
+    imageModels: getAvailableImageProvider() === 'runware' ? getRunwareModelChain() : [],
     ttsProvider: getAvailableTtsProvider(),
     ffmpeg,
     objectStorage: isObjectStorageConfigured() ? 'r2' : 'local',

@@ -265,7 +265,7 @@ export async function executeClaimedPostJob(
     let mediaUrl = job.mediaUrl || '';
     let mediaUrls: string[] | undefined;
 
-    if (!caption) {
+    if (!caption || (job.postType !== 'Text' && !mediaPath && !mediaUrl)) {
       const docId =
         workspace?.googleDocBrainId?.trim() ||
         process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
@@ -276,10 +276,14 @@ export async function executeClaimedPostJob(
         topic: job.topic,
         brainContent: brain.content,
       });
-      caption = generated.caption;
-      mediaPath = generated.mediaPath;
-      mediaUrl = generated.mediaUrl;
-      mediaUrls = generated.mediaUrls;
+      if (!caption) {
+        caption = generated.caption;
+      }
+      if (!mediaPath && !mediaUrl) {
+        mediaPath = generated.mediaPath;
+        mediaUrl = generated.mediaUrl;
+        mediaUrls = generated.mediaUrls;
+      }
     }
 
     const published = await adapter.publishPost(

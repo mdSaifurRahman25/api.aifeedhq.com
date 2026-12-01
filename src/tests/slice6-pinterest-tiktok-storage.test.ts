@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { ObjectId } from 'mongodb';
 import { createApp } from '../app.js';
@@ -14,6 +17,11 @@ import {
   Subscription,
   UsageLedger,
 } from '../modules/billing/billing.model.js';
+import {
+  DEFAULT_RUNWARE_MODELS,
+  generateImage,
+  getRunwareModelChain,
+} from '../modules/content/imageGenerator.service.js';
 import {
   ensureTenantBillingState,
   getCurrentPeriodKey,
@@ -534,4 +542,77 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
     await new Promise((r) => setTimeout(r, 50));
   }
   assert.equal(updatedFbPostId, `tt-live-video-${runTag}`);
+
+  // 8. Verify Runware 3-model cheap+quality fallback chain (model 1 -> model 2 -> model 3)
+  const prevRunwareKey = process.env.RUNWARE_API_KEY;
+  const prevRunwareModel = process.env.RUNWARE_MODEL;
+  const prevRunwareFallbacks = process.env.RUNWARE_FALLBACK_MODELS;
+  const prevFetch = globalThis.fetch;
+
+  process.env.RUNWARE_API_KEY = 'rw-test-key';
+  delete process.env.RUNWARE_MODEL;
+  delete process.env.RUNWARE_FALLBACK_MODELS;
+
+  const expectedChain = getRunwareModelChain();
+  assert.deepEqual(
+    expectedChain,
+    DEFAULT_RUNWARE_MODELS.map((m) => m.id),
+  );
+  assert.equal(expectedChain.length, 3);
+
+  const triedModels: string[] = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input.toString();
+    if (url === 'https://api.runware.ai/v1') {
+      const payload = JSON.parse(String(init?.body || '[]')) as Array<{ model?: string }>;
+      const model = payload[0]?.model || '';
+      triedModels.push(model);
+
+      if (model === expectedChain[0]) {
+        return new Response('Upstream model overloaded', { status: 503 });
+      }
+      if (model === expectedChain[1]) {
+        return new Response(
+          JSON.stringify({ errors: [{ message: 'Temporary quota spike on secondary model' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (model === expectedChain[2]) {
+        return new Response(
+          JSON.stringify({ data: [{ imageURL: 'https://cdn.runware.mock/generated.png' }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+    }
+    if (url === 'https://cdn.runware.mock/generated.png') {
+      return new Response(Buffer.from('mock-runware-png-bytes', 'utf8'), {
+        status: 200,
+        headers: { 'Content-Type': 'image/png' },
+      });
+    }
+    return prevFetch(input, init);
+  }) as typeof fetch;
+
+  const tempOut = path.join(os.tmpdir(), `rw-fallback-${runTag}.png`);
+  try {
+    const imgResult = await generateImage({
+      prompt: 'Clean minimalist product banner for SaaS launch',
+      aspectRatio: '1:1',
+      outputFilePath: tempOut,
+    });
+    assert.deepEqual(triedModels, expectedChain);
+    assert.equal(imgResult.provider, 'runware');
+    assert.equal(imgResult.model, expectedChain[2]);
+    const written = await fs.readFile(tempOut, 'utf8');
+    assert.equal(written, 'mock-runware-png-bytes');
+  } finally {
+    await fs.rm(tempOut, { force: true }).catch(() => undefined);
+    globalThis.fetch = prevFetch;
+    if (prevRunwareKey === undefined) delete process.env.RUNWARE_API_KEY;
+    else process.env.RUNWARE_API_KEY = prevRunwareKey;
+    if (prevRunwareModel === undefined) delete process.env.RUNWARE_MODEL;
+    else process.env.RUNWARE_MODEL = prevRunwareModel;
+    if (prevRunwareFallbacks === undefined) delete process.env.RUNWARE_FALLBACK_MODELS;
+    else process.env.RUNWARE_FALLBACK_MODELS = prevRunwareFallbacks;
+  }
 });

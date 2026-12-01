@@ -14,13 +14,53 @@ export interface GeneratedImageResult {
   filePath: string;
   publicUrl: string;
   provider: ImageProvider;
+  model?: string;
 }
+
+interface RunwareModelConfig {
+  id: string;
+  label: string;
+  steps?: number;
+  CFGScale?: number;
+}
+
+/**
+ * Balanced low-cost + high-quality Runware AIR model chain:
+ * 1) runware:100@1 — FLUX.1 [schnell] (ultra-low cost, 4 steps, crisp social visuals)
+ * 2) runware:101@1 — FLUX.1 [dev] (low cost, high fidelity & typography)
+ * 3) runware:97@2  — HiDream-I1 Dev (independent 17B fallback architecture)
+ */
+export const DEFAULT_RUNWARE_MODELS: readonly RunwareModelConfig[] = [
+  { id: 'runware:100@1', label: 'FLUX.1 Schnell', steps: 4, CFGScale: 1 },
+  { id: 'runware:101@1', label: 'FLUX.1 Dev', steps: 20, CFGScale: 3.5 },
+  { id: 'runware:97@2', label: 'HiDream-I1 Dev', steps: 20, CFGScale: 5 },
+] as const;
+
+const MODEL_DEFAULTS_BY_ID = new Map<string, RunwareModelConfig>(
+  DEFAULT_RUNWARE_MODELS.map((m) => [m.id, m]),
+);
 
 const UPLOADS_IMAGES_DIR = path.resolve(process.cwd(), 'uploads', 'images');
 
+export function getRunwareModelChain(): string[] {
+  const configuredPrimary = process.env.RUNWARE_MODEL?.trim() || '';
+  const configuredFallbacks = (process.env.RUNWARE_FALLBACK_MODELS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const ordered = [
+    ...(configuredPrimary ? [configuredPrimary] : []),
+    ...configuredFallbacks,
+    ...DEFAULT_RUNWARE_MODELS.map((m) => m.id),
+  ];
+
+  return ordered.filter((id, idx, arr) => Boolean(id) && arr.indexOf(id) === idx);
+}
+
 export function getAvailableImageProvider(): ImageProvider | null {
-  if (process.env.RUNWARE_API_KEY) return 'runware';
-  if (process.env.GEMINI_API_KEY) return 'gemini';
+  if (process.env.RUNWARE_API_KEY?.trim()) return 'runware';
+  if (process.env.GEMINI_API_KEY?.trim()) return 'gemini';
   return null;
 }
 
@@ -33,38 +73,50 @@ function dimensionsForAspect(aspectRatio: ImageAspectRatio): {
   return { width: 1024, height: 1024 };
 }
 
-async function generateWithRunware(
-  prompt: string,
-  aspectRatio: ImageAspectRatio,
-): Promise<Buffer> {
-  const apiKey = process.env.RUNWARE_API_KEY!;
-  const model = process.env.RUNWARE_MODEL || 'runware:101@1';
-  const { width, height } = dimensionsForAspect(aspectRatio);
+async function callSingleRunwareModel(params: {
+  apiKey: string;
+  model: string;
+  prompt: string;
+  width: number;
+  height: number;
+}): Promise<Buffer> {
+  const defaults = MODEL_DEFAULTS_BY_ID.get(params.model);
+  const taskPayload: Record<string, unknown> = {
+    taskType: 'imageInference',
+    taskUUID: crypto.randomUUID(),
+    positivePrompt: params.prompt,
+    model: params.model,
+    width: params.width,
+    height: params.height,
+    numberResults: 1,
+    outputType: 'URL',
+    outputFormat: 'PNG',
+  };
+
+  if (defaults?.steps) {
+    taskPayload.steps = defaults.steps;
+  }
+  if (typeof defaults?.CFGScale === 'number') {
+    taskPayload.CFGScale = defaults.CFGScale;
+  }
 
   const res = await fetch('https://api.runware.ai/v1', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
+      Authorization: `Bearer ${params.apiKey}`,
     },
-    body: JSON.stringify([
-      {
-        taskType: 'imageInference',
-        taskUUID: crypto.randomUUID(),
-        positivePrompt: prompt,
-        model,
-        width,
-        height,
-        numberResults: 1,
-        outputType: 'URL',
-        outputFormat: 'PNG',
-      },
-    ]),
+    body: JSON.stringify([taskPayload]),
+    signal: AbortSignal.timeout(45_000),
   });
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Runware API error (${res.status}): ${errText.slice(0, 300)}`);
+    const error = new Error(
+      `Runware API error (${res.status}) [${params.model}]: ${errText.slice(0, 300)}`,
+    ) as Error & { statusCode?: number };
+    error.statusCode = res.status;
+    throw error;
   }
 
   const json = (await res.json()) as {
@@ -73,7 +125,9 @@ async function generateWithRunware(
   };
 
   if (json.errors && json.errors.length > 0) {
-    throw new Error(`Runware error: ${json.errors[0]?.message || 'Unknown error'}`);
+    throw new Error(
+      `Runware error [${params.model}]: ${json.errors[0]?.message || 'Unknown error'}`,
+    );
   }
 
   const item = json.data?.[0];
@@ -81,14 +135,50 @@ async function generateWithRunware(
     return Buffer.from(item.imageBase64Data, 'base64');
   }
   if (!item?.imageURL) {
-    throw new Error('Runware did not return an imageURL');
+    throw new Error(`Runware [${params.model}] did not return an imageURL`);
   }
 
-  const imgRes = await fetch(item.imageURL);
+  const imgRes = await fetch(item.imageURL, { signal: AbortSignal.timeout(30_000) });
   if (!imgRes.ok) {
-    throw new Error(`Failed to download generated image (${imgRes.status})`);
+    throw new Error(
+      `Failed to download Runware image (${imgRes.status}) [${params.model}]`,
+    );
   }
   return Buffer.from(await imgRes.arrayBuffer());
+}
+
+async function generateWithRunware(
+  prompt: string,
+  aspectRatio: ImageAspectRatio,
+): Promise<{ buffer: Buffer; model: string }> {
+  const apiKey = process.env.RUNWARE_API_KEY!.trim();
+  const { width, height } = dimensionsForAspect(aspectRatio);
+  const models = getRunwareModelChain();
+  const failures: string[] = [];
+
+  for (const model of models) {
+    try {
+      const buffer = await callSingleRunwareModel({
+        apiKey,
+        model,
+        prompt,
+        width,
+        height,
+      });
+      return { buffer, model };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const statusCode = (err as { statusCode?: number })?.statusCode;
+      failures.push(`${model}: ${msg}`);
+      console.warn(`[image:runware] ${msg}`);
+      // Invalid API key (401/403) will fail across every Runware model; stop retrying Runware models
+      if (statusCode === 401 || statusCode === 403) {
+        break;
+      }
+    }
+  }
+
+  throw new Error(`All Runware models failed (${failures.join(' | ')})`);
 }
 
 async function generateWithGeminiImagen(
@@ -151,10 +241,29 @@ export async function generateImage(params: {
   }
 
   const aspectRatio = params.aspectRatio || '1:1';
-  const imageBuffer =
-    provider === 'runware'
-      ? await generateWithRunware(params.prompt, aspectRatio)
-      : await generateWithGeminiImagen(params.prompt, aspectRatio);
+  let activeProvider: ImageProvider = provider;
+  let usedModel: string | undefined;
+  let imageBuffer: Buffer;
+
+  if (provider === 'runware') {
+    try {
+      const res = await generateWithRunware(params.prompt, aspectRatio);
+      imageBuffer = res.buffer;
+      usedModel = res.model;
+    } catch (runwareErr) {
+      if (process.env.GEMINI_API_KEY?.trim()) {
+        console.warn('[image] Runware failed; falling back to Gemini Imagen');
+        activeProvider = 'gemini';
+        usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
+        imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
+      } else {
+        throw runwareErr;
+      }
+    }
+  } else {
+    usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
+    imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
+  }
 
   const filename = `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`;
   const filePath =
@@ -167,7 +276,8 @@ export async function generateImage(params: {
     return {
       filePath,
       publicUrl: '',
-      provider,
+      provider: activeProvider,
+      model: usedModel,
     };
   }
 
@@ -181,6 +291,7 @@ export async function generateImage(params: {
   return {
     filePath: stored.filePath,
     publicUrl: stored.url,
-    provider,
+    provider: activeProvider,
+    model: usedModel,
   };
 }
