@@ -62,16 +62,27 @@ export const auth = betterAuth({
         },
       }
     : {}),
-  ...(isHttpsProduction
-    ? {
-        advanced: {
+  advanced: {
+    ipAddress: {
+      ipAddressHeaders: ['x-forwarded-for', 'x-real-ip', 'cf-connecting-ip'],
+    },
+    ...(isHttpsProduction
+      ? {
           defaultCookieAttributes: {
             sameSite: 'none' as const,
             secure: true,
           },
-        },
-      }
-    : {}),
+        }
+      : {}),
+  },
+  rateLimit: {
+    window: 60,
+    max: 100,
+    customRules: {
+      '/sign-in/email': { window: 10, max: 10 },
+      '/sign-up/email': { window: 10, max: 10 },
+    },
+  },
   plugins: [
     bearer(),
     jwt(),
