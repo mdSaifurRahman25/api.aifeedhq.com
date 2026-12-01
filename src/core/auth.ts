@@ -3,7 +3,7 @@ import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import { betterAuth } from 'better-auth';
 import { symmetricDecrypt } from 'better-auth/crypto';
 import { bearer, emailOTP, jwt } from 'better-auth/plugins';
-import { getDb, getMongoClient } from '../config/db.js';
+import { getDb } from '../config/db.js';
 import { getAllowedOrigins } from '../config/env.js';
 import { sendOtpEmail } from './mailer.js';
 
@@ -28,9 +28,9 @@ export const isGoogleOAuthConfigured = Boolean(
 export const auth = betterAuth({
   secret: process.env.BETTER_AUTH_SECRET,
   baseURL: authBaseUrl,
-  database: mongodbAdapter(getDb(), {
-    client: getMongoClient(),
-  }),
+  // Omit `client` so standalone MongoDB instances (without a replica set)
+  // do not fail multi-document OAuth transactions (`unable_to_create_user`).
+  database: mongodbAdapter(getDb()),
   trustedOrigins: getAllowedOrigins(),
   user: {
     additionalFields: {
