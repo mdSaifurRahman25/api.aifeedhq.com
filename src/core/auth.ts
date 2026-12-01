@@ -1,6 +1,7 @@
 import 'dotenv/config';
 import { mongodbAdapter } from '@better-auth/mongo-adapter';
 import { betterAuth } from 'better-auth';
+import { symmetricDecrypt } from 'better-auth/crypto';
 import { bearer, emailOTP, jwt } from 'better-auth/plugins';
 import { getDb, getMongoClient } from '../config/db.js';
 import { getAllowedOrigins } from '../config/env.js';
@@ -62,3 +63,30 @@ export const auth = betterAuth({
     }),
   ],
 });
+
+/**
+ * Checks MongoDB `jwks` keys against the active `BETTER_AUTH_SECRET` on startup.
+ * If a key was encrypted by a previous secret, removes it so Better Auth
+ * regenerates a valid keypair cleanly instead of failing `get-session` / `token`.
+ */
+export async function ensureJwksMatchesSecret(): Promise<void> {
+  const secret = process.env.BETTER_AUTH_SECRET?.trim();
+  if (!secret) return;
+  try {
+    const col = getDb().collection('jwks');
+    const docs = await col.find({}).toArray();
+    for (const doc of docs) {
+      if (typeof doc.privateKey !== 'string' || !doc.privateKey) continue;
+      try {
+        await symmetricDecrypt({ key: secret, data: doc.privateKey });
+      } catch {
+        await col.deleteOne({ _id: doc._id });
+        console.warn(
+          '[auth] Removed stale JWKS key encrypted with a previous BETTER_AUTH_SECRET.',
+        );
+      }
+    }
+  } catch {
+    // Ignore if DB is not connected yet
+  }
+}

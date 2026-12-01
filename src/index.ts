@@ -3,6 +3,7 @@ import { createApp } from './app.js';
 import { closeMongoDB, connectToMongoDB } from './config/db.js';
 import { validateEnv } from './config/env.js';
 import { closeRedis, connectRedis } from './config/redis.js';
+import { ensureJwksMatchesSecret } from './core/auth.js';
 import { startSchedulerCron, stopSchedulerCron } from './workers/scheduler.js';
 
 const port = Number(process.env.PORT) || 5000;
@@ -13,6 +14,7 @@ async function startServer(): Promise<void> {
 
   try {
     await connectToMongoDB();
+    await ensureJwksMatchesSecret();
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('MongoDB connection failed:', message);
