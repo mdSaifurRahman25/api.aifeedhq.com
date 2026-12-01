@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
+import { extractRequestTimeZone } from '../../core/timezone.js';
 import {
   getUserProfile,
   UpdateProfileInput,
@@ -9,7 +10,7 @@ import { serializeUserProfile } from './profile.view.js';
 
 export async function getProfileHandler(req: Request, res: Response): Promise<void> {
   try {
-    const result = await getUserProfile(req.auth!.user);
+    const result = await getUserProfile(req.auth!.user, extractRequestTimeZone(req));
     sendApiSuccess(req, res, serializeUserProfile(result));
   } catch (err) {
     sendControllerError(res, err, 'Failed to load profile');

@@ -1,14 +1,17 @@
 import mongoose from 'mongoose';
 import { encryptSecret } from '../../core/crypto.js';
 import { AppError } from '../../core/errors.js';
+import { isValidIanaTimeZone } from '../../core/timezone.js';
 import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
 import { syncLegacyFacebookChannelFromWorkspace } from '../channels/channels.service.js';
+import { UserProfile } from '../profile/profile.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
 
 export interface WorkspaceInputBody {
   workspaceId?: string;
   name?: string;
+  timezone?: string;
   googleSheetId?: string;
   googleDocBrainId?: string;
   fbPageId?: string;
@@ -21,6 +24,7 @@ export interface WorkspaceInputBody {
 
 interface WorkspaceUpdateFields {
   name?: string;
+  timezone?: string;
   googleSheetId?: string;
   googleDocBrainId?: string;
   fbPageId?: string;
@@ -35,6 +39,17 @@ function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
   const updateFields: WorkspaceUpdateFields = {};
   if (typeof body.name === 'string' && body.name.trim()) {
     updateFields.name = body.name.trim();
+  }
+  if (typeof body.timezone === 'string') {
+    const cleanTz = body.timezone.trim();
+    if (cleanTz && !isValidIanaTimeZone(cleanTz)) {
+      throw new AppError(
+        'Invalid workspace IANA timezone (e.g. Asia/Dhaka, America/New_York)',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    updateFields.timezone = cleanTz;
   }
   if (typeof body.googleSheetId === 'string') {
     updateFields.googleSheetId = body.googleSheetId.trim();
@@ -98,6 +113,31 @@ export async function resolveWorkspaceGoogleIds(
   };
 }
 
+/**
+ * Resolves the effective IANA timezone for a workspace:
+ * workspace override -> owner `UserProfile.timezone` -> caller/request timezone -> `'UTC'`.
+ */
+export async function resolveWorkspaceEffectiveTimeZone(
+  workspace: IWorkspaceConfig | null | undefined,
+  fallbackTimeZone?: string,
+): Promise<string> {
+  if (workspace?.timezone && isValidIanaTimeZone(workspace.timezone)) {
+    return workspace.timezone.trim();
+  }
+  if (workspace?.userId) {
+    const profile = await UserProfile.findOne({ userId: workspace.userId })
+      .select({ timezone: 1 })
+      .lean();
+    if (profile?.timezone && isValidIanaTimeZone(profile.timezone)) {
+      return profile.timezone.trim();
+    }
+  }
+  if (fallbackTimeZone && isValidIanaTimeZone(fallbackTimeZone)) {
+    return fallbackTimeZone.trim();
+  }
+  return 'UTC';
+}
+
 export async function listTenantWorkspaces(
   tenantId: string,
 ): Promise<IWorkspaceConfig[]> {
@@ -129,6 +169,7 @@ export async function createWorkspace(
     tenantId,
     userId,
     name: (typeof fields.name === 'string' && fields.name) || 'Facebook Page',
+    timezone: fields.timezone ?? '',
     googleSheetId: fields.googleSheetId ?? '',
     googleDocBrainId: fields.googleDocBrainId ?? '',
     fbPageId,

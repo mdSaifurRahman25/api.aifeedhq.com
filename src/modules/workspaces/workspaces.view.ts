@@ -12,6 +12,7 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     return {
       id: '',
       name: 'Primary Page',
+      timezone: '',
       googleSheetId: defaultSheetId,
       googleDocBrainId: defaultDocBrainId,
       fbPageId: '',
@@ -34,6 +35,7 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
   return {
     id: doc._id.toString(),
     name: doc.name || 'Primary Page',
+    timezone: doc.timezone || '',
     googleSheetId: doc.googleSheetId || defaultSheetId,
     googleDocBrainId: doc.googleDocBrainId || defaultDocBrainId,
     fbPageId: doc.fbPageId,

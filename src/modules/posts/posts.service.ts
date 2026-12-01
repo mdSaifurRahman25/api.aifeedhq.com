@@ -10,6 +10,7 @@ import {
   enqueueRedisJobId,
   releaseDistributedLock,
 } from '../../core/locks.js';
+import { annotateMetaTokenExpiryError } from '../../core/timezone.js';
 import { reservePostQuota } from '../billing/quota.service.js';
 import { ISocialChannel, SocialChannel } from '../channels/channels.model.js';
 import {
@@ -26,7 +27,10 @@ import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service
 import { InteractionLog } from '../interactions/interactions.model.js';
 import { Tenant } from '../tenants/tenants.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
-import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
+import {
+  resolveTenantWorkspace,
+  resolveWorkspaceEffectiveTimeZone,
+} from '../workspaces/workspaces.service.js';
 import { IPostLog, PostLog, PostType } from './posts.model.js';
 
 export interface SyncSummary {
@@ -329,10 +333,13 @@ export async function executeClaimedPostJob(
     if (job.channelId) {
       await markChannelTokenExpiredIfAuthError(job.channelId, err);
     }
+    const rawErr = err instanceof Error ? err.message : String(err);
+    const workspace = await WorkspaceConfig.findById(job.workspaceId).catch(() => null);
+    const effectiveTz = await resolveWorkspaceEffectiveTimeZone(workspace);
     await PostLog.findByIdAndUpdate(jobId, {
       $set: {
         status: 'Failed',
-        errorLogs: err instanceof Error ? err.message : String(err),
+        errorLogs: annotateMetaTokenExpiryError(rawErr, effectiveTz),
         workerLockOwner: '',
         workerLockUntil: null,
       },
@@ -449,8 +456,12 @@ export async function processQueuedStoriesForWorkspace(
         publishedCount += 1;
       } catch (err) {
         await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
+        const effectiveTz = await resolveWorkspaceEffectiveTimeZone(workspace);
         story.status = 'Failed';
-        story.errorLogs = err instanceof Error ? err.message : String(err);
+        story.errorLogs = annotateMetaTokenExpiryError(
+          err instanceof Error ? err.message : String(err),
+          effectiveTz,
+        );
         await story.save();
       }
     }
@@ -520,12 +531,18 @@ export async function syncWorkspacePosts(
       );
     }
 
+    const workspaceTimeZone = await resolveWorkspaceEffectiveTimeZone(workspace);
     const storiesPublished = await processQueuedStoriesForWorkspace(
       workspace,
       googleSheetId,
     );
 
-    const pendingRows = await getUpcomingPendingRows(googleSheetId, 24);
+    const pendingRows = await getUpcomingPendingRows(
+      googleSheetId,
+      24,
+      new Date(),
+      workspaceTimeZone,
+    );
     const summary: SyncSummary = {
       processed: 0,
       scheduledOrPublished: 0,
@@ -650,7 +667,8 @@ export async function syncWorkspacePosts(
         } catch (err) {
           rowAllSucceeded = false;
           await markChannelTokenExpiredIfAuthError(channelId, err);
-          const errorMessage = err instanceof Error ? err.message : String(err);
+          const rawErr = err instanceof Error ? err.message : String(err);
+          const errorMessage = annotateMetaTokenExpiryError(rawErr, workspaceTimeZone);
 
           await PostLog.findOneAndUpdate(
             { workspaceId, channelId, postId },

@@ -1,3 +1,4 @@
+import { normalizeTimeZone, parseZonedDateTime } from '../../core/timezone.js';
 import { PostStatus, PostType } from '../posts/posts.model.js';
 import { getSheetsClient, GoogleConfigError } from './googleAuth.service.js';
 
@@ -55,41 +56,10 @@ const VALID_STATUSES = new Set<PostStatus>([
 
 /**
  * Parses `YYYY-MM-DD` and 24-hour `HH:MM` strictly in `Asia/Dhaka` (UTC+06:00).
+ * Retained for legacy callers; prefer `parseZonedDateTime(dateStr, timeStr, timeZone)`.
  */
 export function parseDhakaDateTime(dateStr: string, timeStr: string): Date | null {
-  const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr.trim());
-  const timeMatch = /^(\d{2}):(\d{2})$/.exec(timeStr.trim());
-  if (!dateMatch || !timeMatch) {
-    return null;
-  }
-
-  const year = Number(dateMatch[1]);
-  const month = Number(dateMatch[2]);
-  const day = Number(dateMatch[3]);
-  const hour = Number(timeMatch[1]);
-  const minute = Number(timeMatch[2]);
-
-  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59) {
-    return null;
-  }
-
-  const iso = `${dateMatch[1]}-${dateMatch[2]}-${dateMatch[3]}T${timeMatch[1]}:${timeMatch[2]}:00+06:00`;
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) {
-    return null;
-  }
-
-  // Verify no calendar rollover occurred (e.g., Feb 30 -> Mar 2) in UTC+6.
-  const dhakaCheck = new Date(parsed.getTime() + 6 * 60 * 60 * 1000);
-  if (
-    dhakaCheck.getUTCFullYear() !== year ||
-    dhakaCheck.getUTCMonth() + 1 !== month ||
-    dhakaCheck.getUTCDate() !== day
-  ) {
-    return null;
-  }
-
-  return parsed;
+  return parseZonedDateTime(dateStr, timeStr, 'Asia/Dhaka');
 }
 
 function columnIndexToLetter(index: number): string {
@@ -133,6 +103,7 @@ async function resolveSheetMeta(spreadsheetId: string, preferredTitle?: string) 
 export async function getSheetRows(
   spreadsheetId: string,
   preferredSheetTitle?: string,
+  timeZone = 'UTC',
 ): Promise<{
   spreadsheetTitle: string;
   sheetTitle: string;
@@ -143,6 +114,7 @@ export async function getSheetRows(
     throw new GoogleConfigError('Google Sheet ID is not configured.', 400);
   }
 
+  const effectiveTimeZone = normalizeTimeZone(timeZone, 'UTC');
   const sheets = getSheetsClient();
   const { spreadsheetTitle, sheetTitle } = await resolveSheetMeta(
     spreadsheetId,
@@ -204,7 +176,7 @@ export async function getSheetRows(
       generatedCaption,
       mediaUrl,
       fbPostId,
-      scheduledTime: parseDhakaDateTime(publishingDate, publishingTime),
+      scheduledTime: parseZonedDateTime(publishingDate, publishingTime, effectiveTimeZone),
     });
   }
 
@@ -212,14 +184,15 @@ export async function getSheetRows(
 }
 
 /**
- * Returns `Pending` rows whose `Asia/Dhaka` schedule falls within the upcoming window.
+ * Returns `Pending` rows whose schedule in `timeZone` falls within the upcoming window.
  */
 export async function getUpcomingPendingRows(
   spreadsheetId: string,
   windowHours = 24,
   now = new Date(),
+  timeZone = 'UTC',
 ): Promise<SheetPostRow[]> {
-  const { rows } = await getSheetRows(spreadsheetId);
+  const { rows } = await getSheetRows(spreadsheetId, undefined, timeZone);
   const minTime = now.getTime() - 15 * 60 * 1000;
   const maxTime = now.getTime() + windowHours * 60 * 60 * 1000;
 

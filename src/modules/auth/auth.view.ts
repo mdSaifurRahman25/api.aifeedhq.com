@@ -8,10 +8,14 @@ import { serializeTenantMembership } from '../tenants/tenants.view.js';
 export function serializeCurrentUser(
   auth: AuthContext,
   tenants: TenantMembershipSummary[],
+  timezone = 'UTC',
 ) {
   return {
     authType: auth.authType,
-    user: auth.user,
+    user: {
+      ...auth.user,
+      timezone,
+    },
     tenants: tenants.map(serializeTenantMembership),
   };
 }

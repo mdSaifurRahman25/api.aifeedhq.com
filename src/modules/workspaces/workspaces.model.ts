@@ -4,6 +4,7 @@ export interface IWorkspaceConfig extends Document {
   tenantId: string;
   userId: string;
   name: string;
+  timezone: string;
   googleSheetId: string;
   googleDocBrainId: string;
   fbPageId: string;
@@ -21,6 +22,7 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     tenantId: { type: String, default: '', index: true },
     userId: { type: String, required: true, index: true },
     name: { type: String, default: 'Primary Page' },
+    timezone: { type: String, default: '' },
     googleSheetId: { type: String, default: '' },
     googleDocBrainId: { type: String, default: '' },
     fbPageId: { type: String, default: '', index: true },

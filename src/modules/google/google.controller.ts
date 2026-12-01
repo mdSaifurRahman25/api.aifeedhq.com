@@ -1,6 +1,11 @@
 import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
-import { resolveWorkspaceGoogleIds } from '../workspaces/workspaces.service.js';
+import { extractRequestTimeZone } from '../../core/timezone.js';
+import {
+  resolveTenantWorkspace,
+  resolveWorkspaceEffectiveTimeZone,
+  resolveWorkspaceGoogleIds,
+} from '../workspaces/workspaces.service.js';
 import { getAiBrain, invalidateBrainCache } from './brain.service.js';
 import { serializeBrainResponse, serializeSheetPreview } from './google.view.js';
 import { getSheetRows } from './sheets.service.js';
@@ -48,12 +53,17 @@ export async function refreshBrainHandler(req: Request, res: Response): Promise<
 
 export async function previewSheetsHandler(req: Request, res: Response): Promise<void> {
   try {
-    const { googleSheetId } = await resolveWorkspaceGoogleIds(
-      req.tenant!.id,
-      extractWorkspaceId(req),
+    const wsId = extractWorkspaceId(req);
+    const [{ googleSheetId }, workspace] = await Promise.all([
+      resolveWorkspaceGoogleIds(req.tenant!.id, wsId),
+      resolveTenantWorkspace(req.tenant!.id, wsId),
+    ]);
+    const timeZone = await resolveWorkspaceEffectiveTimeZone(
+      workspace,
+      extractRequestTimeZone(req),
     );
-    const sheet = await getSheetRows(googleSheetId);
-    sendApiSuccess(req, res, serializeSheetPreview(sheet));
+    const sheet = await getSheetRows(googleSheetId, undefined, timeZone);
+    sendApiSuccess(req, res, serializeSheetPreview(sheet, timeZone));
   } catch (err) {
     sendControllerError(res, err, 'Failed to read Google Sheet rows');
   }

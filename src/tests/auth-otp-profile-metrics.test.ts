@@ -14,11 +14,17 @@ import {
   setTestMailerHandler,
 } from '../core/mailer.js';
 import {
+  annotateMetaTokenExpiryError,
+  isValidIanaTimeZone,
+  parseZonedDateTime,
+} from '../core/timezone.js';
+import {
   PaymentTransaction,
   Subscription,
   UsageLedger,
 } from '../modules/billing/billing.model.js';
 import { SocialChannel } from '../modules/channels/channels.model.js';
+import { markChannelTokenExpiredIfAuthError } from '../modules/channels/channels.service.js';
 import { InteractionLog } from '../modules/interactions/interactions.model.js';
 import { PostLog } from '../modules/posts/posts.model.js';
 import { UserProfile } from '../modules/profile/profile.model.js';
@@ -38,11 +44,13 @@ async function apiRequest<T = Record<string, unknown>>(
     method?: string;
     cookie?: string;
     tenantId?: string;
+    headers?: Record<string, string>;
     body?: unknown;
   } = {},
 ): Promise<{ status: number; json: T; rawText: string; setCookies: string[] }> {
   const headers: Record<string, string> = {
     Origin: getAllowedOrigins()[0] || 'http://localhost:3000',
+    ...(options.headers || {}),
   };
   if (options.cookie) headers.Cookie = options.cookie;
   if (options.tenantId) headers['X-Tenant-Id'] = options.tenantId;
@@ -342,4 +350,105 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
     text: 'Should never hit SMTP',
   });
   assert.deepEqual(skippedRes, { sent: false, mode: 'skipped' });
+});
+
+test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta PST error annotation', async () => {
+  // 1. Verify IANA zoned date-time parsing across Dhaka, New York (EST & EDT), and Feb 30 rollover
+  assert.equal(isValidIanaTimeZone('America/New_York'), true);
+  assert.equal(isValidIanaTimeZone('Asia/Dhaka'), true);
+  assert.equal(isValidIanaTimeZone('Mars/Olympus'), false);
+
+  const dhakaPost = parseZonedDateTime('2026-12-01', '22:00', 'Asia/Dhaka');
+  assert.ok(dhakaPost);
+  assert.equal(dhakaPost.toISOString(), '2026-12-01T16:00:00.000Z');
+
+  // Dec 1 is EST (-05:00) in New York: 11:00 EST == 16:00 UTC
+  const nyWinterPost = parseZonedDateTime('2026-12-01', '11:00', 'America/New_York');
+  assert.ok(nyWinterPost);
+  assert.equal(nyWinterPost.toISOString(), '2026-12-01T16:00:00.000Z');
+
+  // Jul 15 is EDT (-04:00) in New York: 12:00 EDT == 16:00 UTC
+  const nySummerPost = parseZonedDateTime('2026-07-15', '12:00', 'America/New_York');
+  assert.ok(nySummerPost);
+  assert.equal(nySummerPost.toISOString(), '2026-07-15T16:00:00.000Z');
+
+  assert.equal(parseZonedDateTime('2026-02-30', '10:00', 'America/New_York'), null);
+
+  // 2. Verify Meta PST token expiry message gets annotated cleanly into user's local timezone
+  const metaErr =
+    'Error validating access token: Session has expired on Tuesday, 01-Dec-26 08:00:00 PST. The current time is Tuesday, 01-Dec-26 08:02:10 PST.';
+  const bdAnnotated = annotateMetaTokenExpiryError(metaErr, 'Asia/Dhaka');
+  assert.match(bdAnnotated, /Local time \(Asia\/Dhaka\)/);
+  assert.match(bdAnnotated, /10:00:00 PM/);
+
+  const nyAnnotated = annotateMetaTokenExpiryError(metaErr, 'America/New_York');
+  assert.match(nyAnnotated, /Local time \(America\/New_York\)/);
+  assert.match(nyAnnotated, /11:00:00 AM/);
+
+  // 3. Verify X-Timezone auto-detect on /api/v1/me for a fresh US user
+  const usEmail = `us-tz-${runTag}@example.test`;
+  const signupRes = await apiRequest<{ user?: { id: string } }>('/api/auth/sign-up/email', {
+    method: 'POST',
+    body: {
+      name: 'US Creator',
+      email: usEmail,
+      password: 'TestPassword!123',
+    },
+  });
+  assert.equal(signupRes.status, 200, signupRes.rawText);
+  const usCookie = cookieFromSetCookies(signupRes.setCookies);
+  const usUserId = signupRes.json.user?.id || '';
+  assert.ok(usUserId);
+  createdUserIds.push(usUserId);
+
+  const meRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      user: { timezone: string };
+      tenants: Array<{ id: string }>;
+    };
+  }>('/api/v1/me', {
+    cookie: usCookie,
+    headers: { 'X-Timezone': 'America/New_York' },
+  });
+  assert.equal(meRes.status, 200, meRes.rawText);
+  assert.equal(meRes.json.data.user.timezone, 'America/New_York');
+  const usTenantId = meRes.json.data.tenants[0]?.id || '';
+  assert.ok(usTenantId);
+  createdTenantIds.push(usTenantId);
+
+  // Workspace timezone override + invalid timezone validation
+  const invalidTzRes = await apiRequest('/api/v1/profile', {
+    method: 'PATCH',
+    cookie: usCookie,
+    tenantId: usTenantId,
+    body: { timezone: 'Invalid/Zone' },
+  });
+  assert.equal(invalidTzRes.status, 400);
+
+  const wsCreate = await apiRequest<{ ok: boolean; data: { workspace: { id: string; timezone: string } } }>(
+    '/api/v1/workspaces',
+    {
+      method: 'POST',
+      cookie: usCookie,
+      tenantId: usTenantId,
+      body: { name: 'London Brand', timezone: 'Europe/London' },
+    },
+  );
+  assert.equal(wsCreate.status, 201, wsCreate.rawText);
+  assert.equal(wsCreate.json.data.workspace.timezone, 'Europe/London');
+
+  // 4. Verify markChannelTokenExpiredIfAuthError marks channel token_expired on Meta 190 error
+  const ch = await SocialChannel.create({
+    tenantId: usTenantId,
+    workspaceId: wsCreate.json.data.workspace.id,
+    platform: 'facebook',
+    externalAccountId: `fb-${runTag}`,
+    displayName: 'The Wealth Blueprint',
+    encryptedAccessToken: 'encrypted-placeholder',
+    status: 'connected',
+  });
+  await markChannelTokenExpiredIfAuthError(ch._id.toString(), new Error(metaErr));
+  const reloadedCh = await SocialChannel.findById(ch._id);
+  assert.equal(reloadedCh?.status, 'token_expired');
 });

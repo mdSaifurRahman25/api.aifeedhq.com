@@ -115,11 +115,18 @@ export async function connectChannel(
     );
   }
 
+  const tokenInfo = await resolveMetaChannelTokenDetails(
+    input.platform,
+    cleanExternalId,
+    cleanToken,
+  );
+  const effectiveToken = tokenInfo.accessToken;
+
   let resolvedExternalId = cleanExternalId;
   let resolvedDisplayName = input.displayName?.trim() || cleanExternalId;
 
   if (input.verifyWithProvider) {
-    const check = await adapter.validateCredentials(cleanExternalId, cleanToken);
+    const check = await adapter.validateCredentials(cleanExternalId, effectiveToken);
     resolvedExternalId = check.externalAccountId;
     if (!input.displayName?.trim() && check.displayName) {
       resolvedDisplayName = check.displayName;
@@ -144,7 +151,7 @@ export async function connectChannel(
     await assertChannelQuotaAvailable(input.tenantId, input.platform);
   }
 
-  const encryptedAccessToken = encryptSecret(cleanToken);
+  const encryptedAccessToken = encryptSecret(effectiveToken);
   const encryptedRefreshToken = input.refreshToken?.trim()
     ? encryptSecret(input.refreshToken.trim())
     : existing?.encryptedRefreshToken || '';
@@ -153,6 +160,7 @@ export async function connectChannel(
     existing.displayName = resolvedDisplayName;
     existing.encryptedAccessToken = encryptedAccessToken;
     existing.encryptedRefreshToken = encryptedRefreshToken;
+    existing.tokenExpiresAt = tokenInfo.tokenExpiresAt;
     if (typeof input.webhookVerifyToken === 'string') {
       existing.webhookVerifyToken = input.webhookVerifyToken.trim();
     }
@@ -181,6 +189,7 @@ export async function connectChannel(
     displayName: resolvedDisplayName,
     encryptedAccessToken,
     encryptedRefreshToken,
+    tokenExpiresAt: tokenInfo.tokenExpiresAt,
     scopes: input.scopes || [],
     webhookVerifyToken: input.webhookVerifyToken?.trim() || '',
     autoPostEnabled: input.autoPostEnabled ?? true,
@@ -188,6 +197,92 @@ export async function connectChannel(
     autoInboxReplyEnabled: input.autoInboxReplyEnabled ?? false,
     status: 'connected',
   });
+}
+
+/**
+ * Best-effort upgrade of short-lived Meta User tokens to long-lived / non-expiring Page tokens
+ * and inspection of `debug_token` `expires_at` when `META_APP_ID` + `META_APP_SECRET` are set.
+ */
+async function resolveMetaChannelTokenDetails(
+  platform: SocialPlatform,
+  externalAccountId: string,
+  accessToken: string,
+): Promise<{ accessToken: string; tokenExpiresAt: Date | null }> {
+  if (
+    (platform !== 'facebook' && platform !== 'instagram') ||
+    process.env.NODE_ENV === 'test' ||
+    accessToken.startsWith('test-')
+  ) {
+    return { accessToken, tokenExpiresAt: null };
+  }
+
+  const appId = process.env.META_APP_ID?.trim() || '';
+  const appSecret = process.env.META_APP_SECRET?.trim() || '';
+  if (!appId || !appSecret) {
+    return { accessToken, tokenExpiresAt: null };
+  }
+
+  const version = process.env.META_GRAPH_API_VERSION?.trim() || 'v21.0';
+  let resolvedToken = accessToken;
+
+  try {
+    const exchangeUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
+    exchangeUrl.searchParams.set('grant_type', 'fb_exchange_token');
+    exchangeUrl.searchParams.set('client_id', appId);
+    exchangeUrl.searchParams.set('client_secret', appSecret);
+    exchangeUrl.searchParams.set('fb_exchange_token', accessToken);
+
+    const exchangeRes = await fetch(exchangeUrl.toString(), {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (exchangeRes.ok) {
+      const exchangeJson = (await exchangeRes.json()) as { access_token?: string };
+      if (exchangeJson.access_token) {
+        resolvedToken = exchangeJson.access_token;
+
+        // If user pasted a User token for a Facebook Page, derive the non-expiring Page token.
+        if (platform === 'facebook') {
+          const pageRes = await fetch(
+            `https://graph.facebook.com/${version}/${encodeURIComponent(
+              externalAccountId,
+            )}?fields=access_token&access_token=${encodeURIComponent(resolvedToken)}`,
+            { signal: AbortSignal.timeout(4000) },
+          );
+          if (pageRes.ok) {
+            const pageJson = (await pageRes.json()) as { access_token?: string };
+            if (pageJson.access_token) {
+              resolvedToken = pageJson.access_token;
+            }
+          }
+        }
+      }
+    }
+  } catch {
+    // Keep original token if Meta exchange is unavailable
+  }
+
+  let tokenExpiresAt: Date | null = null;
+  try {
+    const debugUrl = new URL(`https://graph.facebook.com/${version}/debug_token`);
+    debugUrl.searchParams.set('input_token', resolvedToken);
+    debugUrl.searchParams.set('access_token', `${appId}|${appSecret}`);
+    const debugRes = await fetch(debugUrl.toString(), {
+      signal: AbortSignal.timeout(4000),
+    });
+    if (debugRes.ok) {
+      const debugJson = (await debugRes.json()) as {
+        data?: { expires_at?: number; is_valid?: boolean };
+      };
+      const expiresAt = debugJson.data?.expires_at;
+      if (typeof expiresAt === 'number' && expiresAt > 0) {
+        tokenExpiresAt = new Date(expiresAt * 1000);
+      }
+    }
+  } catch {
+    // Non-fatal metadata lookup
+  }
+
+  return { accessToken: resolvedToken, tokenExpiresAt };
 }
 
 export async function updateChannel(params: {

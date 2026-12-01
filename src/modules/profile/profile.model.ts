@@ -42,7 +42,7 @@ const userProfileSchema = new Schema<IUserProfile>(
     phone: { type: String, default: '' },
     bio: { type: String, default: '' },
     avatarUrl: { type: String, default: '' },
-    timezone: { type: String, default: 'Asia/Dhaka' },
+    timezone: { type: String, default: '' },
     socialLinks: { type: socialLinksSchema, default: () => ({}) },
   },
   { timestamps: true },

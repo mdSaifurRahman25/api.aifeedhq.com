@@ -18,7 +18,7 @@ export function serializeUserProfile(params: {
       phone: params.profile.phone || '',
       bio: params.profile.bio || '',
       avatarUrl: params.profile.avatarUrl || '',
-      timezone: params.profile.timezone || 'Asia/Dhaka',
+      timezone: params.profile.timezone || 'UTC',
       socialLinks: {
         facebook: params.profile.socialLinks?.facebook || '',
         instagram: params.profile.socialLinks?.instagram || '',

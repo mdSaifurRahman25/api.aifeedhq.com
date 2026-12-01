@@ -1,4 +1,6 @@
+import { AppError } from '../../core/errors.js';
 import { isSmtpConfigured } from '../../core/mailer.js';
+import { isValidIanaTimeZone, normalizeTimeZone } from '../../core/timezone.js';
 import {
   findPlatformUserById,
   updatePlatformUserName,
@@ -31,18 +33,40 @@ const SOCIAL_KEYS: Array<keyof ISocialLinks> = [
   'website',
 ];
 
-export async function getUserProfile(authUser: AuthenticatedUser): Promise<{
+export async function ensureUserProfile(
+  userId: string,
+  detectedTimeZone?: string,
+): Promise<IUserProfile> {
+  const validDetected =
+    detectedTimeZone && isValidIanaTimeZone(detectedTimeZone)
+      ? detectedTimeZone.trim()
+      : '';
+
+  const profile = await UserProfile.findOneAndUpdate(
+    { userId },
+    { $setOnInsert: { userId, timezone: validDetected } },
+    { upsert: true, returnDocument: 'after' },
+  );
+
+  if (!profile.timezone && validDetected) {
+    profile.timezone = validDetected;
+    await profile.save();
+  }
+
+  return profile;
+}
+
+export async function getUserProfile(
+  authUser: AuthenticatedUser,
+  detectedTimeZone?: string,
+): Promise<{
   user: AuthenticatedUser;
   profile: IUserProfile;
   smtpConfigured: boolean;
 }> {
   const [freshUser, profile] = await Promise.all([
     findPlatformUserById(authUser.id),
-    UserProfile.findOneAndUpdate(
-      { userId: authUser.id },
-      { $setOnInsert: { userId: authUser.id, timezone: 'Asia/Dhaka' } },
-      { upsert: true, returnDocument: 'after' },
-    ),
+    ensureUserProfile(authUser.id, detectedTimeZone),
   ]);
 
   return {
@@ -80,7 +104,16 @@ export async function updateUserProfile(
   if (avatarUrl !== undefined) updateFields.avatarUrl = avatarUrl;
 
   const timezone = sanitizeString(input.timezone, 64);
-  if (timezone !== undefined && timezone) updateFields.timezone = timezone;
+  if (timezone !== undefined && timezone) {
+    if (!isValidIanaTimeZone(timezone)) {
+      throw new AppError(
+        'Invalid IANA timezone (e.g. Asia/Dhaka, America/New_York, Europe/London)',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    updateFields.timezone = normalizeTimeZone(timezone, 'UTC');
+  }
 
   if (input.socialLinks && typeof input.socialLinks === 'object') {
     for (const key of SOCIAL_KEYS) {
