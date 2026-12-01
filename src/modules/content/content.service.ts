@@ -11,6 +11,7 @@ import { PostType } from '../posts/posts.model.js';
 import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
 import {
   checkFfmpegAvailable,
+  renderImageWithHeadlineOverlay,
   renderLongVideo,
   renderReelVideo,
   renderStoryMedia,
@@ -37,8 +38,59 @@ export interface GeneratedContentOutput {
   plan: GeneratedPostPlan;
 }
 
+const UPLOADS_IMAGES_DIR = path.resolve(process.cwd(), 'uploads', 'images');
 const UPLOADS_VIDEOS_DIR = path.resolve(process.cwd(), 'uploads', 'videos');
 const UPLOADS_STORIES_DIR = path.resolve(process.cwd(), 'uploads', 'stories');
+
+async function generateVisualWithHeadline(params: {
+  prompt: string;
+  headline?: string;
+}): Promise<{ filePath: string; publicUrl: string }> {
+  const filename = `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`;
+  const finalPath = path.join(UPLOADS_IMAGES_DIR, filename);
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-img-'));
+  const rawPath = path.join(tempDir, 'raw.png');
+
+  try {
+    await generateImage({
+      prompt: params.prompt,
+      aspectRatio: '1:1',
+      outputFilePath: rawPath,
+    });
+
+    await fs.mkdir(path.dirname(finalPath), { recursive: true });
+    let overlaid = false;
+    if (params.headline?.trim()) {
+      try {
+        overlaid = await renderImageWithHeadlineOverlay({
+          imagePath: rawPath,
+          headline: params.headline,
+          outputPath: finalPath,
+          tempDir,
+        });
+      } catch (err) {
+        console.warn(
+          '[image:overlay] Skipping headline overlay due to FFmpeg error:',
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+
+    if (!overlaid) {
+      await fs.copyFile(rawPath, finalPath);
+    }
+
+    const stored = await uploadMediaToObjectStorage({
+      filePath: finalPath,
+      key: `images/${filename}`,
+      contentType: 'image/png',
+    });
+
+    return { filePath: stored.filePath, publicUrl: stored.url };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
 
 export async function getMediaCapabilities() {
   const ffmpeg = await checkFfmpegAvailable();
@@ -98,7 +150,10 @@ export async function generateContentForPost(params: {
 
   if (params.postType === 'Image') {
     const prompt = plan.imagePrompt || params.topic;
-    const img = await generateImage({ prompt, aspectRatio: '1:1' });
+    const img = await generateVisualWithHeadline({
+      prompt,
+      headline: plan.headline || params.topic,
+    });
     return {
       postType: params.postType,
       topic: params.topic,
@@ -117,8 +172,11 @@ export async function generateContentForPost(params: {
 
     const mediaUrls: string[] = [];
     let firstPath = '';
-    for (const p of prompts) {
-      const img = await generateImage({ prompt: p, aspectRatio: '1:1' });
+    for (let i = 0; i < prompts.length; i += 1) {
+      const img = await generateVisualWithHeadline({
+        prompt: prompts[i],
+        headline: i === 0 ? plan.headline || params.topic : undefined,
+      });
       if (!firstPath) firstPath = img.filePath;
       mediaUrls.push(img.publicUrl);
     }

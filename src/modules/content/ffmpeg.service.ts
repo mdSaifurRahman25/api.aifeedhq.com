@@ -338,3 +338,158 @@ export async function renderLongVideo(params: {
 
   return params.outputPath;
 }
+
+async function getImageDimensions(imagePath: string): Promise<{ width: number; height: number }> {
+  try {
+    const ffprobe = resolveFfprobeBinary();
+    const { stdout } = await execFileAsync(ffprobe, [
+      '-v',
+      'error',
+      '-select_streams',
+      'v:0',
+      '-show_entries',
+      'stream=width,height',
+      '-of',
+      'csv=s=x:p=0',
+      imagePath,
+    ]);
+    const [wStr, hStr] = stdout.trim().split('x');
+    const width = Number.parseInt(wStr || '', 10);
+    const height = Number.parseInt(hStr || '', 10);
+    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+      return { width, height };
+    }
+  } catch {
+    // Fallback to default square canvas
+  }
+  return { width: 1024, height: 1024 };
+}
+
+export function sanitizeHeadlineForOverlay(raw: string): string {
+  const cleaned = raw
+    .replace(/#[^\s#]+/g, ' ')
+    .replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length <= 72) {
+    return cleaned;
+  }
+
+  const clipped = cleaned.slice(0, 72);
+  const lastSpace = clipped.lastIndexOf(' ');
+  return (lastSpace > 24 ? clipped.slice(0, lastSpace) : clipped).trim();
+}
+
+function wrapHeadlineLines(text: string, maxCharsPerLine = 26): string[] {
+  const words = text.split(/\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let current = '';
+
+  for (const word of words) {
+    const candidate = current ? `${current} ${word}` : word;
+    if (candidate.length <= maxCharsPerLine || !current) {
+      current = candidate;
+    } else {
+      lines.push(current);
+      current = word;
+      if (lines.length >= 2) {
+        break;
+      }
+    }
+  }
+  if (current && lines.length < 3) {
+    lines.push(current);
+  }
+  return lines;
+}
+
+function escapeAssText(line: string): string {
+  return line.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}');
+}
+
+/**
+ * Overlays a crisp HarfBuzz-shaped headline banner (supporting Bengali & English)
+ * onto a generated image at zero extra API cost using FFmpeg + libass.
+ */
+export async function renderImageWithHeadlineOverlay(params: {
+  imagePath: string;
+  headline: string;
+  outputPath: string;
+  tempDir: string;
+}): Promise<boolean> {
+  const cleanHeadline = sanitizeHeadlineForOverlay(params.headline);
+  if (!cleanHeadline) {
+    return false;
+  }
+
+  const { width, height } = await getImageDimensions(params.imagePath);
+  const maxChars = width >= 1200 ? 32 : width <= 800 ? 20 : 25;
+  const lines = wrapHeadlineLines(cleanHeadline, maxChars);
+  if (lines.length === 0) {
+    return false;
+  }
+
+  const bannerRatio = lines.length >= 3 ? 0.28 : 0.24;
+  const bannerY = Math.round(height * (1 - bannerRatio));
+  const bannerH = height - bannerY;
+  const accentH = Math.max(4, Math.round(height * 0.005));
+  const textX = Math.round(width / 2);
+  const textY = bannerY + Math.round(bannerH / 2);
+
+  const baseFont = lines.length >= 3 ? 38 : lines.length === 2 ? 46 : 52;
+  const fontSize = Math.max(26, Math.round(baseFont * (width / 1024)));
+  const marginX = Math.max(32, Math.round(width * 0.055));
+  const fontName =
+    process.env.BENGALI_OVERLAY_FONT?.trim() ||
+    (process.platform === 'win32' ? 'Nirmala UI' : 'Noto Sans Bengali');
+
+  const assText = lines.map(escapeAssText).join('\\N');
+  const assContent = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${width}`,
+    `PlayResY: ${height}`,
+    'WrapStyle: 1',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: Headline,${fontName},${fontSize},&H00FFFFFF,&H000000FF,&H00120B1C,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,5,${marginX},${marginX},24,1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    `Dialogue: 0,0:00:00.00,0:00:05.00,Headline,,0,0,0,,{\\pos(${textX},${textY})\\an5}${assText}`,
+    '',
+  ].join('\n');
+
+  const assPath = path.join(params.tempDir, `headline-${Date.now()}.ass`);
+  await fs.mkdir(params.tempDir, { recursive: true });
+  await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
+  await fs.writeFile(assPath, assContent, 'utf8');
+
+  try {
+    const escapedAss = escapeFfmpegFilterPath(assPath);
+    const vf = [
+      `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=#0B1120@0.82:t=fill`,
+      `drawbox=x=0:y=${bannerY}:w=iw:h=${accentH}:color=#9810FA@1.0:t=fill`,
+      `ass='${escapedAss}'`,
+    ].join(',');
+
+    await runFfmpeg([
+      '-y',
+      '-i',
+      params.imagePath,
+      '-vf',
+      vf,
+      '-frames:v',
+      '1',
+      '-update',
+      '1',
+      params.outputPath,
+    ]);
+    return true;
+  } finally {
+    await fs.rm(assPath, { force: true }).catch(() => undefined);
+  }
+}

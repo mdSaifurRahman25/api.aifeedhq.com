@@ -10,6 +10,7 @@ export interface VideoScenePlan {
 
 export interface GeneratedPostPlan {
   caption: string;
+  headline?: string;
   imagePrompt?: string;
   voiceoverScript?: string;
   scenes?: VideoScenePlan[];
@@ -231,14 +232,24 @@ function recoverPostPlanFromRaw(
     throw new Error('LLM output did not include a valid "caption" field');
   }
 
+  const headlineMatch = cleaned.match(/"headline"\s*:\s*"([\s\S]*?)"(?=\s*(?:,\s*"[a-zA-Z_]+"|\s*}))/);
+  const extractedHeadline = headlineMatch
+    ? headlineMatch[1].replace(/\\n/g, ' ').replace(/\\"/g, '"').trim()
+    : topic.replace(/#[^\s#]+/g, ' ').replace(/\s+/g, ' ').trim();
+
   const visualPrompt = buildSafeVisualFallbackPrompt(topic);
 
   if (postType === 'Image') {
-    return { caption: extractedCaption, imagePrompt: visualPrompt };
+    return {
+      caption: extractedCaption,
+      headline: extractedHeadline,
+      imagePrompt: visualPrompt,
+    };
   }
   if (postType === 'Story') {
     return {
       caption: extractedCaption,
+      headline: extractedHeadline,
       imagePrompt: visualPrompt,
       voiceoverScript: extractedCaption,
     };
@@ -246,6 +257,7 @@ function recoverPostPlanFromRaw(
   if (postType === 'Reel' || postType === 'Long_Video' || postType === 'Carousel') {
     return {
       caption: extractedCaption,
+      headline: extractedHeadline,
       voiceoverScript: extractedCaption,
       scenes: [{ visualPrompt, narration: extractedCaption, durationSec: 5 }],
     };
@@ -277,11 +289,11 @@ export async function generatePostPlan(params: {
 
   const schemaHintByType: Record<PostType, string> = {
     Text: '{"caption": "..."}',
-    Image: '{"caption": "...", "imagePrompt": "..."}',
+    Image: '{"caption": "...", "headline": "...", "imagePrompt": "..."}',
     Carousel:
-      '{"caption": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 4}]}',
+      '{"caption": "...", "headline": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 4}]}',
     Reel: '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 5}]}',
-    Story: '{"caption": "...", "imagePrompt": "...", "voiceoverScript": "..."}',
+    Story: '{"caption": "...", "headline": "...", "imagePrompt": "...", "voiceoverScript": "..."}',
     Long_Video:
       '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 8}]}',
   };
@@ -289,7 +301,7 @@ export async function generatePostPlan(params: {
   const visualRule =
     params.postType === 'Text'
       ? ''
-      : 'Important for imagePrompt/visualPrompt: write purely in concise descriptive English describing a clean photograph, 3D illustration, or visual scene ONLY. Never include Bengali or non-Latin characters, and explicitly avoid text, typography, numbers, tables, charts, labels, or watermarks inside the image.';
+      : 'Important: write "imagePrompt"/"visualPrompt" purely in concise descriptive English describing a clean photograph, 3D illustration, or visual scene ONLY (no Bengali/non-Latin letters, no text, numbers, tables, charts, or watermarks inside the image). For "headline", write a punchy 4-8 word cover title in the same language as the caption (no hashtags, no emojis).';
 
   const userPrompt = [
     `Post_Type: ${params.postType}`,

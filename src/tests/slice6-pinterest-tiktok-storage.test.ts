@@ -18,6 +18,12 @@ import {
   UsageLedger,
 } from '../modules/billing/billing.model.js';
 import {
+  checkFfmpegAvailable,
+  renderImageWithHeadlineOverlay,
+  resolveFfmpegBinary,
+  sanitizeHeadlineForOverlay,
+} from '../modules/content/ffmpeg.service.js';
+import {
   DEFAULT_RUNWARE_MODELS,
   generateImage,
   getRunwareModelChain,
@@ -620,6 +626,46 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
     assert.equal(imgResult.model, expectedChain[2]);
     const written = await fs.readFile(tempOut, 'utf8');
     assert.equal(written, 'mock-runware-png-bytes');
+
+    // 9. Verify zero-cost FFmpeg HarfBuzz/libass Bengali headline overlay when FFmpeg is installed
+    assert.equal(
+      sanitizeHeadlineForOverlay('সঞ্চয়পত্র বনাম FDR 🔥 #finance'),
+      'সঞ্চয়পত্র বনাম FDR',
+    );
+    const ffCheck = await checkFfmpegAvailable();
+    if (ffCheck.available) {
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const execFileAsync = promisify(execFile);
+      const overlayTempDir = path.join(os.tmpdir(), `rw-overlay-${runTag}`);
+      const basePng = path.join(overlayTempDir, 'base.png');
+      const outPng = path.join(overlayTempDir, 'out.png');
+      await fs.mkdir(overlayTempDir, { recursive: true });
+      try {
+        await execFileAsync(resolveFfmpegBinary(), [
+          '-y',
+          '-f',
+          'lavfi',
+          '-i',
+          'color=c=0x1D293D:s=1024x1024',
+          '-frames:v',
+          '1',
+          basePng,
+        ]);
+        const didOverlay = await renderImageWithHeadlineOverlay({
+          imagePath: basePng,
+          headline: 'সঞ্চয়পত্র, ব্যাংক FDR নাকি ট্রেজারি বিল?',
+          outputPath: outPng,
+          tempDir: overlayTempDir,
+        });
+        assert.equal(didOverlay, true);
+        const outBytes = await fs.readFile(outPng);
+        assert.ok(outBytes.byteLength > 500);
+        assert.equal(outBytes.subarray(0, 4).toString('hex'), '89504e47');
+      } finally {
+        await fs.rm(overlayTempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
   } finally {
     await fs.rm(tempOut, { force: true }).catch(() => undefined);
     globalThis.fetch = prevFetch;
