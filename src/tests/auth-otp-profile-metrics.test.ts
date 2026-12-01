@@ -7,7 +7,12 @@ import { createApp } from '../app.js';
 import { closeMongoDB, connectToMongoDB, getDb } from '../config/db.js';
 import { getAllowedOrigins } from '../config/env.js';
 import { closeRedis } from '../config/redis.js';
-import { MailPayload, setTestMailerHandler } from '../core/mailer.js';
+import {
+  isNonDeliverableTestEmail,
+  MailPayload,
+  sendMail,
+  setTestMailerHandler,
+} from '../core/mailer.js';
 import {
   PaymentTransaction,
   Subscription,
@@ -326,4 +331,15 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
   assert.equal(providersRes.status, 200, providersRes.rawText);
   assert.equal(providersRes.json.ok, true);
   assert.equal(typeof providersRes.json.data.google, 'boolean');
+
+  // Verify synthetic test addresses never dispatch real SMTP emails (preventing Gmail bounce spam)
+  setTestMailerHandler(null);
+  assert.equal(isNonDeliverableTestEmail('slice3-test@example.test'), true);
+  assert.equal(isNonDeliverableTestEmail('real.user@gmail.com'), false);
+  const skippedRes = await sendMail({
+    to: 'bounce-guard@example.test',
+    subject: 'Test bounce guard',
+    text: 'Should never hit SMTP',
+  });
+  assert.deepEqual(skippedRes, { sent: false, mode: 'skipped' });
 });

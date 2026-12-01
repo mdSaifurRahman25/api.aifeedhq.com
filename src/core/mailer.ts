@@ -68,13 +68,40 @@ function getOrCreateTransporter(cfg: SmtpConfig): Transporter {
 }
 
 /**
+ * Returns true for RFC-2606 / synthetic test domains so automated tests and fake emails
+ * never trigger real SMTP deliveries or bounce spam.
+ */
+export function isNonDeliverableTestEmail(email: string): boolean {
+  const normalized = email.trim().toLowerCase();
+  const atIndex = normalized.lastIndexOf('@');
+  if (atIndex === -1) return true;
+  const domain = normalized.slice(atIndex + 1);
+  return (
+    domain === 'example.com' ||
+    domain === 'example.org' ||
+    domain === 'example.net' ||
+    domain === 'localhost' ||
+    domain.endsWith('.test') ||
+    domain.endsWith('.invalid') ||
+    domain.endsWith('.localhost') ||
+    domain.endsWith('.example') ||
+    domain.endsWith('.local')
+  );
+}
+
+/**
  * Sends a transactional email via configured SMTP server.
- * When `SMTP_HOST` is omitted in local dev/tests, returns cleanly without crashing signup.
+ * Skips real SMTP in test mode or for synthetic `.test`/`example.*` domains,
+ * and returns cleanly when `SMTP_HOST` is omitted.
  */
 export async function sendMail(payload: MailPayload): Promise<{ sent: boolean; mode: 'smtp' | 'test' | 'skipped' }> {
   if (customMailerHandler) {
     await customMailerHandler(payload);
     return { sent: true, mode: 'test' };
+  }
+
+  if (isNonDeliverableTestEmail(payload.to) || process.env.NODE_ENV === 'test') {
+    return { sent: false, mode: 'skipped' };
   }
 
   const cfg = getSmtpConfig();
