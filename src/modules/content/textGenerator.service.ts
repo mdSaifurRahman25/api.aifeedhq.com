@@ -142,14 +142,37 @@ async function runTextCompletion(
   }
 
   if (provider === 'openrouter') {
-    const content = await callOpenAiCompatible(
-      'https://openrouter.ai/api/v1/chat/completions',
-      process.env.OPENROUTER_API_KEY!,
-      process.env.OPENROUTER_MODEL || 'google/gemini-2.5-flash',
-      messages,
-      { 'X-Title': 'AIFeedHQ' },
-    );
-    return { content, provider };
+    const primaryModel =
+      process.env.OPENROUTER_MODEL?.trim() || 'google/gemini-2.5-flash-lite';
+    const candidates = [
+      primaryModel,
+      'google/gemini-2.5-flash-lite',
+      'google/gemini-3-flash-preview',
+      'openai/gpt-4o-mini',
+      'deepseek/deepseek-chat',
+    ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+
+    let lastErr: unknown;
+    for (const model of candidates) {
+      try {
+        const content = await callOpenAiCompatible(
+          'https://openrouter.ai/api/v1/chat/completions',
+          process.env.OPENROUTER_API_KEY!,
+          model,
+          messages,
+          { 'X-Title': 'AIFeedHQ' },
+        );
+        return { content, provider };
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Only fall back to another OpenRouter model if the model ID itself returned 404
+        if (!msg.includes('LLM API error (404)')) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error('OpenRouter models unavailable');
   }
 
   if (provider === 'deepseek') {
