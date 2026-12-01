@@ -99,6 +99,38 @@ async function claimWebhookEventOnce(
   return !seenInDb;
 }
 
+async function recordInteraction(params: {
+  channel: ISocialChannel;
+  workspace: IWorkspaceConfig;
+  type: 'comment' | 'message';
+  externalEventId: string;
+  senderId: string;
+  senderName: string;
+  postId: string;
+  userText: string;
+  aiReplyText: string;
+  fbReplyId?: string;
+  timestamp?: Date;
+}): Promise<void> {
+  await InteractionLog.create({
+    tenantId: params.channel.tenantId,
+    userId: params.workspace.userId,
+    workspaceId: params.workspace._id.toString(),
+    channelId: params.channel._id.toString(),
+    platform: params.channel.platform,
+    externalEventId: params.externalEventId,
+    fbPageId: params.channel.externalAccountId,
+    type: params.type,
+    senderId: params.senderId || 'unknown',
+    senderName: params.senderName,
+    postId: params.postId,
+    userText: params.userText,
+    aiReplyText: params.aiReplyText,
+    fbReplyId: params.fbReplyId || '',
+    timestamp: params.timestamp || new Date(),
+  });
+}
+
 async function handleNormalizedCommentEvent(params: {
   channel: ISocialChannel;
   workspace: IWorkspaceConfig;
@@ -109,11 +141,15 @@ async function handleNormalizedCommentEvent(params: {
   senderName: string;
 }): Promise<void> {
   const { channel, workspace } = params;
-  if (!channel.autoCommentReplyEnabled) return;
+  if (!channel.autoCommentReplyEnabled) {
+    console.info(`[webhook:${channel.platform}] Skipped comment: autoCommentReplyEnabled=false for channel=${channel.externalAccountId}`);
+    return;
+  }
   if (!params.commentId || !params.commentText) return;
 
   // Mandatory loop protection BEFORE touching Redis/AI/quota
   if (params.senderId && params.senderId === channel.externalAccountId) {
+    console.info(`[webhook:${channel.platform}] Ignored self-comment from page=${channel.externalAccountId}`);
     return;
   }
 
@@ -129,81 +165,101 @@ async function handleNormalizedCommentEvent(params: {
     '';
 
   if (!accessToken || !docId) {
+    const reason = !accessToken
+      ? 'Missing decrypted channel access token'
+      : 'Configure Google Doc AI Brain ID in Channels & Settings';
+    console.warn(`[webhook:${channel.platform}] Comment skipped for channel=${channel.externalAccountId}: ${reason}`);
+    await recordInteraction({
+      channel,
+      workspace,
+      type: 'comment',
+      externalEventId: params.commentId,
+      senderId: params.senderId,
+      senderName: params.senderName,
+      postId: params.postId,
+      userText: params.commentText,
+      aiReplyText: `[AUTO_REPLY_SKIPPED: ${reason}]`,
+    });
     return;
   }
 
   if (channel.tenantId) {
     const quota = await reserveReplyQuota(channel.tenantId);
     if (!quota.reserved) {
-      await InteractionLog.create({
-        tenantId: channel.tenantId,
-        userId: workspace.userId,
-        workspaceId: workspace._id.toString(),
-        channelId: channel._id.toString(),
-        platform: channel.platform,
-        externalEventId: params.commentId,
-        fbPageId: channel.externalAccountId,
+      await recordInteraction({
+        channel,
+        workspace,
         type: 'comment',
-        senderId: params.senderId || 'unknown',
+        externalEventId: params.commentId,
+        senderId: params.senderId,
         senderName: params.senderName,
         postId: params.postId,
         userText: params.commentText,
         aiReplyText: '[QUOTA_EXCEEDED: Auto-reply skipped]',
-        fbReplyId: '',
-        timestamp: new Date(),
       });
       return;
     }
   }
 
   const adapter = getSocialChannelAdapter(channel.platform);
-  const [brain, postCaption] = await Promise.all([
-    getAiBrain(docId, { tenantId: channel.tenantId }),
-    adapter.fetchPostCaption(params.postId, accessToken),
-  ]);
-
-  const aiReply = await generateCommentReply({
-    brainContent: brain.content,
-    postCaption,
-    commentText: params.commentText,
-    commenterName: params.senderName,
-  });
-
-  let remoteReplyId = '';
   try {
-    remoteReplyId = await adapter.replyToComment(
-      {
-        id: channel._id.toString(),
-        platform: channel.platform,
-        externalAccountId: channel.externalAccountId,
-        displayName: channel.displayName,
-      },
-      accessToken,
-      params.commentId,
-      aiReply,
-    );
+    const [brain, postCaption] = await Promise.all([
+      getAiBrain(docId, { tenantId: channel.tenantId }),
+      adapter.fetchPostCaption(params.postId, accessToken),
+    ]);
+
+    const aiReply = await generateCommentReply({
+      brainContent: brain.content,
+      postCaption,
+      commentText: params.commentText,
+      commenterName: params.senderName,
+    });
+
+    let remoteReplyId = '';
+    try {
+      remoteReplyId = await adapter.replyToComment(
+        {
+          id: channel._id.toString(),
+          platform: channel.platform,
+          externalAccountId: channel.externalAccountId,
+          displayName: channel.displayName,
+        },
+        accessToken,
+        params.commentId,
+        aiReply,
+      );
+    } catch (err) {
+      await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
+      throw err;
+    }
+
+    await recordInteraction({
+      channel,
+      workspace,
+      type: 'comment',
+      externalEventId: params.commentId,
+      senderId: params.senderId,
+      senderName: params.senderName,
+      postId: params.postId,
+      userText: params.commentText,
+      aiReplyText: aiReply,
+      fbReplyId: remoteReplyId,
+    });
   } catch (err) {
-    await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
+    const msg = err instanceof Error ? err.message : String(err);
+    await recordInteraction({
+      channel,
+      workspace,
+      type: 'comment',
+      externalEventId: params.commentId,
+      senderId: params.senderId,
+      senderName: params.senderName,
+      postId: params.postId,
+      userText: params.commentText,
+      aiReplyText: `[AUTO_REPLY_ERROR: ${msg}]`,
+    });
     throw err;
   }
-
-  await InteractionLog.create({
-    tenantId: channel.tenantId,
-    userId: workspace.userId,
-    workspaceId: workspace._id.toString(),
-    channelId: channel._id.toString(),
-    platform: channel.platform,
-    externalEventId: params.commentId,
-    fbPageId: channel.externalAccountId,
-    type: 'comment',
-    senderId: params.senderId || 'unknown',
-    senderName: params.senderName,
-    postId: params.postId,
-    userText: params.commentText,
-    aiReplyText: aiReply,
-    fbReplyId: remoteReplyId,
-    timestamp: new Date(),
-  });
 }
 
 async function handleNormalizedMessagingEvent(params: {
@@ -236,28 +292,37 @@ async function handleNormalizedMessagingEvent(params: {
     '';
 
   if (!accessToken || !docId) {
+    const reason = !accessToken
+      ? 'Missing decrypted channel access token'
+      : 'Configure Google Doc AI Brain ID in Channels & Settings';
+    console.warn(`[webhook:${channel.platform}] DM skipped for channel=${channel.externalAccountId}: ${reason}`);
+    await recordInteraction({
+      channel,
+      workspace,
+      type: 'message',
+      externalEventId: params.messageId,
+      senderId: params.senderId,
+      senderName: '',
+      postId: '',
+      userText: params.userText,
+      aiReplyText: `[AUTO_REPLY_SKIPPED: ${reason}]`,
+    });
     return;
   }
 
   if (channel.tenantId) {
     const quota = await reserveReplyQuota(channel.tenantId);
     if (!quota.reserved) {
-      await InteractionLog.create({
-        tenantId: channel.tenantId,
-        userId: workspace.userId,
-        workspaceId: workspace._id.toString(),
-        channelId: channel._id.toString(),
-        platform: channel.platform,
-        externalEventId: params.messageId,
-        fbPageId: channel.externalAccountId,
+      await recordInteraction({
+        channel,
+        workspace,
         type: 'message',
+        externalEventId: params.messageId,
         senderId: params.senderId,
         senderName: '',
         postId: '',
         userText: params.userText,
         aiReplyText: '[QUOTA_EXCEEDED: Auto-reply skipped]',
-        fbReplyId: '',
-        timestamp: new Date(),
       });
       return;
     }
@@ -274,80 +339,92 @@ async function handleNormalizedMessagingEvent(params: {
     content: turn.content,
   }));
 
-  const brain = await getAiBrain(docId, { tenantId: channel.tenantId });
-  const aiReply = await generateInboxReply({
-    brainContent: brain.content,
-    history,
-    userMessage: params.userText,
-  });
-
-  const adapter = getSocialChannelAdapter(channel.platform);
-  let remoteReplyId = '';
   try {
-    remoteReplyId = await adapter.replyToMessage(
-      {
-        id: channel._id.toString(),
-        platform: channel.platform,
-        externalAccountId: channel.externalAccountId,
-        displayName: channel.displayName,
-      },
-      accessToken,
-      params.senderId,
-      aiReply,
-    );
-  } catch (err) {
-    await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
-    throw err;
-  }
+    const brain = await getAiBrain(docId, { tenantId: channel.tenantId });
+    const aiReply = await generateInboxReply({
+      brainContent: brain.content,
+      history,
+      userMessage: params.userText,
+    });
 
-  const now = new Date();
-  await MessengerConversation.findOneAndUpdate(
-    {
-      userId: workspace.userId,
-      pageId: channel.externalAccountId,
-      senderId: params.senderId,
-    },
-    {
-      $set: {
-        tenantId: channel.tenantId,
-        channelId: channel._id.toString(),
-        platform: channel.platform,
-      },
-      $push: {
-        messages: {
-          $each: [
-            { role: 'user', content: params.userText, timestamp: now },
-            { role: 'assistant', content: aiReply, timestamp: now },
-          ],
-          $slice: -30,
+    const adapter = getSocialChannelAdapter(channel.platform);
+    let remoteReplyId = '';
+    try {
+      remoteReplyId = await adapter.replyToMessage(
+        {
+          id: channel._id.toString(),
+          platform: channel.platform,
+          externalAccountId: channel.externalAccountId,
+          displayName: channel.displayName,
         },
-      },
-      $setOnInsert: {
+        accessToken,
+        params.senderId,
+        aiReply,
+      );
+    } catch (err) {
+      await markChannelTokenExpiredIfAuthError(channel._id.toString(), err);
+      throw err;
+    }
+
+    const now = new Date();
+    await MessengerConversation.findOneAndUpdate(
+      {
         userId: workspace.userId,
         pageId: channel.externalAccountId,
         senderId: params.senderId,
       },
-    },
-    { upsert: true },
-  );
+      {
+        $set: {
+          tenantId: channel.tenantId,
+          channelId: channel._id.toString(),
+          platform: channel.platform,
+        },
+        $push: {
+          messages: {
+            $each: [
+              { role: 'user', content: params.userText, timestamp: now },
+              { role: 'assistant', content: aiReply, timestamp: now },
+            ],
+            $slice: -30,
+          },
+        },
+        $setOnInsert: {
+          userId: workspace.userId,
+          pageId: channel.externalAccountId,
+          senderId: params.senderId,
+        },
+      },
+      { upsert: true },
+    );
 
-  await InteractionLog.create({
-    tenantId: channel.tenantId,
-    userId: workspace.userId,
-    workspaceId: workspace._id.toString(),
-    channelId: channel._id.toString(),
-    platform: channel.platform,
-    externalEventId: params.messageId,
-    fbPageId: channel.externalAccountId,
-    type: 'message',
-    senderId: params.senderId,
-    senderName: '',
-    postId: '',
-    userText: params.userText,
-    aiReplyText: aiReply,
-    fbReplyId: remoteReplyId,
-    timestamp: now,
-  });
+    await recordInteraction({
+      channel,
+      workspace,
+      type: 'message',
+      externalEventId: params.messageId,
+      senderId: params.senderId,
+      senderName: '',
+      postId: '',
+      userText: params.userText,
+      aiReplyText: aiReply,
+      fbReplyId: remoteReplyId,
+      timestamp: now,
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await recordInteraction({
+      channel,
+      workspace,
+      type: 'message',
+      externalEventId: params.messageId,
+      senderId: params.senderId,
+      senderName: '',
+      postId: '',
+      userText: params.userText,
+      aiReplyText: `[AUTO_REPLY_ERROR: ${msg}]`,
+    });
+    throw err;
+  }
 }
 
 /**
@@ -375,10 +452,16 @@ export async function processMetaSocialWebhook(
   for (const entry of payload.entry) {
     const accountId = entry.id || '';
     const found = await resolveChannelAndWorkspace(resolvedPlatform, accountId);
-    if (!found) continue;
+    if (!found) {
+      console.warn(
+        `[webhook:${resolvedPlatform}] No connected channel/workspace found for externalAccountId=${accountId}`,
+      );
+      continue;
+    }
     const { channel, workspace } = found;
 
     if (!(await isTenantActive(channel.tenantId))) {
+      console.warn(`[webhook:${resolvedPlatform}] Ignored event for suspended tenant=${channel.tenantId}`);
       continue;
     }
 

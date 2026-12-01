@@ -101,11 +101,17 @@ export function receiveSocialWebhookHandler(platformOverride?: SocialPlatform) {
     const rawBody = req.rawBody;
 
     if (!rawBody || !verifyMetaSignature(rawBody, signature, appSecret)) {
+      console.warn(
+        `[webhook:${platform}] Rejected POST: invalid or missing X-Hub-Signature-256`,
+      );
       res.status(401).json({ error: 'Invalid webhook signature' });
       return;
     }
 
     const payload = req.body as MetaWebhookPayload;
+    console.info(
+      `[webhook:${platform}] Verified event received: object=${payload.object || 'unknown'}, entries=${Array.isArray(payload.entry) ? payload.entry.length : 0}`,
+    );
     res.status(200).send('EVENT_RECEIVED');
 
     void processMetaSocialWebhook(platform, payload).catch((err) => {

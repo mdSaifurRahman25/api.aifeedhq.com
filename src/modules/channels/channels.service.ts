@@ -286,7 +286,14 @@ export async function buildMetaOAuthAuthorizeUrl(params: {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
 
-  await assertChannelQuotaAvailable(params.tenantId, params.platform);
+  const existingForPlatform = await SocialChannel.countDocuments({
+    tenantId: params.tenantId,
+    platform: params.platform,
+    status: { $ne: 'disconnected' },
+  });
+  if (existingForPlatform === 0) {
+    await assertChannelQuotaAvailable(params.tenantId, params.platform);
+  }
 
   const backendBase = (
     process.env.BACKEND_URL?.trim() ||
@@ -301,6 +308,7 @@ export async function buildMetaOAuthAuthorizeUrl(params: {
       ? [
           'pages_show_list',
           'pages_read_engagement',
+          'pages_manage_metadata',
           'instagram_basic',
           'instagram_content_publish',
           'instagram_manage_comments',
@@ -310,6 +318,8 @@ export async function buildMetaOAuthAuthorizeUrl(params: {
           'pages_show_list',
           'pages_manage_posts',
           'pages_read_engagement',
+          'pages_manage_metadata',
+          'pages_manage_engagement',
           'pages_messaging',
         ];
 
@@ -381,8 +391,26 @@ export async function handleMetaOAuthCallback(params: {
     );
   }
 
-  const accountsUrl = `https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&access_token=${encodeURIComponent(
-    tokenData.access_token,
+  let userAccessToken = tokenData.access_token;
+  try {
+    const longLivedUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
+    longLivedUrl.searchParams.set('grant_type', 'fb_exchange_token');
+    longLivedUrl.searchParams.set('client_id', appId);
+    longLivedUrl.searchParams.set('client_secret', appSecret);
+    longLivedUrl.searchParams.set('fb_exchange_token', tokenData.access_token);
+    const longRes = await fetch(longLivedUrl.toString());
+    if (longRes.ok) {
+      const longData = (await longRes.json()) as { access_token?: string };
+      if (longData.access_token) {
+        userAccessToken = longData.access_token;
+      }
+    }
+  } catch {
+    // Keep short-lived token fallback if long-lived exchange fails
+  }
+
+  const accountsUrl = `https://graph.facebook.com/${version}/me/accounts?fields=id,name,access_token,instagram_business_account{id,username,name}&limit=100&access_token=${encodeURIComponent(
+    userAccessToken,
   )}`;
   const accountsRes = await fetch(accountsUrl);
   const accountsData = (await accountsRes.json()) as {
@@ -401,33 +429,57 @@ export async function handleMetaOAuthCallback(params: {
   let connectedCount = 0;
   for (const page of accountsData.data || []) {
     if (!page.access_token) continue;
-    if (params.platform === 'facebook') {
-      await connectChannel({
-        tenantId: parsed.tenantId,
-        workspaceId: parsed.workspaceId,
-        platform: 'facebook',
-        externalAccountId: page.id,
-        displayName: page.name || page.id,
-        accessToken: page.access_token,
-      });
-      connectedCount += 1;
-    } else if (page.instagram_business_account?.id) {
-      const ig = page.instagram_business_account;
-      await connectChannel({
-        tenantId: parsed.tenantId,
-        workspaceId: parsed.workspaceId,
-        platform: 'instagram',
-        externalAccountId: ig.id,
-        displayName: ig.username ? `@${ig.username}` : ig.name || ig.id,
-        accessToken: page.access_token,
-      });
-      connectedCount += 1;
+    try {
+      if (params.platform === 'facebook') {
+        await connectChannel({
+          tenantId: parsed.tenantId,
+          workspaceId: parsed.workspaceId,
+          platform: 'facebook',
+          externalAccountId: page.id,
+          displayName: page.name || page.id,
+          accessToken: page.access_token,
+        });
+        connectedCount += 1;
+
+        // Subscribe page to feed & messages webhooks best-effort
+        try {
+          await fetch(
+            `https://graph.facebook.com/${version}/${encodeURIComponent(page.id)}/subscribed_apps`,
+            {
+              method: 'POST',
+              body: new URLSearchParams({
+                subscribed_fields: 'feed,messages',
+                access_token: page.access_token,
+              }),
+            },
+          );
+        } catch {
+          // Non-blocking: user can also subscribe manually if needed
+        }
+      } else if (page.instagram_business_account?.id) {
+        const ig = page.instagram_business_account;
+        await connectChannel({
+          tenantId: parsed.tenantId,
+          workspaceId: parsed.workspaceId,
+          platform: 'instagram',
+          externalAccountId: ig.id,
+          displayName: ig.username ? `@${ig.username}` : ig.name || ig.id,
+          accessToken: page.access_token,
+        });
+        connectedCount += 1;
+      }
+    } catch (err) {
+      // Stop on channel quota limits while keeping previously connected/refreshed pages
+      if (err instanceof AppError && err.code === 'QUOTA_EXCEEDED') {
+        break;
+      }
+      throw err;
     }
   }
 
   const frontendBase = getAllowedOrigins()[0] || 'http://localhost:3000';
   return {
-    redirectUrl: `${frontendBase}/dashboard?oauth=${params.platform}&connected=${connectedCount}`,
+    redirectUrl: `${frontendBase}/settings?oauth=${params.platform}&connected=${connectedCount}`,
     connectedCount,
   };
 }
