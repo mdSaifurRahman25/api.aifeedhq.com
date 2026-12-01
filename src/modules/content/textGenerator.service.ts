@@ -201,6 +201,47 @@ function parseJsonObject<T>(raw: string): T {
   return JSON.parse(jsonSlice) as T;
 }
 
+function recoverPostPlanFromRaw(
+  raw: string,
+  postType: PostType,
+  topic: string,
+): Omit<GeneratedPostPlan, 'provider'> {
+  const cleaned = raw
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/\s*```$/i, '')
+    .trim();
+
+  // Recover "caption" when the model returned JSON with unescaped newlines/quotes
+  const captionMatch = cleaned.match(/"caption"\s*:\s*"([\s\S]*?)"(?=\s*(?:,\s*"[a-zA-Z_]+"|\s*}))/);
+  const extractedCaption = captionMatch
+    ? captionMatch[1].replace(/\\n/g, '\n').replace(/\\"/g, '"').trim()
+    : cleaned;
+
+  if (!extractedCaption) {
+    throw new Error('LLM output did not include a valid "caption" field');
+  }
+
+  if (postType === 'Image') {
+    return { caption: extractedCaption, imagePrompt: topic };
+  }
+  if (postType === 'Story') {
+    return {
+      caption: extractedCaption,
+      imagePrompt: topic,
+      voiceoverScript: extractedCaption,
+    };
+  }
+  if (postType === 'Reel' || postType === 'Long_Video' || postType === 'Carousel') {
+    return {
+      caption: extractedCaption,
+      voiceoverScript: extractedCaption,
+      scenes: [{ visualPrompt: topic, narration: extractedCaption, durationSec: 5 }],
+    };
+  }
+  return { caption: extractedCaption };
+}
+
 function buildSystemPrompt(brainContent: string): string {
   const trimmed = brainContent.trim();
   if (!trimmed) {
@@ -238,7 +279,7 @@ export async function generatePostPlan(params: {
     `Post_Type: ${params.postType}`,
     `Post_Topic: ${params.topic}`,
     '',
-    'Return strictly valid JSON matching this shape (no extra wrapper text):',
+    'Return strictly valid single-line JSON (escape line breaks as \\n inside strings, no extra wrapper text):',
     schemaHintByType[params.postType],
   ].join('\n');
 
@@ -247,7 +288,13 @@ export async function generatePostPlan(params: {
     { role: 'user', content: userPrompt },
   ]);
 
-  const parsed = parseJsonObject<Omit<GeneratedPostPlan, 'provider'>>(content);
+  let parsed: Omit<GeneratedPostPlan, 'provider'>;
+  try {
+    parsed = parseJsonObject<Omit<GeneratedPostPlan, 'provider'>>(content);
+  } catch {
+    parsed = recoverPostPlanFromRaw(content, params.postType, params.topic);
+  }
+
   if (!parsed.caption || typeof parsed.caption !== 'string') {
     throw new Error('LLM output did not include a valid "caption" field');
   }
