@@ -742,22 +742,59 @@ export async function triggerManualPostSync(params: {
   return syncWorkspacePosts(workspace, { channelId: params.channelId });
 }
 
+function attachChannelNames<
+  T extends { channelId?: string; fbPageId?: string },
+>(
+  logs: T[],
+  channels: Array<{ _id: unknown; displayName?: string; externalAccountId?: string }>,
+): Array<T & { channelName?: string }> {
+  const byId = new Map<string, string>();
+  const byExternalAccountId = new Map<string, string>();
+
+  for (const ch of channels) {
+    const label = ch.displayName?.trim() || ch.externalAccountId?.trim() || '';
+    if (!label) continue;
+    byId.set(String(ch._id), label);
+    if (ch.externalAccountId?.trim()) {
+      byExternalAccountId.set(ch.externalAccountId.trim(), label);
+    }
+  }
+
+  return logs.map((log) => ({
+    ...log,
+    channelName:
+      (log.channelId ? byId.get(log.channelId) : undefined) ||
+      (log.fbPageId ? byExternalAccountId.get(log.fbPageId) : undefined) ||
+      log.fbPageId ||
+      undefined,
+  }));
+}
+
 export async function listPostLogs(
   tenantId: string,
   workspaceId?: string,
   channelId?: string,
 ) {
   const filter: Record<string, unknown> = { tenantId };
+  const channelFilter: Record<string, unknown> = { tenantId };
   if (workspaceId && workspaceId.trim()) {
     filter.workspaceId = workspaceId.trim();
+    channelFilter.workspaceId = workspaceId.trim();
   }
   if (channelId && channelId.trim()) {
     filter.channelId = channelId.trim();
   }
-  return PostLog.find(filter)
-    .sort({ scheduledTime: -1, createdAt: -1 })
-    .limit(50)
-    .lean();
+  const [logs, channels] = await Promise.all([
+    PostLog.find(filter)
+      .sort({ scheduledTime: -1, createdAt: -1 })
+      .limit(50)
+      .lean(),
+    SocialChannel.find(channelFilter)
+      .select('displayName externalAccountId')
+      .lean(),
+  ]);
+
+  return attachChannelNames(logs, channels);
 }
 
 /**
@@ -863,7 +900,7 @@ export async function getDashboardMetrics(params: {
       byPlatform,
     },
     workspacesCount,
-    recentPosts,
-    upcomingPosts,
+    recentPosts: attachChannelNames(recentPosts, channels),
+    upcomingPosts: attachChannelNames(upcomingPosts, channels),
   };
 }
