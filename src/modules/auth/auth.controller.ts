@@ -1,7 +1,17 @@
 import { Request, Response } from 'express';
+import { isGoogleOAuthConfigured } from '../../core/auth.js';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { listUserTenants } from '../tenants/tenants.service.js';
 import { serializeCurrentUser } from './auth.view.js';
+
+/**
+ * Returns public sign-in provider availability (e.g. whether Google OAuth keys are set).
+ */
+export function getAuthProvidersHandler(req: Request, res: Response): void {
+  sendApiSuccess(req, res, {
+    google: isGoogleOAuthConfigured,
+  });
+}
 
 /**
  * Returns the authenticated user's profile, `platformRole`, and active tenant memberships.

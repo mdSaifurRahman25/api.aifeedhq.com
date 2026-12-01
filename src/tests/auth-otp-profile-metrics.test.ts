@@ -318,4 +318,12 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
   assert.equal(metricsRes.json.data.successRatePercent, 50);
   assert.equal(metricsRes.json.data.interactions.comments, 1);
   assert.equal(metricsRes.json.data.workspacesCount, 1);
+
+  const providersRes = await apiRequest<{
+    ok: boolean;
+    data: { google: boolean };
+  }>('/api/v1/auth/providers');
+  assert.equal(providersRes.status, 200, providersRes.rawText);
+  assert.equal(providersRes.json.ok, true);
+  assert.equal(typeof providersRes.json.data.google, 'boolean');
 });

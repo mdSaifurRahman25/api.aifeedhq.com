@@ -16,8 +16,14 @@ export const authBaseUrl = (
 const isHttpsProduction =
   process.env.NODE_ENV === 'production' && authBaseUrl.startsWith('https://');
 
+const googleClientId = process.env.GOOGLE_CLIENT_ID?.trim() || '';
+const googleClientSecret = process.env.GOOGLE_CLIENT_SECRET?.trim() || '';
+export const isGoogleOAuthConfigured = Boolean(
+  googleClientId && googleClientSecret,
+);
+
 /**
- * Better Auth instance backed by MongoDB with Email/Password, Bearer, and JWT plugins.
+ * Better Auth instance backed by MongoDB with Email/Password, Bearer, JWT, and Google OAuth.
  */
 export const auth = betterAuth({
   secret: process.env.BETTER_AUTH_SECRET,
@@ -36,9 +42,26 @@ export const auth = betterAuth({
       },
     },
   },
+  account: {
+    accountLinking: {
+      enabled: true,
+      trustedProviders: ['google'],
+    },
+  },
   emailAndPassword: {
     enabled: true,
   },
+  ...(isGoogleOAuthConfigured
+    ? {
+        socialProviders: {
+          google: {
+            clientId: googleClientId,
+            clientSecret: googleClientSecret,
+            prompt: 'select_account',
+          },
+        },
+      }
+    : {}),
   ...(isHttpsProduction
     ? {
         advanced: {
