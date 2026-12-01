@@ -73,6 +73,28 @@ function dimensionsForAspect(aspectRatio: ImageAspectRatio): {
   return { width: 1024, height: 1024 };
 }
 
+/**
+ * Strips non-Latin scripts (such as Bengali/Devanagari/Arabic) that diffusion models
+ * render as unreadable gibberish, and enforces a clean, text-free visual composition.
+ */
+export function sanitizeImagePromptForDiffusion(rawPrompt: string): string {
+  const cleaned = rawPrompt
+    .replace(/[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  const base =
+    cleaned.length >= 10
+      ? cleaned
+      : 'Clean modern editorial photography and minimal 3D visual composition, soft studio lighting, crisp focus';
+
+  if (/\bno text\b/i.test(base) && /\bno letters\b/i.test(base)) {
+    return base;
+  }
+
+  return `${base}, purely visual scene, strictly no text, no words, no letters, no numbers, no tables, no charts, no watermark`;
+}
+
 async function callSingleRunwareModel(params: {
   apiKey: string;
   model: string;
@@ -81,10 +103,11 @@ async function callSingleRunwareModel(params: {
   height: number;
 }): Promise<Buffer> {
   const defaults = MODEL_DEFAULTS_BY_ID.get(params.model);
+  const safePrompt = sanitizeImagePromptForDiffusion(params.prompt);
   const taskPayload: Record<string, unknown> = {
     taskType: 'imageInference',
     taskUUID: crypto.randomUUID(),
-    positivePrompt: params.prompt,
+    positivePrompt: safePrompt,
     model: params.model,
     width: params.width,
     height: params.height,
@@ -98,6 +121,10 @@ async function callSingleRunwareModel(params: {
   }
   if (typeof defaults?.CFGScale === 'number') {
     taskPayload.CFGScale = defaults.CFGScale;
+    if (defaults.CFGScale > 1) {
+      taskPayload.negativePrompt =
+        'text, words, letters, typography, numbers, table, chart, infographic labels, watermark, logo, garbled script';
+    }
   }
 
   const res = await fetch('https://api.runware.ai/v1', {

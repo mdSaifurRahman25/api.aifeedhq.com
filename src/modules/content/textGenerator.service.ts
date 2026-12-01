@@ -201,6 +201,15 @@ function parseJsonObject<T>(raw: string): T {
   return JSON.parse(jsonSlice) as T;
 }
 
+function buildSafeVisualFallbackPrompt(topic: string): string {
+  const asciiOnly = topic
+    .replace(/[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const subject = asciiOnly.length >= 4 ? asciiOnly : 'modern business and finance growth';
+  return `Clean modern editorial photography and subtle 3D visual metaphor representing ${subject}, crisp studio lighting, high contrast, strictly no text, no words, no letters, no numbers, no charts, no watermark`;
+}
+
 function recoverPostPlanFromRaw(
   raw: string,
   postType: PostType,
@@ -222,13 +231,15 @@ function recoverPostPlanFromRaw(
     throw new Error('LLM output did not include a valid "caption" field');
   }
 
+  const visualPrompt = buildSafeVisualFallbackPrompt(topic);
+
   if (postType === 'Image') {
-    return { caption: extractedCaption, imagePrompt: topic };
+    return { caption: extractedCaption, imagePrompt: visualPrompt };
   }
   if (postType === 'Story') {
     return {
       caption: extractedCaption,
-      imagePrompt: topic,
+      imagePrompt: visualPrompt,
       voiceoverScript: extractedCaption,
     };
   }
@@ -236,7 +247,7 @@ function recoverPostPlanFromRaw(
     return {
       caption: extractedCaption,
       voiceoverScript: extractedCaption,
-      scenes: [{ visualPrompt: topic, narration: extractedCaption, durationSec: 5 }],
+      scenes: [{ visualPrompt, narration: extractedCaption, durationSec: 5 }],
     };
   }
   return { caption: extractedCaption };
@@ -275,13 +286,21 @@ export async function generatePostPlan(params: {
       '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 8}]}',
   };
 
+  const visualRule =
+    params.postType === 'Text'
+      ? ''
+      : 'Important for imagePrompt/visualPrompt: write purely in concise descriptive English describing a clean photograph, 3D illustration, or visual scene ONLY. Never include Bengali or non-Latin characters, and explicitly avoid text, typography, numbers, tables, charts, labels, or watermarks inside the image.';
+
   const userPrompt = [
     `Post_Type: ${params.postType}`,
     `Post_Topic: ${params.topic}`,
+    visualRule,
     '',
     'Return strictly valid single-line JSON (escape line breaks as \\n inside strings, no extra wrapper text):',
     schemaHintByType[params.postType],
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 
   const { content, provider } = await runTextCompletion([
     { role: 'system', content: systemPrompt },

@@ -21,6 +21,7 @@ import {
   DEFAULT_RUNWARE_MODELS,
   generateImage,
   getRunwareModelChain,
+  sanitizeImagePromptForDiffusion,
 } from '../modules/content/imageGenerator.service.js';
 import {
   ensureTenantBillingState,
@@ -561,12 +562,19 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
   assert.equal(expectedChain.length, 3);
 
   const triedModels: string[] = [];
+  const capturedPrompts: string[] = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
     if (url === 'https://api.runware.ai/v1') {
-      const payload = JSON.parse(String(init?.body || '[]')) as Array<{ model?: string }>;
+      const payload = JSON.parse(String(init?.body || '[]')) as Array<{
+        model?: string;
+        positivePrompt?: string;
+      }>;
       const model = payload[0]?.model || '';
       triedModels.push(model);
+      if (payload[0]?.positivePrompt) {
+        capturedPrompts.push(payload[0].positivePrompt);
+      }
 
       if (model === expectedChain[0]) {
         return new Response('Upstream model overloaded', { status: 503 });
@@ -593,14 +601,21 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
     return prevFetch(input, init);
   }) as typeof fetch;
 
+  const sanitizedSample = sanitizeImagePromptForDiffusion('সঞ্চয়পত্র নাকি ব্যাংক FDR?');
+  assert.equal(/[\u0980-\u09FF]/.test(sanitizedSample), false);
+
   const tempOut = path.join(os.tmpdir(), `rw-fallback-${runTag}.png`);
   try {
     const imgResult = await generateImage({
-      prompt: 'Clean minimalist product banner for SaaS launch',
+      prompt: 'সঞ্চয়পত্র নাকি ব্যাংক FDR — clean gold coin growth illustration',
       aspectRatio: '1:1',
       outputFilePath: tempOut,
     });
     assert.deepEqual(triedModels, expectedChain);
+    assert.equal(
+      capturedPrompts.every((p) => !/[\u0980-\u09FF]/.test(p) && /no text/i.test(p)),
+      true,
+    );
     assert.equal(imgResult.provider, 'runware');
     assert.equal(imgResult.model, expectedChain[2]);
     const written = await fs.readFile(tempOut, 'utf8');
