@@ -12,8 +12,11 @@ import { listUserTenants } from '../tenants/tenants.service.js';
 import { serializeCurrentUser } from './auth.view.js';
 import {
   buildMobileOauthRedirectUrl,
+  completeMobileOauthPollSession,
   consumeMobileOauthCode,
+  initMobileOauthPollSession,
   isAllowedMobileRedirectUri,
+  readMobileOauthPollSession,
   storeMobileOauthCode,
 } from './mobileOauth.service.js';
 
@@ -95,9 +98,15 @@ export async function googleMobileStartHandler(
       return;
     }
 
+    const pollId =
+      typeof req.query.pollId === 'string' &&
+      /^[a-f0-9]{24,64}$/i.test(req.query.pollId.trim())
+        ? req.query.pollId.trim()
+        : '';
+
     const callbackUrl = `${authBaseUrl}/api/v1/auth/google/mobile-callback?redirect=${encodeURIComponent(
       rawRedirect,
-    )}`;
+    )}${pollId ? `&pollId=${encodeURIComponent(pollId)}` : ''}`;
 
     const betterAuthRes = await auth.api.signInSocial({
       body: {
@@ -187,6 +196,12 @@ export async function googleMobileCallbackHandler(
       ...(tokenRes?.token ? { jwtToken: tokenRes.token } : {}),
     });
 
+    const pollId =
+      typeof req.query.pollId === 'string' ? req.query.pollId.trim() : '';
+    if (pollId) {
+      await completeMobileOauthPollSession(pollId, code);
+    }
+
     const targetUrl = buildMobileOauthRedirectUrl(safeRedirect, { code });
     const ua = String(req.headers['user-agent'] || '');
     const isCustomScheme =
@@ -209,23 +224,24 @@ export async function googleMobileCallbackHandler(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <meta http-equiv="refresh" content="0;url=${htmlEscapedUrl}" />
-  <title>Returning to AIFeedHQ...</title>
+  <title>Google Sign-In Successful</title>
   <style>
     body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}
     .card{max-width:360px;width:100%;background:#111827;border:1px solid #1d293d;border-radius:16px;padding:24px}
     h1{font-size:18px;margin:0 0 8px}
-    p{font-size:14px;color:#cbd5e1;margin:0 0 20px;line-height:1.5}
+    p{font-size:13.5px;color:#cbd5e1;margin:0 0 18px;line-height:1.5}
     a.btn{display:inline-block;width:100%;box-sizing:border-box;background:#9810fa;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:14px 18px;border-radius:10px}
+    .sub{font-size:12px;color:#90a1b9;margin-top:14px;margin-bottom:0}
   </style>
 </head>
 <body>
   <div class="card">
     <h1>Google Sign-In Successful</h1>
-    <p>Returning you to the AIFeedHQ app. If it doesn&rsquo;t open automatically, tap the button below.</p>
+    <p>Your account is authenticated and your dashboard is ready.</p>
     <a class="btn" href="${htmlEscapedUrl}">Open AIFeedHQ App</a>
+    <p class="sub">If your phone stays on this screen, tap <strong>Open AIFeedHQ App</strong> above or tap <strong>&times;</strong> (top-left) to view your dashboard.</p>
   </div>
-  <script>try{window.location.replace(${JSON.stringify(targetUrl)});}catch(e){}</script>
+  <script>setTimeout(function(){try{window.location.href=${JSON.stringify(targetUrl)};}catch(e){}},120);</script>
 </body>
 </html>`);
       return;
@@ -263,5 +279,30 @@ export async function googleMobileExchangeHandler(
     sendApiSuccess(req, res, tokens);
   } catch (err) {
     sendControllerError(res, err, 'Failed to exchange mobile OAuth code');
+  }
+}
+
+export async function googleMobileInitHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const pollId = await initMobileOauthPollSession();
+    sendApiSuccess(req, res, { pollId });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to initialize mobile Google OAuth');
+  }
+}
+
+export async function googleMobilePollHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const pollId = typeof req.query.pollId === 'string' ? req.query.pollId : '';
+    const state = await readMobileOauthPollSession(pollId);
+    sendApiSuccess(req, res, state);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to poll mobile Google OAuth status');
   }
 }

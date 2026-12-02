@@ -51,6 +51,7 @@ import {
   synthesizeSpeech,
 } from '../modules/content/tts.service.js';
 import {
+  completeMobileOauthPollSession,
   isAllowedMobileRedirectUri,
   storeMobileOauthCode,
 } from '../modules/auth/mobileOauth.service.js';
@@ -901,6 +902,30 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       body: { code: handoffCode },
     });
     assert.equal(replayExchange.status, 401);
+
+    const pollInit = await apiRequest<{ ok: boolean; data: { pollId: string } }>(
+      '/api/v1/auth/google/mobile-init',
+      { method: 'POST' },
+    );
+    assert.equal(pollInit.status, 200);
+    const pollId = pollInit.json.data.pollId;
+    assert.ok(pollId);
+
+    const pollPending = await apiRequest<{
+      ok: boolean;
+      data: { status: string };
+    }>(`/api/v1/auth/google/mobile-poll?pollId=${encodeURIComponent(pollId)}`);
+    assert.equal(pollPending.status, 200);
+    assert.equal(pollPending.json.data.status, 'pending');
+
+    await completeMobileOauthPollSession(pollId, 'ready-code-789');
+    const pollReady = await apiRequest<{
+      ok: boolean;
+      data: { status: string; code?: string };
+    }>(`/api/v1/auth/google/mobile-poll?pollId=${encodeURIComponent(pollId)}`);
+    assert.equal(pollReady.status, 200);
+    assert.equal(pollReady.json.data.status, 'ready');
+    assert.equal(pollReady.json.data.code, 'ready-code-789');
   } finally {
     await PlatformSettings.deleteMany({});
     invalidateAiPlatformSettingsCache();

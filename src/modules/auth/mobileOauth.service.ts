@@ -3,11 +3,18 @@ import { getAllowedOrigins } from '../../config/env.js';
 import { cacheDel, cacheGetJson, cacheSetJson } from '../../config/redis.js';
 
 const MOBILE_OAUTH_CODE_PREFIX = 'mobile_oauth_code:';
-const MOBILE_OAUTH_CODE_TTL_SEC = 60;
+const MOBILE_OAUTH_CODE_TTL_SEC = 120;
+const MOBILE_OAUTH_POLL_PREFIX = 'mobile_oauth_poll:';
+const MOBILE_OAUTH_POLL_TTL_SEC = 300;
 
 export interface MobileOauthExchangePayload {
   sessionToken: string;
   jwtToken?: string;
+}
+
+export interface MobileOauthPollState {
+  status: 'pending' | 'ready' | 'expired';
+  code?: string;
 }
 
 /**
@@ -68,4 +75,48 @@ export async function consumeMobileOauthCode(
   }
   await cacheDel(key);
   return payload;
+}
+
+export async function initMobileOauthPollSession(): Promise<string> {
+  const pollId = crypto.randomBytes(24).toString('hex');
+  await cacheSetJson(
+    `${MOBILE_OAUTH_POLL_PREFIX}${pollId}`,
+    { status: 'pending' } satisfies MobileOauthPollState,
+    MOBILE_OAUTH_POLL_TTL_SEC,
+  );
+  return pollId;
+}
+
+export async function completeMobileOauthPollSession(
+  pollId: string,
+  code: string,
+): Promise<void> {
+  const clean = pollId.trim();
+  if (!/^[a-f0-9]{24,64}$/i.test(clean)) {
+    return;
+  }
+  await cacheSetJson(
+    `${MOBILE_OAUTH_POLL_PREFIX}${clean}`,
+    { status: 'ready', code } satisfies MobileOauthPollState,
+    120,
+  );
+}
+
+export async function readMobileOauthPollSession(
+  pollId: string,
+): Promise<MobileOauthPollState> {
+  const clean = pollId.trim();
+  if (!/^[a-f0-9]{24,64}$/i.test(clean)) {
+    return { status: 'expired' };
+  }
+  const key = `${MOBILE_OAUTH_POLL_PREFIX}${clean}`;
+  const state = await cacheGetJson<MobileOauthPollState>(key);
+  if (!state) {
+    return { status: 'expired' };
+  }
+  if (state.status === 'ready' && state.code) {
+    await cacheDel(key);
+    return state;
+  }
+  return { status: 'pending' };
 }
