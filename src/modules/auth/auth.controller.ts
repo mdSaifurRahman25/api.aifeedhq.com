@@ -187,7 +187,51 @@ export async function googleMobileCallbackHandler(
       ...(tokenRes?.token ? { jwtToken: tokenRes.token } : {}),
     });
 
-    res.redirect(302, buildMobileOauthRedirectUrl(safeRedirect, { code }));
+    const targetUrl = buildMobileOauthRedirectUrl(safeRedirect, { code });
+    const ua = String(req.headers['user-agent'] || '');
+    const isCustomScheme =
+      targetUrl.startsWith('aifeedhq://') ||
+      targetUrl.startsWith('exp://') ||
+      targetUrl.startsWith('exps://');
+
+    if (isCustomScheme && /Android/i.test(ua)) {
+      const htmlEscapedUrl = targetUrl
+        .replace(/&/g, '&amp;')
+        .replace(/"/g, '&quot;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+      res.setHeader('Cache-Control', 'no-store');
+      res
+        .status(200)
+        .type('text/html; charset=utf-8')
+        .send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta http-equiv="refresh" content="0;url=${htmlEscapedUrl}" />
+  <title>Returning to AIFeedHQ...</title>
+  <style>
+    body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#f8fafc;font-family:system-ui,-apple-system,sans-serif;padding:24px;text-align:center}
+    .card{max-width:360px;width:100%;background:#111827;border:1px solid #1d293d;border-radius:16px;padding:24px}
+    h1{font-size:18px;margin:0 0 8px}
+    p{font-size:14px;color:#cbd5e1;margin:0 0 20px;line-height:1.5}
+    a.btn{display:inline-block;width:100%;box-sizing:border-box;background:#9810fa;color:#fff;text-decoration:none;font-weight:600;font-size:15px;padding:14px 18px;border-radius:10px}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Google Sign-In Successful</h1>
+    <p>Returning you to the AIFeedHQ app. If it doesn&rsquo;t open automatically, tap the button below.</p>
+    <a class="btn" href="${htmlEscapedUrl}">Open AIFeedHQ App</a>
+  </div>
+  <script>try{window.location.replace(${JSON.stringify(targetUrl)});}catch(e){}</script>
+</body>
+</html>`);
+      return;
+    }
+
+    res.redirect(302, targetUrl);
   } catch {
     res.redirect(
       302,
