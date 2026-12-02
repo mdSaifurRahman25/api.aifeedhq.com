@@ -408,9 +408,42 @@ function escapeAssText(line: string): string {
   return line.replace(/\\/g, '\\\\').replace(/\{/g, '\\{').replace(/\}/g, '\\}');
 }
 
+const LATIN_RUN_RE =
+  /([A-Za-z0-9]+(?:[A-Za-z0-9.,:%/+\-&()'" ]*[A-Za-z0-9%])?)/g;
+
 /**
- * Overlays a crisp HarfBuzz-shaped headline banner (supporting Bengali & English)
- * onto a generated image at zero extra API cost using FFmpeg + libass.
+ * Formats an ASS dialogue line so Bengali script renders in `bengaliFont` (Hind Siliguri)
+ * while ASCII English words and numbers switch cleanly to `latinFont` (Calibri / Carlito).
+ */
+export function formatAssLineWithLanguageFonts(
+  line: string,
+  bengaliFont: string,
+  latinFont: string,
+): string {
+  if (!line) return '';
+  let out = '';
+  let lastIndex = 0;
+
+  for (const match of line.matchAll(LATIN_RUN_RE)) {
+    const idx = match.index ?? 0;
+    if (idx > lastIndex) {
+      out += escapeAssText(line.slice(lastIndex, idx));
+    }
+    const latinChunk = match[0];
+    out += `{\\fn${latinFont}}${escapeAssText(latinChunk)}{\\fn${bengaliFont}}`;
+    lastIndex = idx + latinChunk.length;
+  }
+
+  if (lastIndex < line.length) {
+    out += escapeAssText(line.slice(lastIndex));
+  }
+
+  return out;
+}
+
+/**
+ * Overlays a crisp HarfBuzz-shaped headline banner (Bengali in Hind Siliguri,
+ * English/numbers in Calibri / Carlito) onto a generated image at zero extra API cost.
  */
 export async function renderImageWithHeadlineOverlay(params: {
   imagePath: string;
@@ -424,27 +457,32 @@ export async function renderImageWithHeadlineOverlay(params: {
   }
 
   const { width, height } = await getImageDimensions(params.imagePath);
-  const maxChars = width >= 1200 ? 32 : width <= 800 ? 20 : 25;
+  const maxChars = width >= 1200 ? 34 : width <= 800 ? 22 : 28;
   const lines = wrapHeadlineLines(cleanHeadline, maxChars);
   if (lines.length === 0) {
     return false;
   }
 
-  const bannerRatio = lines.length >= 3 ? 0.28 : 0.24;
+  const bannerRatio = lines.length >= 3 ? 0.27 : 0.23;
   const bannerY = Math.round(height * (1 - bannerRatio));
   const bannerH = height - bannerY;
   const accentH = Math.max(4, Math.round(height * 0.005));
   const textX = Math.round(width / 2);
   const textY = bannerY + Math.round(bannerH / 2);
 
-  const baseFont = lines.length >= 3 ? 38 : lines.length === 2 ? 46 : 52;
-  const fontSize = Math.max(26, Math.round(baseFont * (width / 1024)));
-  const marginX = Math.max(32, Math.round(width * 0.055));
-  const fontName =
-    process.env.BENGALI_OVERLAY_FONT?.trim() ||
-    (process.platform === 'win32' ? 'Nirmala UI' : 'Noto Sans Bengali');
+  const baseFont = lines.length >= 3 ? 42 : lines.length === 2 ? 50 : 56;
+  const fontSize = Math.max(28, Math.round(baseFont * (width / 1024)));
+  const marginX = Math.max(36, Math.round(width * 0.055));
 
-  const assText = lines.map(escapeAssText).join('\\N');
+  const bengaliFont =
+    process.env.BENGALI_OVERLAY_FONT?.trim() || 'Hind Siliguri';
+  const latinFont =
+    process.env.ENGLISH_OVERLAY_FONT?.trim() ||
+    (process.platform === 'win32' ? 'Calibri' : 'Carlito');
+
+  const assText = lines
+    .map((line) => formatAssLineWithLanguageFonts(line, bengaliFont, latinFont))
+    .join('\\N');
   const assContent = [
     '[Script Info]',
     'ScriptType: v4.00+',
@@ -455,7 +493,7 @@ export async function renderImageWithHeadlineOverlay(params: {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Headline,${fontName},${fontSize},&H00FFFFFF,&H000000FF,&H00120B1C,&H80000000,-1,0,0,0,100,100,0,0,1,2,1,5,${marginX},${marginX},24,1`,
+    `Style: Headline,${bengaliFont},${fontSize},&H00FFFFFF,&H000000FF,&H00120B1C,&H80000000,-1,0,0,0,100,100,0,0,1,1.5,1.5,5,${marginX},${marginX},24,1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -464,16 +502,20 @@ export async function renderImageWithHeadlineOverlay(params: {
   ].join('\n');
 
   const assPath = path.join(params.tempDir, `headline-${Date.now()}.ass`);
+  const bundledFontsDir = path.resolve(process.cwd(), 'assets', 'fonts');
   await fs.mkdir(params.tempDir, { recursive: true });
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
   await fs.writeFile(assPath, assContent, 'utf8');
 
   try {
     const escapedAss = escapeFfmpegFilterPath(assPath);
+    const assFilter = existsSync(bundledFontsDir)
+      ? `ass='${escapedAss}':fontsdir='${escapeFfmpegFilterPath(bundledFontsDir)}'`
+      : `ass='${escapedAss}'`;
     const vf = [
-      `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=#0B1120@0.82:t=fill`,
+      `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=#0B1120@0.86:t=fill`,
       `drawbox=x=0:y=${bannerY}:w=iw:h=${accentH}:color=#9810FA@1.0:t=fill`,
-      `ass='${escapedAss}'`,
+      assFilter,
     ].join(',');
 
     await runFfmpeg([

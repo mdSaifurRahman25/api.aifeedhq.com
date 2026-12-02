@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { after, before, test } from 'node:test';
+import { promisify } from 'node:util';
 import { ObjectId } from 'mongodb';
 import { createApp } from '../app.js';
 import { closeMongoDB, connectToMongoDB, getDb } from '../config/db.js';
@@ -25,6 +30,12 @@ import {
 } from '../modules/billing/billing.model.js';
 import { SocialChannel } from '../modules/channels/channels.model.js';
 import { markChannelTokenExpiredIfAuthError } from '../modules/channels/channels.service.js';
+import {
+  checkFfmpegAvailable,
+  formatAssLineWithLanguageFonts,
+  renderImageWithHeadlineOverlay,
+  resolveFfmpegBinary,
+} from '../modules/content/ffmpeg.service.js';
 import { InteractionLog } from '../modules/interactions/interactions.model.js';
 import { PostLog } from '../modules/posts/posts.model.js';
 import { UserProfile } from '../modules/profile/profile.model.js';
@@ -475,4 +486,45 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     robotsRes.headers.get('x-robots-tag'),
     'noindex, nofollow, noarchive',
   );
+
+  // 7. Verify Hind Siliguri + Calibri/Carlito mixed-script ASS overlay formatting & real FFmpeg render
+  const formattedAss = formatAssLineWithLanguageFonts(
+    'বাংলাদেশের জন্য বাজেট 50-30-20 ফর্মুলা',
+    'Hind Siliguri',
+    'Carlito',
+  );
+  assert.equal(
+    formattedAss,
+    'বাংলাদেশের জন্য বাজেট {\\fnCarlito}50-30-20{\\fnHind Siliguri} ফর্মুলা',
+  );
+
+  const ffmpegStatus = await checkFfmpegAvailable();
+  if (ffmpegStatus.available) {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-font-test-'));
+    try {
+      const samplePng = path.join(tmpDir, 'sample.png');
+      const renderedPng = path.join(tmpDir, 'out.png');
+      await promisify(execFile)(resolveFfmpegBinary(), [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=0x1e293b:s=512x512',
+        '-frames:v',
+        '1',
+        samplePng,
+      ]);
+      const ok = await renderImageWithHeadlineOverlay({
+        imagePath: samplePng,
+        headline: 'বাংলাদেশের জন্য 50-30-20 বাজেট ফর্মুলা',
+        outputPath: renderedPng,
+        tempDir: tmpDir,
+      });
+      assert.equal(ok, true);
+      const stat = await fs.stat(renderedPng);
+      assert.ok(stat.size > 1000);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
 });
