@@ -15,12 +15,18 @@ export interface ITextModelConfig {
   enabled: boolean;
 }
 
+export type TtsProviderSetting = 'edge-tts' | 'elevenlabs';
+
 export interface IPlatformSettings extends Document {
   key: string;
   imageModels: IImageModelConfig[];
   textModels: ITextModelConfig[];
   bengaliOverlayFont: string;
   englishOverlayFont: string;
+  ttsProvider: TtsProviderSetting;
+  ttsEdgeVoice: string;
+  ttsElevenLabsVoiceId: string;
+  ttsElevenLabsModelId: string;
   updatedByUserId: string;
   createdAt: Date;
   updatedAt: Date;
@@ -54,6 +60,10 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     textModels: { type: [textModelSchema], default: [] },
     bengaliOverlayFont: { type: String, default: 'Hind Siliguri', trim: true },
     englishOverlayFont: { type: String, default: '', trim: true },
+    ttsProvider: { type: String, enum: ['edge-tts', 'elevenlabs'], default: 'edge-tts' },
+    ttsEdgeVoice: { type: String, default: 'bn-BD-PradeepNeural', trim: true },
+    ttsElevenLabsVoiceId: { type: String, default: '', trim: true },
+    ttsElevenLabsModelId: { type: String, default: 'eleven_multilingual_v2', trim: true },
     updatedByUserId: { type: String, default: '' },
   },
   {

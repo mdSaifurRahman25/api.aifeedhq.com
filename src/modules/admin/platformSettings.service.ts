@@ -7,10 +7,20 @@ import {
   IImageModelConfig,
   ITextModelConfig,
   PlatformSettings,
+  TtsProviderSetting,
 } from './platformSettings.model.js';
 
 const SETTINGS_KEY = 'ai_models';
 const CACHE_TTL_MS = 10_000;
+
+export interface TtsVoicePreset {
+  id: string;
+  provider: TtsProviderSetting;
+  label: string;
+  gender: 'Male' | 'Female' | 'Custom';
+  locale: string;
+  notes: string;
+}
 
 export interface ImageModelPreset {
   id: string;
@@ -30,9 +40,42 @@ export interface AiPlatformSettingsView {
   imagePresets: ImageModelPreset[];
   bengaliOverlayFont: string;
   englishOverlayFont: string;
+  ttsProvider: TtsProviderSetting;
+  ttsEdgeVoice: string;
+  ttsElevenLabsVoiceId: string;
+  ttsElevenLabsModelId: string;
+  elevenLabsApiKeyConfigured: boolean;
+  ttsPresets: TtsVoicePreset[];
   updatedAt: string | null;
   updatedByUserId: string;
 }
+
+export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
+  {
+    id: 'bn-BD-PradeepNeural',
+    provider: 'edge-tts',
+    label: 'Pradeep (Bangladeshi Male · Free)',
+    gender: 'Male',
+    locale: 'bn-BD',
+    notes: 'Edge TTS Dhaka Bangladeshi male voice. Steady, authoritative tone for finance & explainer Reels.',
+  },
+  {
+    id: 'bn-BD-NabanitaNeural',
+    provider: 'edge-tts',
+    label: 'Nabanita (Bangladeshi Female · Free)',
+    gender: 'Female',
+    locale: 'bn-BD',
+    notes: 'Edge TTS Dhaka Bangladeshi female voice. Warm conversational delivery.',
+  },
+  {
+    id: 'elevenlabs-custom',
+    provider: 'elevenlabs',
+    label: 'ElevenLabs Custom Voice ID (Pro / Later)',
+    gender: 'Custom',
+    locale: 'Multilingual',
+    notes: 'Enter any custom ElevenLabs Bangladeshi Voice ID once ELEVENLABS_API_KEY is added to server env.',
+  },
+];
 
 export const IMAGE_PRESET_CATALOG: readonly ImageModelPreset[] = [
   {
@@ -180,6 +223,10 @@ export function getEnvDefaultTextModels(): ITextModelConfig[] {
   });
 }
 
+function resolveDefaultEdgeVoice(): string {
+  return process.env.EDGE_TTS_VOICE?.trim() || 'bn-BD-PradeepNeural';
+}
+
 function buildDefaultSettingsView(): AiPlatformSettingsView {
   return {
     source: 'defaults',
@@ -188,6 +235,12 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     imagePresets: [...IMAGE_PRESET_CATALOG],
     bengaliOverlayFont: process.env.BENGALI_OVERLAY_FONT?.trim() || 'Hind Siliguri',
     englishOverlayFont: process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
+    ttsProvider: 'edge-tts',
+    ttsEdgeVoice: resolveDefaultEdgeVoice(),
+    ttsElevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID?.trim() || '',
+    ttsElevenLabsModelId: process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_multilingual_v2',
+    elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
+    ttsPresets: [...TTS_VOICE_PRESETS],
     updatedAt: null,
     updatedByUserId: '',
   };
@@ -247,6 +300,18 @@ export async function getEffectiveAiPlatformSettings(options?: {
         typeof doc.englishOverlayFont === 'string'
           ? doc.englishOverlayFont.trim()
           : process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
+      ttsProvider: doc.ttsProvider === 'elevenlabs' ? 'elevenlabs' : 'edge-tts',
+      ttsEdgeVoice: doc.ttsEdgeVoice?.trim() || resolveDefaultEdgeVoice(),
+      ttsElevenLabsVoiceId:
+        typeof doc.ttsElevenLabsVoiceId === 'string'
+          ? doc.ttsElevenLabsVoiceId.trim()
+          : process.env.ELEVENLABS_VOICE_ID?.trim() || '',
+      ttsElevenLabsModelId:
+        doc.ttsElevenLabsModelId?.trim() ||
+        process.env.ELEVENLABS_MODEL_ID?.trim() ||
+        'eleven_multilingual_v2',
+      elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
+      ttsPresets: [...TTS_VOICE_PRESETS],
       updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null,
       updatedByUserId: doc.updatedByUserId || '',
     };
@@ -282,6 +347,21 @@ export async function getActiveOverlayFonts(): Promise<{
   return { bengaliFont, englishFont };
 }
 
+export async function getActiveTtsConfig(): Promise<{
+  ttsProvider: TtsProviderSetting;
+  ttsEdgeVoice: string;
+  ttsElevenLabsVoiceId: string;
+  ttsElevenLabsModelId: string;
+}> {
+  const settings = await getEffectiveAiPlatformSettings();
+  return {
+    ttsProvider: settings.ttsProvider,
+    ttsEdgeVoice: settings.ttsEdgeVoice || 'bn-BD-PradeepNeural',
+    ttsElevenLabsVoiceId: settings.ttsElevenLabsVoiceId || '',
+    ttsElevenLabsModelId: settings.ttsElevenLabsModelId || 'eleven_multilingual_v2',
+  };
+}
+
 export interface UpdateAiSettingsInput {
   resetToDefaults?: boolean;
   imageModels?: Array<{
@@ -299,6 +379,10 @@ export interface UpdateAiSettingsInput {
   }>;
   bengaliOverlayFont?: string;
   englishOverlayFont?: string;
+  ttsProvider?: TtsProviderSetting;
+  ttsEdgeVoice?: string;
+  ttsElevenLabsVoiceId?: string;
+  ttsElevenLabsModelId?: string;
 }
 
 function sanitizeImageModels(
@@ -439,6 +523,31 @@ export async function updateAiPlatformSettings(params: {
       ? params.input.englishOverlayFont.trim().slice(0, 80)
       : current.englishOverlayFont;
 
+  let ttsProvider = current.ttsProvider;
+  if (params.input.ttsProvider !== undefined) {
+    if (params.input.ttsProvider !== 'edge-tts' && params.input.ttsProvider !== 'elevenlabs') {
+      throw new AppError(
+        'Invalid ttsProvider; expected edge-tts or elevenlabs.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    ttsProvider = params.input.ttsProvider;
+  }
+
+  const ttsEdgeVoice =
+    typeof params.input.ttsEdgeVoice === 'string'
+      ? params.input.ttsEdgeVoice.trim().slice(0, 100) || resolveDefaultEdgeVoice()
+      : current.ttsEdgeVoice;
+  const ttsElevenLabsVoiceId =
+    typeof params.input.ttsElevenLabsVoiceId === 'string'
+      ? params.input.ttsElevenLabsVoiceId.trim().slice(0, 120)
+      : current.ttsElevenLabsVoiceId;
+  const ttsElevenLabsModelId =
+    typeof params.input.ttsElevenLabsModelId === 'string'
+      ? params.input.ttsElevenLabsModelId.trim().slice(0, 100) || 'eleven_multilingual_v2'
+      : current.ttsElevenLabsModelId;
+
   await PlatformSettings.findOneAndUpdate(
     { key: SETTINGS_KEY },
     {
@@ -447,6 +556,10 @@ export async function updateAiPlatformSettings(params: {
         textModels: nextTextModels,
         bengaliOverlayFont,
         englishOverlayFont,
+        ttsProvider,
+        ttsEdgeVoice,
+        ttsElevenLabsVoiceId,
+        ttsElevenLabsModelId,
         updatedByUserId: params.actorUserId,
       },
     },

@@ -161,8 +161,98 @@ async function runFfmpeg(args: string[]): Promise<void> {
   await execFileAsync(ffmpeg, args, { maxBuffer: 10 * 1024 * 1024 });
 }
 
+function formatAssTimestamp(totalSeconds: number): string {
+  const csTotal = Math.max(0, Math.round(totalSeconds * 100));
+  const hours = Math.floor(csTotal / 360_000);
+  const minutes = Math.floor((csTotal % 360_000) / 6_000);
+  const seconds = Math.floor((csTotal % 6_000) / 100);
+  const cs = csTotal % 100;
+
+  return `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(
+    2,
+    '0',
+  )}.${String(cs).padStart(2, '0')}`;
+}
+
+function stripEmojisAndHashtags(raw: string): string {
+  return raw
+    .replace(/#[^\s#]+/g, ' ')
+    .replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 /**
- * Renders a vertical 1080x1920 (9:16) Reel `.mp4` with scene visuals, voiceover audio, and burned-in captions.
+ * Builds an ASS subtitle file tuned for 1080x1920 vertical Reels using HarfBuzz-shaped
+ * Bengali font (`Hind Siliguri`) and Latin/numeric font (`Calibri` / `Carlito`).
+ */
+export function buildReelAssContent(params: {
+  scriptText: string;
+  durationSec: number;
+  bengaliFont: string;
+  latinFont: string;
+}): string {
+  const cleaned = stripEmojisAndHashtags(params.scriptText);
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length === 0) {
+    return '';
+  }
+
+  const chunks: string[] = [];
+  let bucket: string[] = [];
+  for (const word of words) {
+    const candidate = bucket.length > 0 ? `${bucket.join(' ')} ${word}` : word;
+    if (bucket.length >= 4 || (bucket.length > 0 && candidate.length > 34)) {
+      chunks.push(bucket.join(' '));
+      bucket = [word];
+    } else {
+      bucket.push(word);
+    }
+  }
+  if (bucket.length > 0) {
+    chunks.push(bucket.join(' '));
+  }
+
+  const sliceSec = Math.max(0.8, params.durationSec / chunks.length);
+  const dialogues = chunks.map((chunk, idx) => {
+    const start = idx * sliceSec;
+    const end = idx === chunks.length - 1 ? params.durationSec : (idx + 1) * sliceSec;
+    const wrapped = wrapHeadlineLines(chunk, 24, Number.POSITIVE_INFINITY)
+      .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
+      .join('\\N');
+    return `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},ReelCaption,,0,0,0,,${wrapped}`;
+  });
+
+  return [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'PlayResX: 1080',
+    'PlayResY: 1920',
+    'WrapStyle: 1',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: ReelCaption,${params.bengaliFont},54,&H00FFFFFF,&H000000FF,&H000B1120,&HA00B1120,-1,0,0,0,100,100,0,0,1,3.5,1.5,2,72,72,220,1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    ...dialogues,
+    '',
+  ].join('\n');
+}
+
+function buildAssFilterExpr(assPath: string): string {
+  const escapedAss = escapeFfmpegFilterPath(assPath);
+  const bundledFontsDir = path.resolve(process.cwd(), 'assets', 'fonts');
+  return existsSync(bundledFontsDir)
+    ? `ass='${escapedAss}':fontsdir='${escapeFfmpegFilterPath(bundledFontsDir)}'`
+    : `ass='${escapedAss}'`;
+}
+
+/**
+ * Renders a vertical 1080x1920 (9:16) Reel `.mp4` with scene visuals, voiceover audio,
+ * and HarfBuzz-shaped Bengali (`Hind Siliguri`) + Latin (`Calibri` / `Carlito`) ASS captions.
  */
 export async function renderReelVideo(params: {
   imagePaths: string[];
@@ -185,43 +275,52 @@ export async function renderReelVideo(params: {
   const concatPath = path.join(params.tempDir, 'reel-concat.txt');
   await writeConcatFile(scenes, concatPath);
 
-  const srtContent = buildSrtContent(params.subtitlesText, durationSec);
-  const srtPath = path.join(params.tempDir, 'reel-captions.srt');
+  const overlayFonts = await getActiveOverlayFonts();
+  const assContent = buildReelAssContent({
+    scriptText: params.subtitlesText,
+    durationSec,
+    bengaliFont: overlayFonts.bengaliFont,
+    latinFont: overlayFonts.englishFont,
+  });
+  const assPath = path.join(params.tempDir, 'reel-captions.ass');
   let vf =
-    'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,format=yuv420p';
+    'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,format=yuv420p';
 
-  if (srtContent) {
-    await fs.writeFile(srtPath, srtContent, 'utf8');
-    const escapedSrt = escapeFfmpegFilterPath(srtPath);
-    vf += `,subtitles='${escapedSrt}':force_style='FontName=Arial,FontSize=18,PrimaryColour=&H00FFFFFF,OutlineColour=&H00211A31,Outline=2,Alignment=2,MarginV=90'`;
+  if (assContent) {
+    await fs.writeFile(assPath, assContent, 'utf8');
+    vf += `,${buildAssFilterExpr(assPath)}`;
   }
 
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
-  await runFfmpeg([
-    '-y',
-    '-f',
-    'concat',
-    '-safe',
-    '0',
-    '-i',
-    concatPath,
-    '-i',
-    params.audioPath,
-    '-vf',
-    vf,
-    '-c:v',
-    'libx264',
-    '-preset',
-    'veryfast',
-    '-c:a',
-    'aac',
-    '-b:a',
-    '128k',
-    '-movflags',
-    '+faststart',
-    '-shortest',
-    params.outputPath,
-  ]);
+  try {
+    await runFfmpeg([
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      concatPath,
+      '-i',
+      params.audioPath,
+      '-vf',
+      vf,
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-movflags',
+      '+faststart',
+      '-shortest',
+      params.outputPath,
+    ]);
+  } finally {
+    await fs.rm(assPath, { force: true }).catch(() => undefined);
+  }
 
   return params.outputPath;
 }
@@ -367,11 +466,7 @@ async function getImageDimensions(imagePath: string): Promise<{ width: number; h
 }
 
 export function sanitizeHeadlineForOverlay(raw: string): string {
-  const cleaned = raw
-    .replace(/#[^\s#]+/g, ' ')
-    .replace(/\p{Extended_Pictographic}|\uFE0F|\u200D/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
+  const cleaned = stripEmojisAndHashtags(raw);
 
   if (cleaned.length <= 72) {
     return cleaned;
@@ -382,7 +477,11 @@ export function sanitizeHeadlineForOverlay(raw: string): string {
   return (lastSpace > 24 ? clipped.slice(0, lastSpace) : clipped).trim();
 }
 
-function wrapHeadlineLines(text: string, maxCharsPerLine = 26): string[] {
+function wrapHeadlineLines(
+  text: string,
+  maxCharsPerLine = 26,
+  maxLines = 3,
+): string[] {
   const words = text.split(/\s+/).filter(Boolean);
   const lines: string[] = [];
   let current = '';
@@ -394,12 +493,12 @@ function wrapHeadlineLines(text: string, maxCharsPerLine = 26): string[] {
     } else {
       lines.push(current);
       current = word;
-      if (lines.length >= 2) {
+      if (lines.length >= maxLines - 1) {
         break;
       }
     }
   }
-  if (current && lines.length < 3) {
+  if (current && lines.length < maxLines) {
     lines.push(current);
   }
   return lines;
@@ -501,16 +600,12 @@ export async function renderImageWithHeadlineOverlay(params: {
   ].join('\n');
 
   const assPath = path.join(params.tempDir, `headline-${Date.now()}.ass`);
-  const bundledFontsDir = path.resolve(process.cwd(), 'assets', 'fonts');
   await fs.mkdir(params.tempDir, { recursive: true });
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
   await fs.writeFile(assPath, assContent, 'utf8');
 
   try {
-    const escapedAss = escapeFfmpegFilterPath(assPath);
-    const assFilter = existsSync(bundledFontsDir)
-      ? `ass='${escapedAss}':fontsdir='${escapeFfmpegFilterPath(bundledFontsDir)}'`
-      : `ass='${escapedAss}'`;
+    const assFilter = buildAssFilterExpr(assPath);
     const vf = [
       `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=#0B1120@0.86:t=fill`,
       `drawbox=x=0:y=${bannerY}:w=iw:h=${accentH}:color=#9810FA@1.0:t=fill`,

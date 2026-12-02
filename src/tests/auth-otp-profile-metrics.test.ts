@@ -27,6 +27,7 @@ import {
   getActiveOverlayFonts,
   getActiveRunwareModels,
   getActiveTextModels,
+  getActiveTtsConfig,
   invalidateAiPlatformSettingsCache,
 } from '../modules/admin/platformSettings.service.js';
 import { PlatformSettings } from '../modules/admin/platformSettings.model.js';
@@ -38,11 +39,14 @@ import {
 import { SocialChannel } from '../modules/channels/channels.model.js';
 import { markChannelTokenExpiredIfAuthError } from '../modules/channels/channels.service.js';
 import {
+  buildReelAssContent,
   checkFfmpegAvailable,
   formatAssLineWithLanguageFonts,
   renderImageWithHeadlineOverlay,
+  renderReelVideo,
   resolveFfmpegBinary,
 } from '../modules/content/ffmpeg.service.js';
+import { resolveEdgeVoiceForText } from '../modules/content/tts.service.js';
 import { InteractionLog } from '../modules/interactions/interactions.model.js';
 import { PostLog } from '../modules/posts/posts.model.js';
 import { UserProfile } from '../modules/profile/profile.model.js';
@@ -505,12 +509,39 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     'বাংলাদেশের জন্য বাজেট {\\fnCarlito}50-30-20{\\fnHind Siliguri} ফর্মুলা',
   );
 
+  const reelAss = buildReelAssContent({
+    scriptText: 'সুদের এই লুকানো ঝুঁকিগুলো 0% EMI তে ⚠️ #finance',
+    durationSec: 10,
+    bengaliFont: 'Hind Siliguri',
+    latinFont: 'Calibri',
+  });
+  assert.match(reelAss, /PlayResX: 1080/);
+  assert.match(reelAss, /PlayResY: 1920/);
+  assert.match(reelAss, /Style: ReelCaption,Hind Siliguri,/);
+  assert.match(reelAss, /\{\\fnCalibri\}0% EMI\{\\fnHind Siliguri\}/);
+  assert.equal(/⚠️|#finance/.test(reelAss), false);
+
+  assert.equal(
+    resolveEdgeVoiceForText('ক্রেডিট কার্ডের লুকানো খরচ'),
+    'bn-BD-PradeepNeural',
+  );
+  assert.equal(
+    resolveEdgeVoiceForText('ক্রেডিট কার্ডের লুকানো খরচ', 'bn-BD-NabanitaNeural'),
+    'bn-BD-NabanitaNeural',
+  );
+  assert.equal(
+    resolveEdgeVoiceForText('Credit card hidden interest traps', 'bn-BD-PradeepNeural'),
+    'en-US-AriaNeural',
+  );
+
   const ffmpegStatus = await checkFfmpegAvailable();
   if (ffmpegStatus.available) {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-font-test-'));
     try {
       const samplePng = path.join(tmpDir, 'sample.png');
       const renderedPng = path.join(tmpDir, 'out.png');
+      const silentAudio = path.join(tmpDir, 'voice.mp3');
+      const reelMp4 = path.join(tmpDir, 'reel.mp4');
       await promisify(execFile)(resolveFfmpegBinary(), [
         '-y',
         '-f',
@@ -530,6 +561,30 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       assert.equal(ok, true);
       const stat = await fs.stat(renderedPng);
       assert.ok(stat.size > 1000);
+
+      await promisify(execFile)(resolveFfmpegBinary(), [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'anullsrc=r=24000:cl=mono',
+        '-t',
+        '2.5',
+        '-q:a',
+        '9',
+        '-acodec',
+        'libmp3lame',
+        silentAudio,
+      ]);
+      await renderReelVideo({
+        imagePaths: [samplePng],
+        audioPath: silentAudio,
+        subtitlesText: 'সুদের এই লুকানো ঝুঁকিগুলো 0% EMI তে জানুন',
+        outputPath: reelMp4,
+        tempDir: tmpDir,
+      });
+      const reelStat = await fs.stat(reelMp4);
+      assert.ok(reelStat.size > 5000);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -662,11 +717,19 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         ],
         bengaliOverlayFont: 'Hind Siliguri',
         englishOverlayFont: 'Calibri',
+        ttsProvider: 'edge-tts',
+        ttsEdgeVoice: 'bn-BD-NabanitaNeural',
+        ttsElevenLabsVoiceId: 'bd-custom-voice-123',
       },
     });
     assert.equal(putRes.status, 200, putRes.rawText);
     assert.equal(putRes.json.data.settings.source, 'database');
     assert.equal(putRes.json.data.settings.imageModels.length, 3);
+
+    const activeTts = await getActiveTtsConfig();
+    assert.equal(activeTts.ttsProvider, 'edge-tts');
+    assert.equal(activeTts.ttsEdgeVoice, 'bn-BD-NabanitaNeural');
+    assert.equal(activeTts.ttsElevenLabsVoiceId, 'bd-custom-voice-123');
 
     const activeImg = await getActiveRunwareModels();
     assert.deepEqual(
