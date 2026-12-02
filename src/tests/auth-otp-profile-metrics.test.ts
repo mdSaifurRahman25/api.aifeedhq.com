@@ -451,4 +451,17 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
   await markChannelTokenExpiredIfAuthError(ch._id.toString(), new Error(metaErr));
   const reloadedCh = await SocialChannel.findById(ch._id);
   assert.equal(reloadedCh?.status, 'token_expired');
+
+  // 5. Verify CORS preflight allows X-Timezone header from web app
+  const preflight = await fetch(`${baseUrl}/api/v1/me`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: getAllowedOrigins()[0] || 'http://localhost:3000',
+      'Access-Control-Request-Method': 'GET',
+      'Access-Control-Request-Headers': 'authorization,x-tenant-id,x-timezone',
+    },
+  });
+  assert.equal(preflight.status, 204);
+  const allowHeaders = (preflight.headers.get('access-control-allow-headers') || '').toLowerCase();
+  assert.ok(allowHeaders.includes('x-timezone'), `Missing X-Timezone in ${allowHeaders}`);
 });
