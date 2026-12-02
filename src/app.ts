@@ -57,6 +57,15 @@ export function createApp(): Express {
   );
   app.use('/uploads', express.static(path.resolve(process.cwd(), 'uploads')));
 
+  app.use((_req: Request, res: Response, next) => {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
+    next();
+  });
+
+  app.get('/robots.txt', (_req: Request, res: Response) => {
+    res.type('text/plain; charset=utf-8').send('User-agent: *\nDisallow: /\n');
+  });
+
   app.get('/', (_req: Request, res: Response) => {
     res.json({ ok: true, service: 'api.aifeedhq.com' });
   });

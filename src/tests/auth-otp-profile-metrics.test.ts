@@ -464,4 +464,15 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
   assert.equal(preflight.status, 204);
   const allowHeaders = (preflight.headers.get('access-control-allow-headers') || '').toLowerCase();
   assert.ok(allowHeaders.includes('x-timezone'), `Missing X-Timezone in ${allowHeaders}`);
+
+  // 6. Verify robots.txt and X-Robots-Tag permanently block indexing on api.aifeedhq.com
+  const robotsRes = await fetch(`${baseUrl}/robots.txt`);
+  assert.equal(robotsRes.status, 200);
+  const robotsTxt = await robotsRes.text();
+  assert.match(robotsTxt, /User-agent:\s*\*/i);
+  assert.match(robotsTxt, /Disallow:\s*\//i);
+  assert.equal(
+    robotsRes.headers.get('x-robots-tag'),
+    'noindex, nofollow, noarchive',
+  );
 });
