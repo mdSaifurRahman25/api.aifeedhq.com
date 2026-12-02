@@ -24,6 +24,13 @@ import {
   parseZonedDateTime,
 } from '../core/timezone.js';
 import {
+  getActiveOverlayFonts,
+  getActiveRunwareModels,
+  getActiveTextModels,
+  invalidateAiPlatformSettingsCache,
+} from '../modules/admin/platformSettings.service.js';
+import { PlatformSettings } from '../modules/admin/platformSettings.model.js';
+import {
   PaymentTransaction,
   Subscription,
   UsageLedger,
@@ -526,5 +533,97 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
+  }
+
+  // 8. Verify SUPER_ADMIN-only Dynamic AI Model & Typography Settings API
+  const regularForbidden = await apiRequest('/api/v1/admin/settings/ai', {
+    cookie: usCookie,
+  });
+  assert.equal(regularForbidden.status, 403);
+
+  await getDb()
+    .collection('user')
+    .updateOne({ _id: new ObjectId(usUserId) }, { $set: { platformRole: 'SUPER_ADMIN' } });
+
+  try {
+    const getDefaults = await apiRequest<{
+      ok: boolean;
+      data: {
+        settings: {
+          source: string;
+          imageModels: Array<{ id: string }>;
+          textModels: Array<{ id: string }>;
+        };
+      };
+    }>('/api/v1/admin/settings/ai', { cookie: usCookie });
+    assert.equal(getDefaults.status, 200, getDefaults.rawText);
+    assert.equal(getDefaults.json.data.settings.source, 'defaults');
+    assert.ok(getDefaults.json.data.settings.imageModels.length >= 3);
+
+    const putRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        settings: {
+          source: string;
+          imageModels: Array<{ id: string; steps?: number; cfgScale?: number; enabled: boolean }>;
+          textModels: Array<{ id: string; enabled: boolean }>;
+          bengaliOverlayFont: string;
+          englishOverlayFont: string;
+        };
+      };
+    }>('/api/v1/admin/settings/ai', {
+      method: 'PUT',
+      cookie: usCookie,
+      body: {
+        imageModels: [
+          { id: 'runware:101@1', label: 'FLUX Dev Primary', steps: 24, cfgScale: 4, enabled: true },
+          { id: 'runware:100@1', label: 'Paused Schnell', steps: 4, cfgScale: 1, enabled: false },
+          { id: 'bfl:2@1', label: 'FLUX Pro Fallback', steps: 28, cfgScale: 3.5, enabled: true },
+        ],
+        textModels: [
+          { id: 'openai/gpt-4o-mini', label: 'GPT-4o Mini', enabled: true },
+          { id: 'google/gemini-2.5-flash-lite', label: 'Flash Lite', enabled: true },
+        ],
+        bengaliOverlayFont: 'Hind Siliguri',
+        englishOverlayFont: 'Calibri',
+      },
+    });
+    assert.equal(putRes.status, 200, putRes.rawText);
+    assert.equal(putRes.json.data.settings.source, 'database');
+    assert.equal(putRes.json.data.settings.imageModels.length, 3);
+
+    const activeImg = await getActiveRunwareModels();
+    assert.deepEqual(
+      activeImg.map((m) => m.id),
+      ['runware:101@1', 'bfl:2@1'],
+    );
+    assert.equal(activeImg[0]?.steps, 24);
+    assert.equal(activeImg[0]?.cfgScale, 4);
+
+    const activeTxt = await getActiveTextModels();
+    assert.deepEqual(
+      activeTxt.map((m) => m.id),
+      ['openai/gpt-4o-mini', 'google/gemini-2.5-flash-lite'],
+    );
+
+    const activeFonts = await getActiveOverlayFonts();
+    assert.deepEqual(activeFonts, {
+      bengaliFont: 'Hind Siliguri',
+      englishFont: 'Calibri',
+    });
+
+    const resetRes = await apiRequest<{
+      ok: boolean;
+      data: { settings: { source: string } };
+    }>('/api/v1/admin/settings/ai', {
+      method: 'PUT',
+      cookie: usCookie,
+      body: { resetToDefaults: true },
+    });
+    assert.equal(resetRes.status, 200, resetRes.rawText);
+    assert.equal(resetRes.json.data.settings.source, 'defaults');
+  } finally {
+    await PlatformSettings.deleteMany({});
+    invalidateAiPlatformSettingsCache();
   }
 });

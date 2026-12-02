@@ -12,6 +12,11 @@ import {
   updateTenantStatus,
   updateUserPlatformRole,
 } from './admin.service.js';
+import {
+  getEffectiveAiPlatformSettings,
+  UpdateAiSettingsInput,
+  updateAiPlatformSettings,
+} from './platformSettings.service.js';
 
 export async function listAdminTenantsHandler(
   req: Request,
@@ -136,5 +141,31 @@ export async function overrideTenantQuotaHandler(
     sendApiSuccess(req, res, { usage });
   } catch (err) {
     sendControllerError(res, err, 'Failed to override organization quota');
+  }
+}
+
+export async function getAiSettingsHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const settings = await getEffectiveAiPlatformSettings({ bypassCache: true });
+    sendApiSuccess(req, res, { settings });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to load AI model settings');
+  }
+}
+
+export async function updateAiSettingsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const settings = await updateAiPlatformSettings({
+      input: (req.body || {}) as UpdateAiSettingsInput,
+      actorUserId: req.auth!.user.id,
+      actorRole: req.auth!.user.platformRole,
+      ip: req.ip,
+    });
+    sendApiSuccess(req, res, { settings });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to update AI model settings');
   }
 }

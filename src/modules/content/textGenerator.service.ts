@@ -1,3 +1,4 @@
+import { getActiveTextModels } from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
 
 export type TextProvider = 'openrouter' | 'deepseek' | 'gemini';
@@ -143,15 +144,10 @@ async function runTextCompletion(
   }
 
   if (provider === 'openrouter') {
-    const primaryModel =
-      process.env.OPENROUTER_MODEL?.trim() || 'google/gemini-2.5-flash-lite';
-    const candidates = [
-      primaryModel,
-      'google/gemini-2.5-flash-lite',
-      'google/gemini-3-flash-preview',
-      'openai/gpt-4o-mini',
-      'deepseek/deepseek-chat',
-    ].filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+    const activeModels = await getActiveTextModels();
+    const candidates = activeModels
+      .map((m) => m.id)
+      .filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
 
     let lastErr: unknown;
     for (const model of candidates) {
@@ -167,8 +163,11 @@ async function runTextCompletion(
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
-        // Only fall back to another OpenRouter model if the model ID itself returned 404
-        if (!msg.includes('LLM API error (404)')) {
+        // Stop immediately on auth errors (401/403); fall back to next model on 404/429/5xx.
+        if (
+          msg.includes('LLM API error (401)') ||
+          msg.includes('LLM API error (403)')
+        ) {
           throw err;
         }
       }

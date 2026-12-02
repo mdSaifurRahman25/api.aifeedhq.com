@@ -2,12 +2,14 @@ import { Router } from 'express';
 import { requirePlatformRole } from '../../middleware/rbac.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import {
+  getAiSettingsHandler,
   getTenantDiagnosticsHandler,
   listAdminTenantsHandler,
   listAuditLogsHandler,
   listPlatformUsersHandler,
   overrideTenantQuotaHandler,
   retryPostJobHandler,
+  updateAiSettingsHandler,
   updatePlatformUserRoleHandler,
   updateTenantStatusHandler,
 } from './admin.controller.js';
@@ -47,4 +49,14 @@ adminRouter.post(
   '/tenants/:tenantId/quota-override',
   requirePlatformRole(['SUPER_ADMIN']),
   overrideTenantQuotaHandler,
+);
+adminRouter.get(
+  '/settings/ai',
+  requirePlatformRole(['SUPER_ADMIN']),
+  getAiSettingsHandler,
+);
+adminRouter.put(
+  '/settings/ai',
+  requirePlatformRole(['SUPER_ADMIN']),
+  updateAiSettingsHandler,
 );

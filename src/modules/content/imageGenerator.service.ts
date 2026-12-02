@@ -5,6 +5,7 @@ import {
   buildLocalPublicUploadUrl,
   uploadMediaToObjectStorage,
 } from '../../core/storage.js';
+import { getActiveRunwareModels } from '../admin/platformSettings.service.js';
 import { AiConfigError } from './textGenerator.service.js';
 
 export type ImageProvider = 'runware' | 'gemini';
@@ -98,11 +99,15 @@ export function sanitizeImagePromptForDiffusion(rawPrompt: string): string {
 async function callSingleRunwareModel(params: {
   apiKey: string;
   model: string;
+  steps?: number;
+  cfgScale?: number;
   prompt: string;
   width: number;
   height: number;
 }): Promise<Buffer> {
   const defaults = MODEL_DEFAULTS_BY_ID.get(params.model);
+  const effectiveSteps = params.steps ?? defaults?.steps;
+  const effectiveCfgScale = params.cfgScale ?? defaults?.CFGScale;
   const safePrompt = sanitizeImagePromptForDiffusion(params.prompt);
   const taskPayload: Record<string, unknown> = {
     taskType: 'imageInference',
@@ -116,12 +121,12 @@ async function callSingleRunwareModel(params: {
     outputFormat: 'PNG',
   };
 
-  if (defaults?.steps) {
-    taskPayload.steps = defaults.steps;
+  if (typeof effectiveSteps === 'number') {
+    taskPayload.steps = effectiveSteps;
   }
-  if (typeof defaults?.CFGScale === 'number') {
-    taskPayload.CFGScale = defaults.CFGScale;
-    if (defaults.CFGScale > 1) {
+  if (typeof effectiveCfgScale === 'number') {
+    taskPayload.CFGScale = effectiveCfgScale;
+    if (effectiveCfgScale > 1) {
       taskPayload.negativePrompt =
         'text, words, letters, typography, numbers, table, chart, infographic labels, watermark, logo, garbled script';
     }
@@ -180,23 +185,25 @@ async function generateWithRunware(
 ): Promise<{ buffer: Buffer; model: string }> {
   const apiKey = process.env.RUNWARE_API_KEY!.trim();
   const { width, height } = dimensionsForAspect(aspectRatio);
-  const models = getRunwareModelChain();
+  const configuredModels = await getActiveRunwareModels();
   const failures: string[] = [];
 
-  for (const model of models) {
+  for (const modelCfg of configuredModels) {
     try {
       const buffer = await callSingleRunwareModel({
         apiKey,
-        model,
+        model: modelCfg.id,
+        steps: modelCfg.steps,
+        cfgScale: modelCfg.cfgScale,
         prompt,
         width,
         height,
       });
-      return { buffer, model };
+      return { buffer, model: modelCfg.id };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const statusCode = (err as { statusCode?: number })?.statusCode;
-      failures.push(`${model}: ${msg}`);
+      failures.push(`${modelCfg.id}: ${msg}`);
       console.warn(`[image:runware] ${msg}`);
       // Invalid API key (401/403) will fail across every Runware model; stop retrying Runware models
       if (statusCode === 401 || statusCode === 403) {

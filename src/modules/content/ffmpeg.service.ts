@@ -3,6 +3,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { getActiveOverlayFonts } from '../admin/platformSettings.service.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -474,11 +475,9 @@ export async function renderImageWithHeadlineOverlay(params: {
   const fontSize = Math.max(28, Math.round(baseFont * (width / 1024)));
   const marginX = Math.max(36, Math.round(width * 0.055));
 
-  const bengaliFont =
-    process.env.BENGALI_OVERLAY_FONT?.trim() || 'Hind Siliguri';
-  const latinFont =
-    process.env.ENGLISH_OVERLAY_FONT?.trim() ||
-    (process.platform === 'win32' ? 'Calibri' : 'Carlito');
+  const overlayFonts = await getActiveOverlayFonts();
+  const bengaliFont = overlayFonts.bengaliFont;
+  const latinFont = overlayFonts.englishFont;
 
   const assText = lines
     .map((line) => formatAssLineWithLanguageFonts(line, bengaliFont, latinFont))

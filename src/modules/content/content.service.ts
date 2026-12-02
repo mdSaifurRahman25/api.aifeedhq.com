@@ -6,6 +6,10 @@ import {
   isObjectStorageConfigured,
   uploadMediaToObjectStorage,
 } from '../../core/storage.js';
+import {
+  getActiveRunwareModels,
+  getActiveTextModels,
+} from '../admin/platformSettings.service.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { PostType } from '../posts/posts.model.js';
 import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
@@ -19,7 +23,6 @@ import {
 import {
   generateImage,
   getAvailableImageProvider,
-  getRunwareModelChain,
 } from './imageGenerator.service.js';
 import {
   GeneratedPostPlan,
@@ -93,11 +96,19 @@ async function generateVisualWithHeadline(params: {
 }
 
 export async function getMediaCapabilities() {
-  const ffmpeg = await checkFfmpegAvailable();
+  const [ffmpeg, runwareModels, textModels] = await Promise.all([
+    checkFfmpegAvailable(),
+    getActiveRunwareModels(),
+    getActiveTextModels(),
+  ]);
   return {
     textProvider: getAvailableTextProvider(),
+    textModels: textModels.map((m) => m.id),
     imageProvider: getAvailableImageProvider(),
-    imageModels: getAvailableImageProvider() === 'runware' ? getRunwareModelChain() : [],
+    imageModels:
+      getAvailableImageProvider() === 'runware'
+        ? runwareModels.map((m) => m.id)
+        : [],
     ttsProvider: getAvailableTtsProvider(),
     ffmpeg,
     objectStorage: isObjectStorageConfigured() ? 'r2' : 'local',
