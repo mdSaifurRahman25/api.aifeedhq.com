@@ -1,6 +1,11 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
+import { synthesizeSpeech, TtsOverrideConfig } from '../content/tts.service.js';
 import { TenantStatus } from '../tenants/tenants.model.js';
 import {
   getTenantDiagnostics,
@@ -181,5 +186,47 @@ export async function getAdminCostSummaryHandler(
     sendApiSuccess(req, res, { costs: summary });
   } catch (err) {
     sendControllerError(res, err, 'Failed to aggregate AI generation costs');
+  }
+}
+
+export async function testTtsVoiceHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const tempPath = path.join(os.tmpdir(), `aifeedhq-tts-test-${crypto.randomUUID()}.mp3`);
+  try {
+    const body = (req.body || {}) as TtsOverrideConfig & { text?: string };
+    const sampleText =
+      (typeof body.text === 'string' && body.text.trim().slice(0, 400)) ||
+      'আসসালামু আলাইকুম, দ্য ওয়েলথ ব্লুপ্রিন্ট থেকে স্মার্ট ফাইন্যান্স টিপসে স্বাগতম।';
+
+    const result = await synthesizeSpeech(sampleText, tempPath, {
+      ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}),
+      ...(body.ttsEdgeVoice ? { ttsEdgeVoice: body.ttsEdgeVoice } : {}),
+      ...(typeof body.ttsFishAudioVoiceId === 'string'
+        ? { ttsFishAudioVoiceId: body.ttsFishAudioVoiceId }
+        : {}),
+      ...(body.ttsFishAudioModel ? { ttsFishAudioModel: body.ttsFishAudioModel } : {}),
+      ...(typeof body.ttsElevenLabsVoiceId === 'string'
+        ? { ttsElevenLabsVoiceId: body.ttsElevenLabsVoiceId }
+        : {}),
+      ...(body.ttsElevenLabsModelId
+        ? { ttsElevenLabsModelId: body.ttsElevenLabsModelId }
+        : {}),
+    });
+
+    const mp3Buffer = await fs.readFile(tempPath);
+    const audioDataUrl = `data:audio/mpeg;base64,${mp3Buffer.toString('base64')}`;
+
+    sendApiSuccess(req, res, {
+      provider: result.provider,
+      voice: result.voice || '',
+      usedFallback: Boolean(result.usedFallback),
+      audioDataUrl,
+    });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to synthesize voice preview');
+  } finally {
+    await fs.rm(tempPath, { force: true }).catch(() => undefined);
   }
 }

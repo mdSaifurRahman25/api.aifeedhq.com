@@ -10,6 +10,7 @@ import {
   listPlatformUsersHandler,
   overrideTenantQuotaHandler,
   retryPostJobHandler,
+  testTtsVoiceHandler,
   updateAiSettingsHandler,
   updatePlatformUserRoleHandler,
   updateTenantStatusHandler,
@@ -65,4 +66,9 @@ adminRouter.get(
   '/costs/summary',
   requirePlatformRole(['SUPER_ADMIN']),
   getAdminCostSummaryHandler,
+);
+adminRouter.post(
+  '/tts/test',
+  requirePlatformRole(['SUPER_ADMIN']),
+  testTtsVoiceHandler,
 );

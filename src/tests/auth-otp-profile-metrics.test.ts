@@ -46,7 +46,10 @@ import {
   renderReelVideo,
   resolveFfmpegBinary,
 } from '../modules/content/ffmpeg.service.js';
-import { resolveEdgeVoiceForText } from '../modules/content/tts.service.js';
+import {
+  resolveEdgeVoiceForText,
+  synthesizeSpeech,
+} from '../modules/content/tts.service.js';
 import { InteractionLog } from '../modules/interactions/interactions.model.js';
 import { PostLog } from '../modules/posts/posts.model.js';
 import { UserProfile } from '../modules/profile/profile.model.js';
@@ -601,6 +604,13 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
   });
   assert.equal(costForbidden.status, 403);
 
+  const ttsTestForbidden = await apiRequest('/api/v1/admin/tts/test', {
+    method: 'POST',
+    cookie: usCookie,
+    body: { text: 'Test' },
+  });
+  assert.equal(ttsTestForbidden.status, 403);
+
   await getDb()
     .collection('user')
     .updateOne({ _id: new ObjectId(usUserId) }, { $set: { platformRole: 'SUPER_ADMIN' } });
@@ -618,6 +628,9 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             estimatedCostPerImageUsd: number;
             estimatedCostPerReelUsd: number;
           }>;
+          ttsPresets: Array<{ id: string; provider: string }>;
+          ttsElevenLabsModelId: string;
+          ttsFishAudioModel: string;
         };
       };
     }>('/api/v1/admin/settings/ai', { cookie: usCookie });
@@ -625,6 +638,14 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(getDefaults.json.data.settings.source, 'defaults');
     assert.ok(getDefaults.json.data.settings.imageModels.length >= 3);
     assert.equal(getDefaults.json.data.settings.imagePresets.length, 5);
+    assert.equal(getDefaults.json.data.settings.ttsPresets.length, 4);
+    assert.ok(
+      getDefaults.json.data.settings.ttsPresets.some(
+        (p) => p.provider === 'fish-audio',
+      ),
+    );
+    assert.equal(getDefaults.json.data.settings.ttsFishAudioModel, 's2.1-pro');
+    assert.equal(getDefaults.json.data.settings.ttsElevenLabsModelId, 'eleven_v3');
     const seedreamPreset = getDefaults.json.data.settings.imagePresets.find(
       (p) => p.id === 'bytedance:seedream@5.5',
     );
@@ -717,9 +738,12 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         ],
         bengaliOverlayFont: 'Hind Siliguri',
         englishOverlayFont: 'Calibri',
-        ttsProvider: 'edge-tts',
+        ttsProvider: 'fish-audio',
         ttsEdgeVoice: 'bn-BD-NabanitaNeural',
+        ttsFishAudioVoiceId: 'fish-clone-bd-99',
+        ttsFishAudioModel: 's2.1-pro',
         ttsElevenLabsVoiceId: 'bd-custom-voice-123',
+        ttsElevenLabsModelId: 'eleven_v3',
       },
     });
     assert.equal(putRes.status, 200, putRes.rawText);
@@ -727,9 +751,80 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(putRes.json.data.settings.imageModels.length, 3);
 
     const activeTts = await getActiveTtsConfig();
-    assert.equal(activeTts.ttsProvider, 'edge-tts');
+    assert.equal(activeTts.ttsProvider, 'fish-audio');
     assert.equal(activeTts.ttsEdgeVoice, 'bn-BD-NabanitaNeural');
+    assert.equal(activeTts.ttsFishAudioVoiceId, 'fish-clone-bd-99');
+    assert.equal(activeTts.ttsFishAudioModel, 's2.1-pro');
     assert.equal(activeTts.ttsElevenLabsVoiceId, 'bd-custom-voice-123');
+    assert.equal(activeTts.ttsElevenLabsModelId, 'eleven_v3');
+
+    // Verify Fish Audio & ElevenLabs REST calls + /api/v1/admin/tts/test via mocked fetch
+    const prevFetch = globalThis.fetch;
+    const prevFishKey = process.env.FISH_AUDIO_API_KEY;
+    const prevElKey = process.env.ELEVENLABS_API_KEY;
+    const ttsTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-tts-test-'));
+    try {
+      process.env.FISH_AUDIO_API_KEY = 'fish-mock-key';
+      process.env.ELEVENLABS_API_KEY = 'el-mock-key';
+      let capturedFishModel = '';
+      let capturedFishRef = '';
+      let capturedElModel = '';
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const urlStr = typeof input === 'string' ? input : input.toString();
+        if (urlStr === 'https://api.fish.audio/v1/tts') {
+          const headers = new Headers(init?.headers);
+          capturedFishModel = headers.get('model') || '';
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { reference_id?: string };
+          capturedFishRef = parsedBody.reference_id || '';
+          return new Response(Buffer.from('mock-fish-mp3'), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          });
+        }
+        if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model_id?: string };
+          capturedElModel = parsedBody.model_id || '';
+          return new Response(Buffer.from('mock-el-mp3'), {
+            status: 200,
+            headers: { 'Content-Type': 'audio/mpeg' },
+          });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+
+      const fishTestRes = await apiRequest<{
+        ok: boolean;
+        data: { provider: string; voice: string; usedFallback: boolean; audioDataUrl: string };
+      }>('/api/v1/admin/tts/test', {
+        method: 'POST',
+        cookie: usCookie,
+        body: { text: 'স্বাগতম স্মার্ট ফাইন্যান্সে' },
+      });
+      assert.equal(fishTestRes.status, 200, fishTestRes.rawText);
+      assert.equal(fishTestRes.json.data.provider, 'fish-audio');
+      assert.equal(fishTestRes.json.data.voice, 'fish-clone-bd-99');
+      assert.equal(fishTestRes.json.data.usedFallback, false);
+      assert.ok(fishTestRes.json.data.audioDataUrl.startsWith('data:audio/mpeg;base64,'));
+      assert.equal(capturedFishModel, 's2.1-pro');
+      assert.equal(capturedFishRef, 'fish-clone-bd-99');
+
+      const elRes = await synthesizeSpeech(
+        'স্বাগতম স্মার্ট ফাইন্যান্সে',
+        path.join(ttsTmpDir, 'el.mp3'),
+        { ttsProvider: 'elevenlabs' },
+      );
+      assert.equal(elRes.provider, 'elevenlabs');
+      assert.equal(elRes.voice, 'bd-custom-voice-123');
+      assert.equal(capturedElModel, 'eleven_v3');
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevFishKey === undefined) delete process.env.FISH_AUDIO_API_KEY;
+      else process.env.FISH_AUDIO_API_KEY = prevFishKey;
+      if (prevElKey === undefined) delete process.env.ELEVENLABS_API_KEY;
+      else process.env.ELEVENLABS_API_KEY = prevElKey;
+      await fs.rm(ttsTmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
 
     const activeImg = await getActiveRunwareModels();
     assert.deepEqual(

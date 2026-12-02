@@ -15,7 +15,7 @@ export interface ITextModelConfig {
   enabled: boolean;
 }
 
-export type TtsProviderSetting = 'edge-tts' | 'elevenlabs';
+export type TtsProviderSetting = 'edge-tts' | 'fish-audio' | 'elevenlabs';
 
 export interface IPlatformSettings extends Document {
   key: string;
@@ -25,6 +25,8 @@ export interface IPlatformSettings extends Document {
   englishOverlayFont: string;
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
+  ttsFishAudioVoiceId: string;
+  ttsFishAudioModel: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
   updatedByUserId: string;
@@ -60,10 +62,16 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     textModels: { type: [textModelSchema], default: [] },
     bengaliOverlayFont: { type: String, default: 'Hind Siliguri', trim: true },
     englishOverlayFont: { type: String, default: '', trim: true },
-    ttsProvider: { type: String, enum: ['edge-tts', 'elevenlabs'], default: 'edge-tts' },
+    ttsProvider: {
+      type: String,
+      enum: ['edge-tts', 'fish-audio', 'elevenlabs'],
+      default: 'edge-tts',
+    },
     ttsEdgeVoice: { type: String, default: 'bn-BD-PradeepNeural', trim: true },
+    ttsFishAudioVoiceId: { type: String, default: '', trim: true },
+    ttsFishAudioModel: { type: String, default: 's2.1-pro', trim: true },
     ttsElevenLabsVoiceId: { type: String, default: '', trim: true },
-    ttsElevenLabsModelId: { type: String, default: 'eleven_multilingual_v2', trim: true },
+    ttsElevenLabsModelId: { type: String, default: 'eleven_v3', trim: true },
     updatedByUserId: { type: String, default: '' },
   },
   {

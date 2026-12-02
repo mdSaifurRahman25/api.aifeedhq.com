@@ -42,8 +42,11 @@ export interface AiPlatformSettingsView {
   englishOverlayFont: string;
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
+  ttsFishAudioVoiceId: string;
+  ttsFishAudioModel: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
+  fishAudioApiKeyConfigured: boolean;
   elevenLabsApiKeyConfigured: boolean;
   ttsPresets: TtsVoicePreset[];
   updatedAt: string | null;
@@ -57,7 +60,7 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     label: 'Pradeep (Bangladeshi Male · Free)',
     gender: 'Male',
     locale: 'bn-BD',
-    notes: 'Edge TTS Dhaka Bangladeshi male voice. Steady, authoritative tone for finance & explainer Reels.',
+    notes: 'Edge TTS Dhaka Bangladeshi male voice ($0.00). Steady, clear tone for Reels.',
   },
   {
     id: 'bn-BD-NabanitaNeural',
@@ -65,15 +68,23 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     label: 'Nabanita (Bangladeshi Female · Free)',
     gender: 'Female',
     locale: 'bn-BD',
-    notes: 'Edge TTS Dhaka Bangladeshi female voice. Warm conversational delivery.',
+    notes: 'Edge TTS Dhaka Bangladeshi female voice ($0.00). Warm conversational narration.',
+  },
+  {
+    id: 'fish-audio-custom',
+    provider: 'fish-audio',
+    label: 'Fish Audio (Voice Clone · Low Cost)',
+    gender: 'Custom',
+    locale: 'bn / 80+',
+    notes: 'Low-cost voice cloning from 10-15s Bengali audio (~$0.035-$0.045/min with FISH_AUDIO_API_KEY).',
   },
   {
     id: 'elevenlabs-custom',
     provider: 'elevenlabs',
-    label: 'ElevenLabs Custom Voice ID (Pro / Later)',
+    label: 'ElevenLabs (Voice Clone · Pro)',
     gender: 'Custom',
-    locale: 'Multilingual',
-    notes: 'Enter any custom ElevenLabs Bangladeshi Voice ID once ELEVENLABS_API_KEY is added to server env.',
+    locale: 'bn / 70+',
+    notes: 'Industry-popular voice cloning (use eleven_v3 for Bengali + ELEVENLABS_API_KEY).',
   },
 ];
 
@@ -237,8 +248,11 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     englishOverlayFont: process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
     ttsProvider: 'edge-tts',
     ttsEdgeVoice: resolveDefaultEdgeVoice(),
+    ttsFishAudioVoiceId: process.env.FISH_AUDIO_VOICE_ID?.trim() || '',
+    ttsFishAudioModel: process.env.FISH_AUDIO_MODEL?.trim() || 's2.1-pro',
     ttsElevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID?.trim() || '',
-    ttsElevenLabsModelId: process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_multilingual_v2',
+    ttsElevenLabsModelId: process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_v3',
+    fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
     elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
     ttsPresets: [...TTS_VOICE_PRESETS],
     updatedAt: null,
@@ -300,8 +314,19 @@ export async function getEffectiveAiPlatformSettings(options?: {
         typeof doc.englishOverlayFont === 'string'
           ? doc.englishOverlayFont.trim()
           : process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
-      ttsProvider: doc.ttsProvider === 'elevenlabs' ? 'elevenlabs' : 'edge-tts',
+      ttsProvider:
+        doc.ttsProvider === 'elevenlabs' || doc.ttsProvider === 'fish-audio'
+          ? doc.ttsProvider
+          : 'edge-tts',
       ttsEdgeVoice: doc.ttsEdgeVoice?.trim() || resolveDefaultEdgeVoice(),
+      ttsFishAudioVoiceId:
+        typeof doc.ttsFishAudioVoiceId === 'string'
+          ? doc.ttsFishAudioVoiceId.trim()
+          : process.env.FISH_AUDIO_VOICE_ID?.trim() || '',
+      ttsFishAudioModel:
+        doc.ttsFishAudioModel?.trim() ||
+        process.env.FISH_AUDIO_MODEL?.trim() ||
+        's2.1-pro',
       ttsElevenLabsVoiceId:
         typeof doc.ttsElevenLabsVoiceId === 'string'
           ? doc.ttsElevenLabsVoiceId.trim()
@@ -309,7 +334,8 @@ export async function getEffectiveAiPlatformSettings(options?: {
       ttsElevenLabsModelId:
         doc.ttsElevenLabsModelId?.trim() ||
         process.env.ELEVENLABS_MODEL_ID?.trim() ||
-        'eleven_multilingual_v2',
+        'eleven_v3',
+      fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
       elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
       ttsPresets: [...TTS_VOICE_PRESETS],
       updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null,
@@ -350,6 +376,8 @@ export async function getActiveOverlayFonts(): Promise<{
 export async function getActiveTtsConfig(): Promise<{
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
+  ttsFishAudioVoiceId: string;
+  ttsFishAudioModel: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
 }> {
@@ -357,8 +385,10 @@ export async function getActiveTtsConfig(): Promise<{
   return {
     ttsProvider: settings.ttsProvider,
     ttsEdgeVoice: settings.ttsEdgeVoice || 'bn-BD-PradeepNeural',
+    ttsFishAudioVoiceId: settings.ttsFishAudioVoiceId || '',
+    ttsFishAudioModel: settings.ttsFishAudioModel || 's2.1-pro',
     ttsElevenLabsVoiceId: settings.ttsElevenLabsVoiceId || '',
-    ttsElevenLabsModelId: settings.ttsElevenLabsModelId || 'eleven_multilingual_v2',
+    ttsElevenLabsModelId: settings.ttsElevenLabsModelId || 'eleven_v3',
   };
 }
 
@@ -381,6 +411,8 @@ export interface UpdateAiSettingsInput {
   englishOverlayFont?: string;
   ttsProvider?: TtsProviderSetting;
   ttsEdgeVoice?: string;
+  ttsFishAudioVoiceId?: string;
+  ttsFishAudioModel?: string;
   ttsElevenLabsVoiceId?: string;
   ttsElevenLabsModelId?: string;
 }
@@ -525,9 +557,13 @@ export async function updateAiPlatformSettings(params: {
 
   let ttsProvider = current.ttsProvider;
   if (params.input.ttsProvider !== undefined) {
-    if (params.input.ttsProvider !== 'edge-tts' && params.input.ttsProvider !== 'elevenlabs') {
+    if (
+      params.input.ttsProvider !== 'edge-tts' &&
+      params.input.ttsProvider !== 'fish-audio' &&
+      params.input.ttsProvider !== 'elevenlabs'
+    ) {
       throw new AppError(
-        'Invalid ttsProvider; expected edge-tts or elevenlabs.',
+        'Invalid ttsProvider; expected edge-tts, fish-audio, or elevenlabs.',
         400,
         'VALIDATION_ERROR',
       );
@@ -539,13 +575,21 @@ export async function updateAiPlatformSettings(params: {
     typeof params.input.ttsEdgeVoice === 'string'
       ? params.input.ttsEdgeVoice.trim().slice(0, 100) || resolveDefaultEdgeVoice()
       : current.ttsEdgeVoice;
+  const ttsFishAudioVoiceId =
+    typeof params.input.ttsFishAudioVoiceId === 'string'
+      ? params.input.ttsFishAudioVoiceId.trim().slice(0, 120)
+      : current.ttsFishAudioVoiceId;
+  const ttsFishAudioModel =
+    typeof params.input.ttsFishAudioModel === 'string'
+      ? params.input.ttsFishAudioModel.trim().slice(0, 80) || 's2.1-pro'
+      : current.ttsFishAudioModel;
   const ttsElevenLabsVoiceId =
     typeof params.input.ttsElevenLabsVoiceId === 'string'
       ? params.input.ttsElevenLabsVoiceId.trim().slice(0, 120)
       : current.ttsElevenLabsVoiceId;
   const ttsElevenLabsModelId =
     typeof params.input.ttsElevenLabsModelId === 'string'
-      ? params.input.ttsElevenLabsModelId.trim().slice(0, 100) || 'eleven_multilingual_v2'
+      ? params.input.ttsElevenLabsModelId.trim().slice(0, 100) || 'eleven_v3'
       : current.ttsElevenLabsModelId;
 
   await PlatformSettings.findOneAndUpdate(
@@ -558,6 +602,8 @@ export async function updateAiPlatformSettings(params: {
         englishOverlayFont,
         ttsProvider,
         ttsEdgeVoice,
+        ttsFishAudioVoiceId,
+        ttsFishAudioModel,
         ttsElevenLabsVoiceId,
         ttsElevenLabsModelId,
         updatedByUserId: params.actorUserId,
