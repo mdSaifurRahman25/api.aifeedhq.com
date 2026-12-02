@@ -50,6 +50,10 @@ import {
   resolveEdgeVoiceForText,
   synthesizeSpeech,
 } from '../modules/content/tts.service.js';
+import {
+  isAllowedMobileRedirectUri,
+  storeMobileOauthCode,
+} from '../modules/auth/mobileOauth.service.js';
 import { InteractionLog } from '../modules/interactions/interactions.model.js';
 import { PostLog } from '../modules/posts/posts.model.js';
 import { UserProfile } from '../modules/profile/profile.model.js';
@@ -644,8 +648,14 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         (p) => p.provider === 'fish-audio',
       ),
     );
-    assert.equal(getDefaults.json.data.settings.ttsFishAudioModel, 's2.1-pro');
-    assert.equal(getDefaults.json.data.settings.ttsElevenLabsModelId, 'eleven_v3');
+    assert.equal(
+      getDefaults.json.data.settings.ttsFishAudioModel,
+      process.env.FISH_AUDIO_MODEL?.trim() || 's2.1-pro',
+    );
+    assert.equal(
+      getDefaults.json.data.settings.ttsElevenLabsModelId,
+      process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_v3',
+    );
     const seedreamPreset = getDefaults.json.data.settings.imagePresets.find(
       (p) => p.id === 'bytedance:seedream@5.5',
     );
@@ -856,6 +866,41 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     });
     assert.equal(resetRes.status, 200, resetRes.rawText);
     assert.equal(resetRes.json.data.settings.source, 'defaults');
+
+    // 9. Verify Mobile Google OAuth deep-link allowlist & single-use exchange
+    assert.equal(isAllowedMobileRedirectUri('aifeedhq://auth-callback'), true);
+    assert.equal(
+      isAllowedMobileRedirectUri('exp://192.168.1.5:8081/--/auth-callback'),
+      true,
+    );
+    assert.equal(isAllowedMobileRedirectUri('http://localhost:8081/'), true);
+    assert.equal(isAllowedMobileRedirectUri('https://evil.example.com/steal'), false);
+
+    const invalidRedirectStart = await apiRequest(
+      '/api/v1/auth/google/mobile-start?redirect=https%3A%2F%2Fevil.example.com%2Fsteal',
+    );
+    assert.equal(invalidRedirectStart.status, 400);
+
+    const handoffCode = await storeMobileOauthCode({
+      sessionToken: 'sess-mobile-test-123',
+      jwtToken: 'jwt-mobile-test-456',
+    });
+    const firstExchange = await apiRequest<{
+      ok: boolean;
+      data: { sessionToken: string; jwtToken: string };
+    }>('/api/v1/auth/google/mobile-exchange', {
+      method: 'POST',
+      body: { code: handoffCode },
+    });
+    assert.equal(firstExchange.status, 200, firstExchange.rawText);
+    assert.equal(firstExchange.json.data.sessionToken, 'sess-mobile-test-123');
+    assert.equal(firstExchange.json.data.jwtToken, 'jwt-mobile-test-456');
+
+    const replayExchange = await apiRequest('/api/v1/auth/google/mobile-exchange', {
+      method: 'POST',
+      body: { code: handoffCode },
+    });
+    assert.equal(replayExchange.status, 401);
   } finally {
     await PlatformSettings.deleteMany({});
     invalidateAiPlatformSettingsCache();
