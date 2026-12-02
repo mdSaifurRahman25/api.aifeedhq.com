@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { AppError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
+import { PostLog } from '../posts/posts.model.js';
 import { AuditLog } from './auditLog.model.js';
 import {
   IImageModelConfig,
@@ -11,39 +12,100 @@ import {
 const SETTINGS_KEY = 'ai_models';
 const CACHE_TTL_MS = 10_000;
 
+export interface ImageModelPreset {
+  id: string;
+  label: string;
+  tier: string;
+  notes: string;
+  steps?: number;
+  cfgScale?: number;
+  estimatedCostPerImageUsd: number;
+  estimatedCostPerReelUsd: number;
+}
+
 export interface AiPlatformSettingsView {
   source: 'database' | 'defaults';
   imageModels: IImageModelConfig[];
   textModels: ITextModelConfig[];
+  imagePresets: ImageModelPreset[];
   bengaliOverlayFont: string;
   englishOverlayFont: string;
   updatedAt: string | null;
   updatedByUserId: string;
 }
 
-const BUILTIN_IMAGE_PRESETS: readonly IImageModelConfig[] = [
+export const IMAGE_PRESET_CATALOG: readonly ImageModelPreset[] = [
   {
     id: 'runware:100@1',
     label: 'FLUX.1 [schnell] (Ultra-Low Cost)',
+    tier: 'Ultra Cheap',
+    notes: '4-step fast visuals (~$0.0015/img). Best for pure scenes without embedded text.',
     steps: 4,
     cfgScale: 1,
-    enabled: true,
+    estimatedCostPerImageUsd: 0.0015,
+    estimatedCostPerReelUsd: 0.006,
   },
   {
-    id: 'runware:101@1',
-    label: 'FLUX.1 [dev] (Balanced Quality)',
-    steps: 20,
-    cfgScale: 3.5,
-    enabled: true,
+    id: 'runware:97@3',
+    label: 'HiDream-I1 Fast (Budget Photoreal)',
+    tier: 'Low Cost',
+    notes: '17B fast distilled model with rich contrast (~$0.006/img).',
+    steps: 16,
+    cfgScale: 1,
+    estimatedCostPerImageUsd: 0.006,
+    estimatedCostPerReelUsd: 0.024,
   },
   {
     id: 'runware:97@2',
-    label: 'HiDream-I1 Dev (17B Fallback)',
+    label: 'HiDream-I1 Dev (Balanced Color & Quality)',
+    tier: 'Balanced',
+    notes: 'Richer colors, lighting & clean editorial scenes (~$0.008/img).',
     steps: 20,
     cfgScale: 5,
-    enabled: true,
+    estimatedCostPerImageUsd: 0.008,
+    estimatedCostPerReelUsd: 0.032,
+  },
+  {
+    id: 'runware:101@1',
+    label: 'FLUX.1 [dev] (Crisp Details & No-Text)',
+    tier: 'High Value',
+    notes: 'Sharp details + CFGScale 3.5 negativePrompt blocks unwanted chart numbers (~$0.011/img).',
+    steps: 20,
+    cfgScale: 3.5,
+    estimatedCostPerImageUsd: 0.011,
+    estimatedCostPerReelUsd: 0.044,
+  },
+  {
+    id: 'bytedance:seedream@5.5',
+    label: 'Seedream 5.5 (Premium Clean Graphics)',
+    tier: 'Premium',
+    notes: 'Highest visual fidelity & clean graphic composition ($0.02/img).',
+    estimatedCostPerImageUsd: 0.02,
+    estimatedCostPerReelUsd: 0.08,
   },
 ];
+
+const DEFAULT_ACTIVE_IMAGE_IDS = ['runware:100@1', 'runware:101@1', 'runware:97@2'] as const;
+
+const PRESET_CATALOG_MAP = new Map(IMAGE_PRESET_CATALOG.map((m) => [m.id, m]));
+
+const BUILTIN_IMAGE_PRESETS: readonly IImageModelConfig[] = DEFAULT_ACTIVE_IMAGE_IDS.map((id) => {
+  const p = PRESET_CATALOG_MAP.get(id)!;
+  return {
+    id: p.id,
+    label: p.label,
+    ...(typeof p.steps === 'number' ? { steps: p.steps } : {}),
+    ...(typeof p.cfgScale === 'number' ? { cfgScale: p.cfgScale } : {}),
+    estimatedCostPerImageUsd: p.estimatedCostPerImageUsd,
+    enabled: true,
+  };
+});
+
+export function estimateCostForImageModel(modelId: string): number {
+  const preset = PRESET_CATALOG_MAP.get(modelId.trim());
+  if (preset) return preset.estimatedCostPerImageUsd;
+  return 0.008;
+}
 
 const BUILTIN_TEXT_PRESETS: readonly ITextModelConfig[] = [
   {
@@ -68,7 +130,7 @@ const BUILTIN_TEXT_PRESETS: readonly ITextModelConfig[] = [
   },
 ];
 
-const PRESET_IMAGE_MAP = new Map(BUILTIN_IMAGE_PRESETS.map((m) => [m.id, m]));
+const PRESET_IMAGE_MAP = new Map(IMAGE_PRESET_CATALOG.map((m) => [m.id, m]));
 const PRESET_TEXT_MAP = new Map(BUILTIN_TEXT_PRESETS.map((m) => [m.id, m]));
 
 let cachedSettings: { data: AiPlatformSettingsView; expiresAt: number } | null = null;
@@ -92,7 +154,16 @@ export function getEnvDefaultImageModels(): IImageModelConfig[] {
 
   return orderedIds.map((id) => {
     const preset = PRESET_IMAGE_MAP.get(id);
-    return preset ? { ...preset } : { id, label: id, enabled: true };
+    return preset
+      ? {
+          id: preset.id,
+          label: preset.label,
+          ...(typeof preset.steps === 'number' ? { steps: preset.steps } : {}),
+          ...(typeof preset.cfgScale === 'number' ? { cfgScale: preset.cfgScale } : {}),
+          estimatedCostPerImageUsd: preset.estimatedCostPerImageUsd,
+          enabled: true,
+        }
+      : { id, label: id, estimatedCostPerImageUsd: 0.008, enabled: true };
   });
 }
 
@@ -114,6 +185,7 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     source: 'defaults',
     imageModels: getEnvDefaultImageModels(),
     textModels: getEnvDefaultTextModels(),
+    imagePresets: [...IMAGE_PRESET_CATALOG],
     bengaliOverlayFont: process.env.BENGALI_OVERLAY_FONT?.trim() || 'Hind Siliguri',
     englishOverlayFont: process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
     updatedAt: null,
@@ -151,6 +223,10 @@ export async function getEffectiveAiPlatformSettings(options?: {
               label: m.label || m.id,
               ...(typeof m.steps === 'number' ? { steps: m.steps } : {}),
               ...(typeof m.cfgScale === 'number' ? { cfgScale: m.cfgScale } : {}),
+              estimatedCostPerImageUsd:
+                typeof m.estimatedCostPerImageUsd === 'number'
+                  ? m.estimatedCostPerImageUsd
+                  : estimateCostForImageModel(m.id),
               enabled: m.enabled !== false,
             }))
           : getEnvDefaultImageModels(),
@@ -162,6 +238,7 @@ export async function getEffectiveAiPlatformSettings(options?: {
               enabled: m.enabled !== false,
             }))
           : getEnvDefaultTextModels(),
+      imagePresets: [...IMAGE_PRESET_CATALOG],
       bengaliOverlayFont:
         doc.bengaliOverlayFont?.trim() ||
         process.env.BENGALI_OVERLAY_FONT?.trim() ||
@@ -212,6 +289,7 @@ export interface UpdateAiSettingsInput {
     label?: string;
     steps?: number | null;
     cfgScale?: number | null;
+    estimatedCostPerImageUsd?: number | null;
     enabled?: boolean;
   }>;
   textModels?: Array<{
@@ -242,6 +320,12 @@ function sanitizeImageModels(
     const entry: IImageModelConfig = {
       id,
       label,
+      estimatedCostPerImageUsd:
+        typeof item.estimatedCostPerImageUsd === 'number' &&
+        Number.isFinite(item.estimatedCostPerImageUsd) &&
+        item.estimatedCostPerImageUsd >= 0
+          ? Math.round(item.estimatedCostPerImageUsd * 100_000) / 100_000
+          : estimateCostForImageModel(id),
       enabled: item.enabled !== false,
     };
 
@@ -388,4 +472,178 @@ export async function updateAiPlatformSettings(params: {
   });
 
   return getEffectiveAiPlatformSettings({ bypassCache: true });
+}
+
+export interface AdminCostSummaryPayload {
+  windowDays: number;
+  overall: {
+    totalPosts: number;
+    pricedPosts: number;
+    totalSpendUsd: number;
+    imagePostsCount: number;
+    imageAvgCostUsd: number;
+    videoReelsCount: number;
+    videoReelsAvgCostUsd: number;
+  };
+  byPostType: Array<{
+    postType: string;
+    count: number;
+    pricedCount: number;
+    totalCostUsd: number;
+    avgCostUsd: number;
+  }>;
+  byImageModel: Array<{
+    model: string;
+    label: string;
+    count: number;
+    totalCostUsd: number;
+    avgCostUsd: number;
+    exactCount: number;
+    estimatedCount: number;
+  }>;
+  recentPricedPosts: Array<{
+    id: string;
+    postType: string;
+    topic: string;
+    usedImageModel: string;
+    usedTextModel: string;
+    generationCostUsd: number;
+    costIsEstimated: boolean;
+    createdAt: string;
+  }>;
+}
+
+/**
+ * Aggregates generation costs across PostLogs for SUPER_ADMIN business & pricing decisions.
+ */
+export async function getAdminCostSummary(windowDays = 30): Promise<AdminCostSummaryPayload> {
+  const safeDays = Math.min(365, Math.max(1, Math.round(windowDays)));
+  const since = new Date(Date.now() - safeDays * 24 * 60 * 60 * 1000);
+
+  const docs = await PostLog.find({
+    createdAt: { $gte: since },
+    status: { $in: ['Published', 'Scheduled'] },
+  })
+    .select({
+      postType: 1,
+      topic: 1,
+      usedImageModel: 1,
+      usedTextModel: 1,
+      generationCostUsd: 1,
+      costIsEstimated: 1,
+      createdAt: 1,
+    })
+    .sort({ createdAt: -1 })
+    .lean();
+
+  const roundUsd = (n: number) => Math.round(n * 1_000_000) / 1_000_000;
+
+  let totalSpendUsd = 0;
+  let pricedPosts = 0;
+  let imagePostsCount = 0;
+  let imageSpendUsd = 0;
+  let imagePricedCount = 0;
+  let videoReelsCount = 0;
+  let videoReelsSpendUsd = 0;
+  let videoPricedCount = 0;
+
+  const byTypeMap = new Map<
+    string,
+    { count: number; pricedCount: number; totalCostUsd: number }
+  >();
+  const byModelMap = new Map<
+    string,
+    { count: number; totalCostUsd: number; exactCount: number; estimatedCount: number }
+  >();
+
+  for (const doc of docs) {
+    const cost =
+      typeof doc.generationCostUsd === 'number' && doc.generationCostUsd > 0
+        ? doc.generationCostUsd
+        : 0;
+    const isPriced = cost > 0;
+
+    totalSpendUsd += cost;
+    if (isPriced) pricedPosts += 1;
+
+    if (doc.postType === 'Image' || doc.postType === 'Carousel' || doc.postType === 'Story') {
+      imagePostsCount += 1;
+      imageSpendUsd += cost;
+      if (isPriced) imagePricedCount += 1;
+    } else if (doc.postType === 'Reel' || doc.postType === 'Long_Video') {
+      videoReelsCount += 1;
+      videoReelsSpendUsd += cost;
+      if (isPriced) videoPricedCount += 1;
+    }
+
+    const typeBucket = byTypeMap.get(doc.postType) || {
+      count: 0,
+      pricedCount: 0,
+      totalCostUsd: 0,
+    };
+    typeBucket.count += 1;
+    if (isPriced) typeBucket.pricedCount += 1;
+    typeBucket.totalCostUsd += cost;
+    byTypeMap.set(doc.postType, typeBucket);
+
+    if (doc.usedImageModel) {
+      const mBucket = byModelMap.get(doc.usedImageModel) || {
+        count: 0,
+        totalCostUsd: 0,
+        exactCount: 0,
+        estimatedCount: 0,
+      };
+      mBucket.count += 1;
+      mBucket.totalCostUsd += cost;
+      if (doc.costIsEstimated === false) mBucket.exactCount += 1;
+      else mBucket.estimatedCount += 1;
+      byModelMap.set(doc.usedImageModel, mBucket);
+    }
+  }
+
+  return {
+    windowDays: safeDays,
+    overall: {
+      totalPosts: docs.length,
+      pricedPosts,
+      totalSpendUsd: roundUsd(totalSpendUsd),
+      imagePostsCount,
+      imageAvgCostUsd:
+        imagePricedCount > 0 ? roundUsd(imageSpendUsd / imagePricedCount) : 0,
+      videoReelsCount,
+      videoReelsAvgCostUsd:
+        videoPricedCount > 0 ? roundUsd(videoReelsSpendUsd / videoPricedCount) : 0,
+    },
+    byPostType: Array.from(byTypeMap.entries()).map(([postType, b]) => ({
+      postType,
+      count: b.count,
+      pricedCount: b.pricedCount,
+      totalCostUsd: roundUsd(b.totalCostUsd),
+      avgCostUsd: b.pricedCount > 0 ? roundUsd(b.totalCostUsd / b.pricedCount) : 0,
+    })),
+    byImageModel: Array.from(byModelMap.entries())
+      .map(([model, b]) => ({
+        model,
+        label: PRESET_IMAGE_MAP.get(model)?.label || model,
+        count: b.count,
+        totalCostUsd: roundUsd(b.totalCostUsd),
+        avgCostUsd: b.count > 0 ? roundUsd(b.totalCostUsd / b.count) : 0,
+        exactCount: b.exactCount,
+        estimatedCount: b.estimatedCount,
+      }))
+      .sort((a, b) => b.count - a.count),
+    recentPricedPosts: docs
+      .filter((d) => typeof d.generationCostUsd === 'number' && d.generationCostUsd > 0)
+      .slice(0, 12)
+      .map((d) => ({
+        id: d._id.toString(),
+        postType: d.postType,
+        topic: d.topic,
+        usedImageModel: d.usedImageModel || '',
+        usedTextModel: d.usedTextModel || '',
+        generationCostUsd: roundUsd(d.generationCostUsd || 0),
+        costIsEstimated: d.costIsEstimated !== false,
+        createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : '',
+      })),
+  };
 }

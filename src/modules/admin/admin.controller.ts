@@ -13,6 +13,7 @@ import {
   updateUserPlatformRole,
 } from './admin.service.js';
 import {
+  getAdminCostSummary,
   getEffectiveAiPlatformSettings,
   UpdateAiSettingsInput,
   updateAiPlatformSettings,
@@ -167,5 +168,18 @@ export async function updateAiSettingsHandler(
     sendApiSuccess(req, res, { settings });
   } catch (err) {
     sendControllerError(res, err, 'Failed to update AI model settings');
+  }
+}
+
+export async function getAdminCostSummaryHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const days = Number(req.query.days) || 30;
+    const summary = await getAdminCostSummary(days);
+    sendApiSuccess(req, res, { costs: summary });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to aggregate AI generation costs');
   }
 }

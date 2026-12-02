@@ -5,6 +5,7 @@ export interface IImageModelConfig {
   label: string;
   steps?: number;
   cfgScale?: number;
+  estimatedCostPerImageUsd?: number;
   enabled: boolean;
 }
 
@@ -31,6 +32,7 @@ const imageModelSchema = new Schema<IImageModelConfig>(
     label: { type: String, default: '', trim: true },
     steps: { type: Number, required: false },
     cfgScale: { type: Number, required: false },
+    estimatedCostPerImageUsd: { type: Number, required: false },
     enabled: { type: Boolean, default: true },
   },
   { _id: false },

@@ -268,6 +268,10 @@ export async function executeClaimedPostJob(
     let mediaPath = job.mediaPath || '';
     let mediaUrl = job.mediaUrl || '';
     let mediaUrls: string[] | undefined;
+    let usedTextModel = job.usedTextModel || '';
+    let usedImageModel = job.usedImageModel || '';
+    let generationCostUsd = job.generationCostUsd || 0;
+    let costIsEstimated = job.costIsEstimated ?? true;
 
     if (!caption || (job.postType !== 'Text' && !mediaPath && !mediaUrl)) {
       const docId =
@@ -288,6 +292,10 @@ export async function executeClaimedPostJob(
         mediaUrl = generated.mediaUrl;
         mediaUrls = generated.mediaUrls;
       }
+      usedTextModel = generated.usedTextModel || usedTextModel;
+      usedImageModel = generated.usedImageModel || usedImageModel;
+      generationCostUsd = generated.generationCostUsd ?? generationCostUsd;
+      costIsEstimated = generated.costIsEstimated ?? costIsEstimated;
     }
 
     const published = await adapter.publishPost(
@@ -317,6 +325,10 @@ export async function executeClaimedPostJob(
     job.errorLogs = '';
     job.workerLockOwner = '';
     job.workerLockUntil = null;
+    job.usedTextModel = usedTextModel;
+    job.usedImageModel = usedImageModel;
+    job.generationCostUsd = generationCostUsd;
+    job.costIsEstimated = costIsEstimated;
     await job.save();
 
     if (workspace?.googleSheetId && job.sheetRowIndex > 0) {
@@ -651,6 +663,10 @@ export async function syncWorkspacePosts(
                 fbPostId: published.remotePostId,
                 status: published.finalStatus,
                 errorLogs: '',
+                usedTextModel: generated.usedTextModel || '',
+                usedImageModel: generated.usedImageModel || '',
+                generationCostUsd: generated.generationCostUsd ?? 0,
+                costIsEstimated: generated.costIsEstimated !== false,
               },
             },
           );

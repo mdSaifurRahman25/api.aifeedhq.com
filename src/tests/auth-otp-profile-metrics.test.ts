@@ -541,6 +541,11 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
   });
   assert.equal(regularForbidden.status, 403);
 
+  const costForbidden = await apiRequest('/api/v1/admin/costs/summary', {
+    cookie: usCookie,
+  });
+  assert.equal(costForbidden.status, 403);
+
   await getDb()
     .collection('user')
     .updateOne({ _id: new ObjectId(usUserId) }, { $set: { platformRole: 'SUPER_ADMIN' } });
@@ -553,12 +558,83 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
           source: string;
           imageModels: Array<{ id: string }>;
           textModels: Array<{ id: string }>;
+          imagePresets: Array<{
+            id: string;
+            estimatedCostPerImageUsd: number;
+            estimatedCostPerReelUsd: number;
+          }>;
         };
       };
     }>('/api/v1/admin/settings/ai', { cookie: usCookie });
     assert.equal(getDefaults.status, 200, getDefaults.rawText);
     assert.equal(getDefaults.json.data.settings.source, 'defaults');
     assert.ok(getDefaults.json.data.settings.imageModels.length >= 3);
+    assert.equal(getDefaults.json.data.settings.imagePresets.length, 5);
+    const seedreamPreset = getDefaults.json.data.settings.imagePresets.find(
+      (p) => p.id === 'bytedance:seedream@5.5',
+    );
+    assert.ok(seedreamPreset);
+    assert.equal(seedreamPreset.estimatedCostPerImageUsd, 0.02);
+    assert.equal(seedreamPreset.estimatedCostPerReelUsd, 0.08);
+
+    // Verify cost summary aggregation for per-Image / per-Reel telemetry
+    await PostLog.create([
+      {
+        userId: usUserId,
+        tenantId: usTenantId,
+        workspaceId: wsCreate.json.data.workspace.id,
+        platform: 'facebook',
+        postId: `cost-img-${runTag}`,
+        postType: 'Image',
+        topic: 'Cost test image',
+        status: 'Published',
+        scheduledTime: new Date(),
+        usedImageModel: 'bytedance:seedream@5.5',
+        usedTextModel: 'google/gemini-2.5-flash-lite',
+        generationCostUsd: 0.0202,
+        costIsEstimated: false,
+      },
+      {
+        userId: usUserId,
+        tenantId: usTenantId,
+        workspaceId: wsCreate.json.data.workspace.id,
+        platform: 'facebook',
+        postId: `cost-reel-${runTag}`,
+        postType: 'Reel',
+        topic: 'Cost test reel',
+        status: 'Published',
+        scheduledTime: new Date(),
+        usedImageModel: 'runware:101@1',
+        usedTextModel: 'google/gemini-2.5-flash-lite',
+        generationCostUsd: 0.0442,
+        costIsEstimated: true,
+      },
+    ]);
+
+    const costSummary = await apiRequest<{
+      ok: boolean;
+      data: {
+        costs: {
+          overall: {
+            pricedPosts: number;
+            totalSpendUsd: number;
+            imageAvgCostUsd: number;
+            videoReelsAvgCostUsd: number;
+          };
+          byImageModel: Array<{ model: string; exactCount: number; estimatedCount: number }>;
+        };
+      };
+    }>('/api/v1/admin/costs/summary?days=30', { cookie: usCookie });
+    assert.equal(costSummary.status, 200, costSummary.rawText);
+    assert.ok(costSummary.json.data.costs.overall.pricedPosts >= 2);
+    assert.ok(costSummary.json.data.costs.overall.totalSpendUsd >= 0.064);
+    assert.ok(costSummary.json.data.costs.overall.imageAvgCostUsd > 0);
+    assert.ok(costSummary.json.data.costs.overall.videoReelsAvgCostUsd > 0);
+    assert.ok(
+      costSummary.json.data.costs.byImageModel.some(
+        (m) => m.model === 'bytedance:seedream@5.5' && m.exactCount >= 1,
+      ),
+    );
 
     const putRes = await apiRequest<{
       ok: boolean;

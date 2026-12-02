@@ -5,7 +5,10 @@ import {
   buildLocalPublicUploadUrl,
   uploadMediaToObjectStorage,
 } from '../../core/storage.js';
-import { getActiveRunwareModels } from '../admin/platformSettings.service.js';
+import {
+  estimateCostForImageModel,
+  getActiveRunwareModels,
+} from '../admin/platformSettings.service.js';
 import { AiConfigError } from './textGenerator.service.js';
 
 export type ImageProvider = 'runware' | 'gemini';
@@ -16,6 +19,8 @@ export interface GeneratedImageResult {
   publicUrl: string;
   provider: ImageProvider;
   model?: string;
+  costUsd?: number;
+  costIsEstimated?: boolean;
 }
 
 interface RunwareModelConfig {
@@ -101,10 +106,11 @@ async function callSingleRunwareModel(params: {
   model: string;
   steps?: number;
   cfgScale?: number;
+  estimatedCostUsd?: number;
   prompt: string;
   width: number;
   height: number;
-}): Promise<Buffer> {
+}): Promise<{ buffer: Buffer; costUsd: number; costIsEstimated: boolean }> {
   const defaults = MODEL_DEFAULTS_BY_ID.get(params.model);
   const effectiveSteps = params.steps ?? defaults?.steps;
   const effectiveCfgScale = params.cfgScale ?? defaults?.CFGScale;
@@ -119,6 +125,7 @@ async function callSingleRunwareModel(params: {
     numberResults: 1,
     outputType: 'URL',
     outputFormat: 'PNG',
+    includeCost: true,
   };
 
   if (typeof effectiveSteps === 'number') {
@@ -152,7 +159,7 @@ async function callSingleRunwareModel(params: {
   }
 
   const json = (await res.json()) as {
-    data?: Array<{ imageURL?: string; imageBase64Data?: string }>;
+    data?: Array<{ imageURL?: string; imageBase64Data?: string; cost?: number }>;
     errors?: Array<{ message?: string }>;
   };
 
@@ -163,8 +170,14 @@ async function callSingleRunwareModel(params: {
   }
 
   const item = json.data?.[0];
+  const hasExactCost = typeof item?.cost === 'number' && Number.isFinite(item.cost);
+  const costUsd = hasExactCost
+    ? item!.cost!
+    : params.estimatedCostUsd ?? estimateCostForImageModel(params.model);
+  const costIsEstimated = !hasExactCost;
+
   if (item?.imageBase64Data) {
-    return Buffer.from(item.imageBase64Data, 'base64');
+    return { buffer: Buffer.from(item.imageBase64Data, 'base64'), costUsd, costIsEstimated };
   }
   if (!item?.imageURL) {
     throw new Error(`Runware [${params.model}] did not return an imageURL`);
@@ -176,13 +189,22 @@ async function callSingleRunwareModel(params: {
       `Failed to download Runware image (${imgRes.status}) [${params.model}]`,
     );
   }
-  return Buffer.from(await imgRes.arrayBuffer());
+  return {
+    buffer: Buffer.from(await imgRes.arrayBuffer()),
+    costUsd,
+    costIsEstimated,
+  };
 }
 
 async function generateWithRunware(
   prompt: string,
   aspectRatio: ImageAspectRatio,
-): Promise<{ buffer: Buffer; model: string }> {
+): Promise<{
+  buffer: Buffer;
+  model: string;
+  costUsd: number;
+  costIsEstimated: boolean;
+}> {
   const apiKey = process.env.RUNWARE_API_KEY!.trim();
   const { width, height } = dimensionsForAspect(aspectRatio);
   const configuredModels = await getActiveRunwareModels();
@@ -190,16 +212,22 @@ async function generateWithRunware(
 
   for (const modelCfg of configuredModels) {
     try {
-      const buffer = await callSingleRunwareModel({
+      const res = await callSingleRunwareModel({
         apiKey,
         model: modelCfg.id,
         steps: modelCfg.steps,
         cfgScale: modelCfg.cfgScale,
+        estimatedCostUsd: modelCfg.estimatedCostPerImageUsd,
         prompt,
         width,
         height,
       });
-      return { buffer, model: modelCfg.id };
+      return {
+        buffer: res.buffer,
+        model: modelCfg.id,
+        costUsd: res.costUsd,
+        costIsEstimated: res.costIsEstimated,
+      };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const statusCode = (err as { statusCode?: number })?.statusCode;
@@ -277,6 +305,8 @@ export async function generateImage(params: {
   const aspectRatio = params.aspectRatio || '1:1';
   let activeProvider: ImageProvider = provider;
   let usedModel: string | undefined;
+  let costUsd = 0;
+  let costIsEstimated = true;
   let imageBuffer: Buffer;
 
   if (provider === 'runware') {
@@ -284,12 +314,16 @@ export async function generateImage(params: {
       const res = await generateWithRunware(params.prompt, aspectRatio);
       imageBuffer = res.buffer;
       usedModel = res.model;
+      costUsd = res.costUsd;
+      costIsEstimated = res.costIsEstimated;
     } catch (runwareErr) {
       if (process.env.GEMINI_API_KEY?.trim()) {
         console.warn('[image] Runware failed; falling back to Gemini Imagen');
         activeProvider = 'gemini';
         usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
         imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
+        costUsd = 0.03;
+        costIsEstimated = true;
       } else {
         throw runwareErr;
       }
@@ -297,6 +331,8 @@ export async function generateImage(params: {
   } else {
     usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
     imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
+    costUsd = 0.03;
+    costIsEstimated = true;
   }
 
   const filename = `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`;
@@ -312,6 +348,8 @@ export async function generateImage(params: {
       publicUrl: '',
       provider: activeProvider,
       model: usedModel,
+      costUsd,
+      costIsEstimated,
     };
   }
 
@@ -327,5 +365,7 @@ export async function generateImage(params: {
     publicUrl: stored.url,
     provider: activeProvider,
     model: usedModel,
+    costUsd,
+    costIsEstimated,
   };
 }

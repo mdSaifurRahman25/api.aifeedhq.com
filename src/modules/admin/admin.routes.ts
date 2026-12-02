@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { requirePlatformRole } from '../../middleware/rbac.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import {
+  getAdminCostSummaryHandler,
   getAiSettingsHandler,
   getTenantDiagnosticsHandler,
   listAdminTenantsHandler,
@@ -59,4 +60,9 @@ adminRouter.put(
   '/settings/ai',
   requirePlatformRole(['SUPER_ADMIN']),
   updateAiSettingsHandler,
+);
+adminRouter.get(
+  '/costs/summary',
+  requirePlatformRole(['SUPER_ADMIN']),
+  getAdminCostSummaryHandler,
 );

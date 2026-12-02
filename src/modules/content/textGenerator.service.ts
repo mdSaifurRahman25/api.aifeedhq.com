@@ -16,6 +16,7 @@ export interface GeneratedPostPlan {
   voiceoverScript?: string;
   scenes?: VideoScenePlan[];
   provider: TextProvider;
+  model?: string;
 }
 
 export class AiConfigError extends Error {
@@ -134,7 +135,7 @@ async function callGemini(messages: ChatMessage[]): Promise<string> {
 
 async function runTextCompletion(
   messages: ChatMessage[],
-): Promise<{ content: string; provider: TextProvider }> {
+): Promise<{ content: string; provider: TextProvider; model: string }> {
   const provider = getAvailableTextProvider();
   if (!provider) {
     throw new AiConfigError(
@@ -159,7 +160,7 @@ async function runTextCompletion(
           messages,
           { 'X-Title': 'AIFeedHQ' },
         );
-        return { content, provider };
+        return { content, provider, model };
       } catch (err) {
         lastErr = err;
         const msg = err instanceof Error ? err.message : String(err);
@@ -176,17 +177,19 @@ async function runTextCompletion(
   }
 
   if (provider === 'deepseek') {
+    const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
     const content = await callOpenAiCompatible(
       'https://api.deepseek.com/chat/completions',
       process.env.DEEPSEEK_API_KEY!,
-      process.env.DEEPSEEK_MODEL || 'deepseek-chat',
+      model,
       messages,
     );
-    return { content, provider };
+    return { content, provider, model };
   }
 
+  const geminiModel = process.env.GEMINI_TEXT_MODEL || 'gemini-2.0-flash';
   const content = await callGemini(messages);
-  return { content, provider };
+  return { content, provider, model: geminiModel };
 }
 
 function parseJsonObject<T>(raw: string): T {
@@ -313,7 +316,7 @@ export async function generatePostPlan(params: {
     .filter(Boolean)
     .join('\n');
 
-  const { content, provider } = await runTextCompletion([
+  const { content, provider, model } = await runTextCompletion([
     { role: 'system', content: systemPrompt },
     { role: 'user', content: userPrompt },
   ]);
@@ -332,6 +335,7 @@ export async function generatePostPlan(params: {
   return {
     ...parsed,
     provider,
+    model,
   };
 }
 

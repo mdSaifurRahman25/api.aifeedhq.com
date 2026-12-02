@@ -38,8 +38,14 @@ export interface GeneratedContentOutput {
   mediaPath: string;
   mediaUrl: string;
   mediaUrls?: string[];
+  usedTextModel?: string;
+  usedImageModel?: string;
+  generationCostUsd?: number;
+  costIsEstimated?: boolean;
   plan: GeneratedPostPlan;
 }
+
+const DEFAULT_TEXT_PLAN_EST_USD = 0.0002;
 
 const UPLOADS_IMAGES_DIR = path.resolve(process.cwd(), 'uploads', 'images');
 const UPLOADS_VIDEOS_DIR = path.resolve(process.cwd(), 'uploads', 'videos');
@@ -48,14 +54,20 @@ const UPLOADS_STORIES_DIR = path.resolve(process.cwd(), 'uploads', 'stories');
 async function generateVisualWithHeadline(params: {
   prompt: string;
   headline?: string;
-}): Promise<{ filePath: string; publicUrl: string }> {
+}): Promise<{
+  filePath: string;
+  publicUrl: string;
+  model?: string;
+  costUsd: number;
+  costIsEstimated: boolean;
+}> {
   const filename = `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`;
   const finalPath = path.join(UPLOADS_IMAGES_DIR, filename);
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-img-'));
   const rawPath = path.join(tempDir, 'raw.png');
 
   try {
-    await generateImage({
+    const gen = await generateImage({
       prompt: params.prompt,
       aspectRatio: '1:1',
       outputFilePath: rawPath,
@@ -89,7 +101,13 @@ async function generateVisualWithHeadline(params: {
       contentType: 'image/png',
     });
 
-    return { filePath: stored.filePath, publicUrl: stored.url };
+    return {
+      filePath: stored.filePath,
+      publicUrl: stored.url,
+      model: gen.model,
+      costUsd: gen.costUsd ?? 0,
+      costIsEstimated: gen.costIsEstimated !== false,
+    };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -155,6 +173,10 @@ export async function generateContentForPost(params: {
       caption: plan.caption,
       mediaPath: '',
       mediaUrl: '',
+      usedTextModel: plan.model || '',
+      usedImageModel: '',
+      generationCostUsd: DEFAULT_TEXT_PLAN_EST_USD,
+      costIsEstimated: true,
       plan,
     };
   }
@@ -171,6 +193,10 @@ export async function generateContentForPost(params: {
       caption: plan.caption,
       mediaPath: img.filePath,
       mediaUrl: img.publicUrl,
+      usedTextModel: plan.model || '',
+      usedImageModel: img.model || '',
+      generationCostUsd: img.costUsd + DEFAULT_TEXT_PLAN_EST_USD,
+      costIsEstimated: img.costIsEstimated,
       plan,
     };
   }
@@ -183,12 +209,18 @@ export async function generateContentForPost(params: {
 
     const mediaUrls: string[] = [];
     let firstPath = '';
+    let usedImgModel = '';
+    let totalImgCost = 0;
+    let anyEstimated = false;
     for (let i = 0; i < prompts.length; i += 1) {
       const img = await generateVisualWithHeadline({
         prompt: prompts[i],
         headline: i === 0 ? plan.headline || params.topic : undefined,
       });
       if (!firstPath) firstPath = img.filePath;
+      if (!usedImgModel && img.model) usedImgModel = img.model;
+      totalImgCost += img.costUsd;
+      if (img.costIsEstimated) anyEstimated = true;
       mediaUrls.push(img.publicUrl);
     }
 
@@ -199,6 +231,10 @@ export async function generateContentForPost(params: {
       mediaPath: firstPath,
       mediaUrl: mediaUrls[0] || '',
       mediaUrls,
+      usedTextModel: plan.model || '',
+      usedImageModel: usedImgModel,
+      generationCostUsd: totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
+      costIsEstimated: anyEstimated,
       plan,
     };
   }
@@ -210,7 +246,7 @@ export async function generateContentForPost(params: {
     if (params.postType === 'Story') {
       const prompt = plan.imagePrompt || params.topic;
       const rawImgPath = path.join(tempDir, 'story-raw.png');
-      await generateImage({
+      const genImg = await generateImage({
         prompt,
         aspectRatio: '9:16',
         outputFilePath: rawImgPath,
@@ -234,6 +270,10 @@ export async function generateContentForPost(params: {
           caption: plan.caption,
           mediaPath: stored.filePath,
           mediaUrl: stored.url,
+          usedTextModel: plan.model || '',
+          usedImageModel: genImg.model || '',
+          generationCostUsd: (genImg.costUsd ?? 0) + DEFAULT_TEXT_PLAN_EST_USD,
+          costIsEstimated: genImg.costIsEstimated !== false,
           plan,
         };
       }
@@ -252,6 +292,10 @@ export async function generateContentForPost(params: {
         caption: plan.caption,
         mediaPath: stored.filePath,
         mediaUrl: stored.url,
+        usedTextModel: plan.model || '',
+        usedImageModel: genImg.model || '',
+        generationCostUsd: (genImg.costUsd ?? 0) + DEFAULT_TEXT_PLAN_EST_USD,
+        costIsEstimated: genImg.costIsEstimated !== false,
         plan,
       };
     }
@@ -263,13 +307,19 @@ export async function generateContentForPost(params: {
           : [{ visualPrompt: params.topic, narration: plan.caption, durationSec: 8 }];
 
       const imagePaths: string[] = [];
+      let usedImgModel = '';
+      let totalImgCost = 0;
+      let anyEstimated = false;
       for (let i = 0; i < scenes.length; i += 1) {
         const framePath = path.join(tempDir, `reel-scene-${i}.png`);
-        await generateImage({
+        const genImg = await generateImage({
           prompt: scenes[i].visualPrompt || params.topic,
           aspectRatio: '9:16',
           outputFilePath: framePath,
         });
+        if (!usedImgModel && genImg.model) usedImgModel = genImg.model;
+        totalImgCost += genImg.costUsd ?? 0;
+        if (genImg.costIsEstimated !== false) anyEstimated = true;
         imagePaths.push(framePath);
       }
 
@@ -303,6 +353,10 @@ export async function generateContentForPost(params: {
         caption: plan.caption,
         mediaPath: stored.filePath,
         mediaUrl: stored.url,
+        usedTextModel: plan.model || '',
+        usedImageModel: usedImgModel,
+        generationCostUsd: totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
+        costIsEstimated: anyEstimated,
         plan,
       };
     }
@@ -314,13 +368,19 @@ export async function generateContentForPost(params: {
         : [{ visualPrompt: params.topic, narration: plan.caption, durationSec: 10 }];
 
     const renderedScenes: Array<{ imagePath: string; durationSec: number }> = [];
+    let usedImgModel = '';
+    let totalImgCost = 0;
+    let anyEstimated = false;
     for (let i = 0; i < scenes.length; i += 1) {
       const framePath = path.join(tempDir, `long-scene-${i}.png`);
-      await generateImage({
+      const genImg = await generateImage({
         prompt: scenes[i].visualPrompt || params.topic,
         aspectRatio: '16:9',
         outputFilePath: framePath,
       });
+      if (!usedImgModel && genImg.model) usedImgModel = genImg.model;
+      totalImgCost += genImg.costUsd ?? 0;
+      if (genImg.costIsEstimated !== false) anyEstimated = true;
       renderedScenes.push({
         imagePath: framePath,
         durationSec: scenes[i].durationSec || 8,
@@ -356,6 +416,10 @@ export async function generateContentForPost(params: {
       caption: plan.caption,
       mediaPath: stored.filePath,
       mediaUrl: stored.url,
+      usedTextModel: plan.model || '',
+      usedImageModel: usedImgModel,
+      generationCostUsd: totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
+      costIsEstimated: anyEstimated,
       plan,
     };
   } finally {

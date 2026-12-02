@@ -37,6 +37,10 @@ export interface IPostLog extends Document {
   workerLockOwner: string;
   workerLockUntil: Date | null;
   attemptCount: number;
+  usedTextModel: string;
+  usedImageModel: string;
+  generationCostUsd: number;
+  costIsEstimated: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -77,6 +81,10 @@ const postLogSchema = new Schema<IPostLog>(
     workerLockOwner: { type: String, default: '' },
     workerLockUntil: { type: Date, default: null },
     attemptCount: { type: Number, default: 0 },
+    usedTextModel: { type: String, default: '' },
+    usedImageModel: { type: String, default: '' },
+    generationCostUsd: { type: Number, default: 0 },
+    costIsEstimated: { type: Boolean, default: true },
   },
   {
     timestamps: true,
