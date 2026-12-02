@@ -218,68 +218,72 @@ async function resolveMetaChannelTokenDetails(
 
   const appId = process.env.META_APP_ID?.trim() || '';
   const appSecret = process.env.META_APP_SECRET?.trim() || '';
-  if (!appId || !appSecret) {
-    return { accessToken, tokenExpiresAt: null };
-  }
-
   const version = process.env.META_GRAPH_API_VERSION?.trim() || 'v21.0';
   let resolvedToken = accessToken;
 
-  try {
-    const exchangeUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
-    exchangeUrl.searchParams.set('grant_type', 'fb_exchange_token');
-    exchangeUrl.searchParams.set('client_id', appId);
-    exchangeUrl.searchParams.set('client_secret', appSecret);
-    exchangeUrl.searchParams.set('fb_exchange_token', accessToken);
+  if (appId && appSecret) {
+    try {
+      const exchangeUrl = new URL(`https://graph.facebook.com/${version}/oauth/access_token`);
+      exchangeUrl.searchParams.set('grant_type', 'fb_exchange_token');
+      exchangeUrl.searchParams.set('client_id', appId);
+      exchangeUrl.searchParams.set('client_secret', appSecret);
+      exchangeUrl.searchParams.set('fb_exchange_token', accessToken);
 
-    const exchangeRes = await fetch(exchangeUrl.toString(), {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (exchangeRes.ok) {
-      const exchangeJson = (await exchangeRes.json()) as { access_token?: string };
-      if (exchangeJson.access_token) {
-        resolvedToken = exchangeJson.access_token;
-
-        // If user pasted a User token for a Facebook Page, derive the non-expiring Page token.
-        if (platform === 'facebook') {
-          const pageRes = await fetch(
-            `https://graph.facebook.com/${version}/${encodeURIComponent(
-              externalAccountId,
-            )}?fields=access_token&access_token=${encodeURIComponent(resolvedToken)}`,
-            { signal: AbortSignal.timeout(4000) },
-          );
-          if (pageRes.ok) {
-            const pageJson = (await pageRes.json()) as { access_token?: string };
-            if (pageJson.access_token) {
-              resolvedToken = pageJson.access_token;
-            }
-          }
+      const exchangeRes = await fetch(exchangeUrl.toString(), {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (exchangeRes.ok) {
+        const exchangeJson = (await exchangeRes.json()) as { access_token?: string };
+        if (exchangeJson.access_token) {
+          resolvedToken = exchangeJson.access_token;
         }
       }
+    } catch {
+      // Keep original token if Meta exchange is unavailable or token is a System User token
     }
-  } catch {
-    // Keep original token if Meta exchange is unavailable
+  }
+
+  // Derive the dedicated Page Access Token for both User tokens and System User tokens.
+  if (platform === 'facebook') {
+    try {
+      const pageRes = await fetch(
+        `https://graph.facebook.com/${version}/${encodeURIComponent(
+          externalAccountId,
+        )}?fields=access_token&access_token=${encodeURIComponent(resolvedToken)}`,
+        { signal: AbortSignal.timeout(4000) },
+      );
+      if (pageRes.ok) {
+        const pageJson = (await pageRes.json()) as { access_token?: string };
+        if (pageJson.access_token) {
+          resolvedToken = pageJson.access_token;
+        }
+      }
+    } catch {
+      // Keep token as-is if already a Page token or network timeout
+    }
   }
 
   let tokenExpiresAt: Date | null = null;
-  try {
-    const debugUrl = new URL(`https://graph.facebook.com/${version}/debug_token`);
-    debugUrl.searchParams.set('input_token', resolvedToken);
-    debugUrl.searchParams.set('access_token', `${appId}|${appSecret}`);
-    const debugRes = await fetch(debugUrl.toString(), {
-      signal: AbortSignal.timeout(4000),
-    });
-    if (debugRes.ok) {
-      const debugJson = (await debugRes.json()) as {
-        data?: { expires_at?: number; is_valid?: boolean };
-      };
-      const expiresAt = debugJson.data?.expires_at;
-      if (typeof expiresAt === 'number' && expiresAt > 0) {
-        tokenExpiresAt = new Date(expiresAt * 1000);
+  if (appId && appSecret) {
+    try {
+      const debugUrl = new URL(`https://graph.facebook.com/${version}/debug_token`);
+      debugUrl.searchParams.set('input_token', resolvedToken);
+      debugUrl.searchParams.set('access_token', `${appId}|${appSecret}`);
+      const debugRes = await fetch(debugUrl.toString(), {
+        signal: AbortSignal.timeout(4000),
+      });
+      if (debugRes.ok) {
+        const debugJson = (await debugRes.json()) as {
+          data?: { expires_at?: number; is_valid?: boolean };
+        };
+        const expiresAt = debugJson.data?.expires_at;
+        if (typeof expiresAt === 'number' && expiresAt > 0) {
+          tokenExpiresAt = new Date(expiresAt * 1000);
+        }
       }
+    } catch {
+      // Non-fatal metadata lookup
     }
-  } catch {
-    // Non-fatal metadata lookup
   }
 
   return { accessToken: resolvedToken, tokenExpiresAt };
@@ -294,12 +298,26 @@ export async function updateChannel(params: {
     throw new AppError('Invalid channel ID', 400, 'VALIDATION_ERROR');
   }
 
+  const existing = await SocialChannel.findOne({
+    _id: params.channelId,
+    tenantId: params.tenantId,
+  });
+  if (!existing) {
+    throw new AppError('SocialChannel not found', 404, 'NOT_FOUND');
+  }
+
   const setFields: Record<string, unknown> = {};
   if (typeof params.patch.displayName === 'string' && params.patch.displayName.trim()) {
     setFields.displayName = params.patch.displayName.trim();
   }
   if (typeof params.patch.accessToken === 'string' && params.patch.accessToken.trim()) {
-    setFields.encryptedAccessToken = encryptSecret(params.patch.accessToken.trim());
+    const tokenInfo = await resolveMetaChannelTokenDetails(
+      existing.platform,
+      existing.externalAccountId,
+      params.patch.accessToken.trim(),
+    );
+    setFields.encryptedAccessToken = encryptSecret(tokenInfo.accessToken);
+    setFields.tokenExpiresAt = tokenInfo.tokenExpiresAt;
     setFields.status = 'connected';
   }
   if (typeof params.patch.refreshToken === 'string' && params.patch.refreshToken.trim()) {
