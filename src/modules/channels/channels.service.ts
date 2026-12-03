@@ -26,6 +26,7 @@ export interface ConnectChannelInput {
 }
 
 export interface UpdateChannelInput {
+  workspaceId?: string;
   displayName?: string;
   accessToken?: string;
   refreshToken?: string;
@@ -307,6 +308,20 @@ export async function updateChannel(params: {
   }
 
   const setFields: Record<string, unknown> = {};
+  if (typeof params.patch.workspaceId === 'string' && params.patch.workspaceId.trim()) {
+    const targetWsId = params.patch.workspaceId.trim();
+    if (!mongoose.Types.ObjectId.isValid(targetWsId)) {
+      throw new AppError('Invalid target workspaceId', 400, 'VALIDATION_ERROR');
+    }
+    const targetWs = await WorkspaceConfig.findOne({
+      _id: targetWsId,
+      tenantId: params.tenantId,
+    });
+    if (!targetWs) {
+      throw new AppError('Target workspace not found', 404, 'NOT_FOUND');
+    }
+    setFields.workspaceId = targetWsId;
+  }
   if (typeof params.patch.displayName === 'string' && params.patch.displayName.trim()) {
     setFields.displayName = params.patch.displayName.trim();
   }

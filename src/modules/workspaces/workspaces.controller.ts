@@ -1,13 +1,16 @@
 import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import {
+  clearWorkspaceBrandVoice,
   createWorkspace,
   deleteWorkspace,
   listTenantWorkspaces,
   resolveTenantWorkspace,
   updateWorkspace,
+  uploadWorkspaceBrandVoice,
   upsertLegacyWorkspace,
   WorkspaceInputBody,
+  WorkspaceVoiceUploadBody,
 } from './workspaces.service.js';
 import { serializeWorkspace, serializeWorkspaces } from './workspaces.view.js';
 
@@ -77,5 +80,30 @@ export async function saveLegacyWorkspaceHandler(req: Request, res: Response): P
     sendApiSuccess(req, res, { workspace: serializeWorkspace(updated) });
   } catch (err) {
     sendControllerError(res, err, 'Failed to save workspace config');
+  }
+}
+
+export async function uploadWorkspaceVoiceHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const updated = await uploadWorkspaceBrandVoice(
+      req.tenant!.id,
+      String(req.params.id || ''),
+      req.body as WorkspaceVoiceUploadBody,
+    );
+    sendApiSuccess(req, res, { workspace: serializeWorkspace(updated) });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to train workspace brand voice');
+  }
+}
+
+export async function clearWorkspaceVoiceHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const updated = await clearWorkspaceBrandVoice(
+      req.tenant!.id,
+      String(req.params.id || ''),
+    );
+    sendApiSuccess(req, res, { workspace: serializeWorkspace(updated) });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to clear workspace brand voice');
   }
 }

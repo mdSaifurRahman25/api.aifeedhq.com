@@ -3,12 +3,14 @@ import { requireTenantRole } from '../../middleware/rbac.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
+  clearWorkspaceVoiceHandler,
   createWorkspaceHandler,
   deleteWorkspaceHandler,
   getLegacyWorkspaceHandler,
   listWorkspacesHandler,
   saveLegacyWorkspaceHandler,
   updateWorkspaceHandler,
+  uploadWorkspaceVoiceHandler,
 } from './workspaces.controller.js';
 
 export const workspacesRouter = Router();
@@ -20,6 +22,16 @@ legacyWorkspaceRouter.use(requireAuth, requireTenantContext);
 workspacesRouter.get('/', listWorkspacesHandler);
 workspacesRouter.post('/', requireTenantRole(['TENANT_ADMIN']), createWorkspaceHandler);
 workspacesRouter.put('/:id', requireTenantRole(['TENANT_ADMIN']), updateWorkspaceHandler);
+workspacesRouter.post(
+  '/:id/voice',
+  requireTenantRole(['TENANT_ADMIN']),
+  uploadWorkspaceVoiceHandler,
+);
+workspacesRouter.delete(
+  '/:id/voice',
+  requireTenantRole(['TENANT_ADMIN']),
+  clearWorkspaceVoiceHandler,
+);
 workspacesRouter.delete(
   '/:id',
   requireTenantRole(['TENANT_ADMIN']),

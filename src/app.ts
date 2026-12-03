@@ -48,6 +48,10 @@ export function createApp(): Express {
   // Mount Better Auth handler before express.json() so it can consume raw request streams.
   app.all('/api/auth/*splat', toNodeHandler(auth));
 
+  app.post(
+    ['/api/v1/workspaces/:id/voice', '/api/workspaces/:id/voice'],
+    express.json({ limit: '16mb' }),
+  );
   app.use(
     express.json({
       verify: (req, _res, buf) => {

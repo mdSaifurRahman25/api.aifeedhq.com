@@ -29,7 +29,11 @@ import {
   generatePostPlan,
   getAvailableTextProvider,
 } from './textGenerator.service.js';
-import { getAvailableTtsProvider, synthesizeSpeech } from './tts.service.js';
+import {
+  getAvailableTtsProvider,
+  synthesizeSpeech,
+  TtsOverrideConfig,
+} from './tts.service.js';
 
 export interface GeneratedContentOutput {
   postType: PostType;
@@ -159,6 +163,7 @@ export async function generateContentForPost(params: {
   postType: PostType;
   topic: string;
   brainContent: string;
+  voiceOverride?: TtsOverrideConfig;
 }): Promise<GeneratedContentOutput> {
   const plan = await generatePostPlan({
     brainContent: params.brainContent,
@@ -255,7 +260,7 @@ export async function generateContentForPost(params: {
       const voiceText = plan.voiceoverScript?.trim();
       if (voiceText) {
         const audioPath = path.join(tempDir, 'story-voice.mp3');
-        await synthesizeSpeech(voiceText, audioPath);
+        await synthesizeSpeech(voiceText, audioPath, params.voiceOverride);
         const filename = `story-${jobId}.mp4`;
         const outputPath = path.join(UPLOADS_STORIES_DIR, filename);
         await renderStoryMedia({ imagePath: rawImgPath, audioPath, outputPath });
@@ -329,7 +334,7 @@ export async function generateContentForPost(params: {
         plan.caption;
 
       const audioPath = path.join(tempDir, 'reel-voice.mp3');
-      await synthesizeSpeech(narration, audioPath);
+      await synthesizeSpeech(narration, audioPath, params.voiceOverride);
 
       const filename = `reel-${jobId}.mp4`;
       const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
@@ -393,7 +398,7 @@ export async function generateContentForPost(params: {
       plan.caption;
 
     const audioPath = path.join(tempDir, 'long-voice.mp3');
-    await synthesizeSpeech(narration, audioPath);
+    await synthesizeSpeech(narration, audioPath, params.voiceOverride);
 
     const filename = `video-${jobId}.mp4`;
     const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
