@@ -10,7 +10,6 @@ export type SubscriptionStatus =
   | 'cancelled';
 export type BillingProvider = 'none' | 'eps' | 'stripe' | 'promo';
 export type PaymentProvider = 'eps' | 'stripe';
-export type PurchaseType = 'subscription' | 'topup';
 export type PaymentTxStatus =
   | 'initiated'
   | 'validating'
@@ -154,13 +153,9 @@ export const UsageLedger: Model<IUsageLedger> =
 export interface IPaymentTransaction extends Document {
   tenantId: string;
   provider: PaymentProvider;
-  purchaseType: PurchaseType;
   merchantTransactionId: string;
   providerTransactionId: string;
   planCode: PlanCode;
-  topupPackCode: string;
-  topupPostCredits: number;
-  topupReplyCredits: number;
   amount: number;
   currency: 'BDT' | 'USD';
   status: PaymentTxStatus;
@@ -178,23 +173,13 @@ const paymentTransactionSchema = new Schema<IPaymentTransaction>(
       required: true,
       enum: ['eps', 'stripe'],
     },
-    purchaseType: {
-      type: String,
-      required: true,
-      enum: ['subscription', 'topup'],
-      default: 'subscription',
-    },
     merchantTransactionId: { type: String, required: true, unique: true },
     providerTransactionId: { type: String, default: '' },
     planCode: {
       type: String,
       required: true,
       enum: ['free', 'starter', 'growth', 'agency'],
-      default: 'free',
     },
-    topupPackCode: { type: String, default: '' },
-    topupPostCredits: { type: Number, default: 0, min: 0 },
-    topupReplyCredits: { type: Number, default: 0, min: 0 },
     amount: { type: Number, required: true, min: 0 },
     currency: { type: String, required: true, enum: ['BDT', 'USD'] },
     status: {

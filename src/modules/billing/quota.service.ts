@@ -85,55 +85,6 @@ export const DEFAULT_PLANS: DefaultPlanSeed[] = [
   },
 ];
 
-export interface TopupPackSeed {
-  code: string;
-  name: string;
-  description: string;
-  postCredits: number;
-  replyCredits: number;
-  priceBdt: number;
-  priceUsd: number;
-  isActive: boolean;
-}
-
-export const DEFAULT_TOPUP_PACKS: TopupPackSeed[] = [
-  {
-    code: 'topup_50',
-    name: 'Starter Boost',
-    description: 'Instant +50 AI Posts & +150 Auto-Replies added to this month.',
-    postCredits: 50,
-    replyCredits: 150,
-    priceBdt: 490,
-    priceUsd: 5,
-    isActive: true,
-  },
-  {
-    code: 'topup_150',
-    name: 'Creator Boost',
-    description: 'Instant +150 AI Posts & +500 Auto-Replies added to this month.',
-    postCredits: 150,
-    replyCredits: 500,
-    priceBdt: 1290,
-    priceUsd: 13,
-    isActive: true,
-  },
-  {
-    code: 'topup_500',
-    name: 'Studio Boost',
-    description: 'High-volume +500 AI Posts & +2,000 Auto-Replies for busy campaigns.',
-    postCredits: 500,
-    replyCredits: 2000,
-    priceBdt: 3490,
-    priceUsd: 35,
-    isActive: true,
-  },
-];
-
-export function findTopupPack(code: string): TopupPackSeed | undefined {
-  const clean = code.trim();
-  return DEFAULT_TOPUP_PACKS.find((p) => p.code === clean && p.isActive);
-}
-
 let plansSeeded = false;
 
 /**

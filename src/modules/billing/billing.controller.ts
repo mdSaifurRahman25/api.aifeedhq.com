@@ -1,6 +1,6 @@
 import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
-import { PaymentProvider, PlanCode, PurchaseType } from './billing.model.js';
+import { PaymentProvider, PlanCode } from './billing.model.js';
 import {
   buildBillingRedirectUrl,
   createBillingPortalUrl,
@@ -38,17 +38,14 @@ export async function createCheckoutHandler(
 ): Promise<void> {
   try {
     const body = (req.body || {}) as {
-      purchaseType?: PurchaseType;
       planCode?: PlanCode;
-      packCode?: string;
       provider?: PaymentProvider;
       currency?: 'BDT' | 'USD';
     };
 
-    const isTopup = body.purchaseType === 'topup' || Boolean(body.packCode);
-    if (!body.provider || (!isTopup && !body.planCode) || (isTopup && !body.packCode)) {
+    if (!body.planCode || !body.provider) {
       throw new AppError(
-        'Provide provider ("eps" or "stripe") along with planCode or top-up packCode',
+        'planCode and provider ("eps" or "stripe") are required',
         400,
         'VALIDATION_ERROR',
       );
@@ -66,9 +63,7 @@ export async function createCheckoutHandler(
       tenantId: req.tenant!.id,
       userEmail: req.auth!.user.email,
       userName: req.auth!.user.name,
-      purchaseType: isTopup ? 'topup' : 'subscription',
       planCode: body.planCode,
-      packCode: body.packCode,
       provider: body.provider,
       currency: body.currency,
     });
