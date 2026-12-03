@@ -1,10 +1,15 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import mongoose from 'mongoose';
 import { encryptSecret } from '../../core/crypto.js';
 import { AppError } from '../../core/errors.js';
+import { uploadMediaToObjectStorage } from '../../core/storage.js';
 import { isValidIanaTimeZone } from '../../core/timezone.js';
 import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
 import { syncLegacyFacebookChannelFromWorkspace } from '../channels/channels.service.js';
+import { cloneVoiceFromAudioBuffer } from '../content/tts.service.js';
 import { UserProfile } from '../profile/profile.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
 
@@ -268,6 +273,221 @@ export async function upsertLegacyWorkspace(
   );
   if (updated) {
     await syncLegacyFacebookChannelFromWorkspace(updated);
+  }
+  return updated;
+}
+
+export interface WorkspaceVoiceUploadBody {
+  audioBase64?: string;
+  fileName?: string;
+  mimeType?: string;
+  voiceName?: string;
+}
+
+const MAX_VOICE_BYTES = 10 * 1024 * 1024;
+const ALLOWED_VOICE_EXT: Record<string, string> = {
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/mp4': '.m4a',
+  'audio/m4a': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/ogg': '.ogg',
+  'audio/webm': '.webm',
+};
+
+function resolveVoiceFileMetadata(fileName?: string, mimeType?: string): {
+  ext: string;
+  contentType: string;
+  cleanFileName: string;
+} {
+  const normalizedMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  const rawExt = path.extname(fileName || '').toLowerCase();
+
+  let ext = ALLOWED_VOICE_EXT[normalizedMime] || '';
+  if (!ext && ['.mp3', '.wav', '.m4a', '.ogg', '.webm'].includes(rawExt)) {
+    ext = rawExt;
+  }
+  if (!ext) {
+    throw new AppError(
+      'Unsupported audio format. Upload MP3, WAV, M4A, OGG, or WEBM (max 10MB).',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const contentType =
+    normalizedMime && normalizedMime.startsWith('audio/')
+      ? normalizedMime
+      : ext === '.wav'
+        ? 'audio/wav'
+        : ext === '.m4a'
+          ? 'audio/mp4'
+          : ext === '.ogg'
+            ? 'audio/ogg'
+            : ext === '.webm'
+              ? 'audio/webm'
+              : 'audio/mpeg';
+
+  return {
+    ext,
+    contentType,
+    cleanFileName: `brand-voice${ext}`,
+  };
+}
+
+async function removeLocalVoiceSampleIfAny(sampleUrl?: string): Promise<void> {
+  if (!sampleUrl) return;
+  const marker = '/uploads/voices/';
+  const idx = sampleUrl.indexOf(marker);
+  if (idx === -1) return;
+  const fileName = path.basename(sampleUrl.slice(idx + marker.length));
+  if (!fileName) return;
+  const localPath = path.resolve(process.cwd(), 'uploads', 'voices', fileName);
+  await fs.rm(localPath, { force: true }).catch(() => {});
+}
+
+export async function uploadWorkspaceBrandVoice(
+  tenantId: string,
+  id: string,
+  body: WorkspaceVoiceUploadBody,
+): Promise<IWorkspaceConfig> {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
+  }
+
+  const workspace = await WorkspaceConfig.findOne({ _id: id, tenantId });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  const rawPayload = (body.audioBase64 || '').trim();
+  if (!rawPayload) {
+    throw new AppError('Audio sample payload is required', 400, 'VALIDATION_ERROR');
+  }
+
+  const dataUrlMatch = /^data:([^;]+);base64,(.*)$/is.exec(rawPayload);
+  const detectedMime = dataUrlMatch ? dataUrlMatch[1] : body.mimeType;
+  const base64Body = (dataUrlMatch ? dataUrlMatch[2] : rawPayload).replace(/\s+/g, '');
+
+  const { ext, contentType, cleanFileName } = resolveVoiceFileMetadata(
+    body.fileName,
+    detectedMime,
+  );
+
+  const audioBuffer = Buffer.from(base64Body, 'base64');
+  if (audioBuffer.byteLength < 1024) {
+    throw new AppError('Audio sample is too short or empty.', 400, 'VALIDATION_ERROR');
+  }
+  if (audioBuffer.byteLength > MAX_VOICE_BYTES) {
+    throw new AppError('Audio sample must be 10MB or smaller.', 400, 'VALIDATION_ERROR');
+  }
+
+  const uploadsDir = path.resolve(process.cwd(), 'uploads', 'voices');
+  await fs.mkdir(uploadsDir, { recursive: true });
+  const storageFileName = `${id}-${crypto.randomUUID().slice(0, 8)}${ext}`;
+  const localPath = path.join(uploadsDir, storageFileName);
+  await fs.writeFile(localPath, audioBuffer);
+
+  const stored = await uploadMediaToObjectStorage({
+    filePath: localPath,
+    buffer: audioBuffer,
+    key: `voices/${storageFileName}`,
+    contentType,
+    cleanupLocal: false,
+  });
+
+  await removeLocalVoiceSampleIfAny(workspace.voiceSampleUrl);
+
+  const displayVoiceName =
+    (body.voiceName || '').trim().slice(0, 80) || `${workspace.name} Voice`;
+
+  try {
+    const cloned = await cloneVoiceFromAudioBuffer({
+      title: displayVoiceName,
+      audioBuffer,
+      fileName: cleanFileName,
+      mimeType: contentType,
+    });
+
+    const updated = await WorkspaceConfig.findOneAndUpdate(
+      { _id: id, tenantId },
+      {
+        $set: {
+          voiceName: displayVoiceName,
+          voiceStatus: 'ready',
+          voiceError: '',
+          voiceSampleUrl: stored.url,
+          voiceFishAudioId: cloned.provider === 'fish-audio' ? cloned.voiceId : '',
+          voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
+        },
+      },
+      { returnDocument: 'after' },
+    );
+    if (!updated) {
+      throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+    }
+    return updated;
+  } catch (err) {
+    const errMessage =
+      err instanceof AppError
+        ? err.message
+        : 'Voice training failed. Please check the audio quality and try again.';
+
+    await WorkspaceConfig.findOneAndUpdate(
+      { _id: id, tenantId },
+      {
+        $set: {
+          voiceName: displayVoiceName,
+          voiceStatus: 'failed',
+          voiceError: errMessage,
+          voiceSampleUrl: stored.url,
+          voiceFishAudioId: '',
+          voiceElevenLabsId: '',
+        },
+      },
+    );
+
+    if (err instanceof AppError) {
+      throw err;
+    }
+    throw new AppError(errMessage, 502, 'UPSTREAM_PROVIDER_ERROR');
+  }
+}
+
+export async function clearWorkspaceBrandVoice(
+  tenantId: string,
+  id: string,
+): Promise<IWorkspaceConfig> {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
+  }
+
+  const existing = await WorkspaceConfig.findOne({ _id: id, tenantId });
+  if (!existing) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  await removeLocalVoiceSampleIfAny(existing.voiceSampleUrl);
+
+  const updated = await WorkspaceConfig.findOneAndUpdate(
+    { _id: id, tenantId },
+    {
+      $set: {
+        voiceName: '',
+        voiceStatus: 'none',
+        voiceError: '',
+        voiceSampleUrl: '',
+        voiceFishAudioId: '',
+        voiceElevenLabsId: '',
+      },
+    },
+    { returnDocument: 'after' },
+  );
+  if (!updated) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
   return updated;
 }

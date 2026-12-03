@@ -1,5 +1,7 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
 
+export type WorkspaceVoiceStatus = 'none' | 'ready' | 'failed';
+
 export interface IWorkspaceConfig extends Document {
   tenantId: string;
   userId: string;
@@ -13,6 +15,12 @@ export interface IWorkspaceConfig extends Document {
   autoPostEnabled: boolean;
   autoCommentReplyEnabled: boolean;
   autoInboxReplyEnabled: boolean;
+  voiceName: string;
+  voiceStatus: WorkspaceVoiceStatus;
+  voiceError: string;
+  voiceSampleUrl: string;
+  voiceFishAudioId: string;
+  voiceElevenLabsId: string;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -31,6 +39,16 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     autoPostEnabled: { type: Boolean, default: false },
     autoCommentReplyEnabled: { type: Boolean, default: false },
     autoInboxReplyEnabled: { type: Boolean, default: false },
+    voiceName: { type: String, default: '', trim: true },
+    voiceStatus: {
+      type: String,
+      enum: ['none', 'ready', 'failed'],
+      default: 'none',
+    },
+    voiceError: { type: String, default: '', trim: true },
+    voiceSampleUrl: { type: String, default: '', trim: true },
+    voiceFishAudioId: { type: String, default: '', trim: true },
+    voiceElevenLabsId: { type: String, default: '', trim: true },
   },
   {
     timestamps: true,

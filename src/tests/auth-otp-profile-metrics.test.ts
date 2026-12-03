@@ -48,6 +48,7 @@ import {
 } from '../modules/content/ffmpeg.service.js';
 import {
   resolveEdgeVoiceForText,
+  resolveWorkspaceVoiceOverride,
   synthesizeSpeech,
 } from '../modules/content/tts.service.js';
 import {
@@ -929,5 +930,255 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
   } finally {
     await PlatformSettings.deleteMany({});
     invalidateAiPlatformSettingsCache();
+  }
+});
+
+test('Workspace isolation, channel move/reassign, and white-label brand voice cloning', async () => {
+  const email = `${runTag}-ws-voice@example.com`;
+  const password = 'StrongPassword#2026!';
+  const signUp = await apiRequest<{ user?: { id: string } }>('/api/auth/sign-up/email', {
+    method: 'POST',
+    body: { email, password, name: 'Workspace Voice Admin' },
+  });
+  assert.equal(signUp.status, 200, signUp.rawText);
+  const userId = signUp.json.user?.id || '';
+  assert.ok(userId);
+  createdUserIds.push(userId);
+
+  const cookie = cookieFromSetCookies(signUp.setCookies);
+  const me = await apiRequest<{
+    ok: boolean;
+    data: { tenants: Array<{ id: string }> };
+  }>('/api/v1/me', { cookie });
+  assert.equal(me.status, 200);
+  const tenantId = me.json.data.tenants[0].id;
+  createdTenantIds.push(tenantId);
+
+  // Upgrade test tenant subscription to active starter plan (max 3 workspaces)
+  await Subscription.findOneAndUpdate(
+    { tenantId },
+    {
+      $set: {
+        planCode: 'starter',
+        status: 'active',
+        currentPeriodStart: new Date(),
+        currentPeriodEnd: new Date(Date.now() + 30 * 86_400_000),
+      },
+    },
+    { upsert: true },
+  );
+
+  // Create Workspace A & Workspace B cleanly isolated
+  const wsARes = await apiRequest<{ ok: boolean; data: { workspace: { id: string; name: string } } }>(
+    '/api/v1/workspaces',
+    {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        name: 'The Wealth Blueprint',
+        googleSheetId: 'sheet-wealth-1',
+        googleDocBrainId: 'doc-wealth-1',
+      },
+    },
+  );
+  assert.equal(wsARes.status, 201, wsARes.rawText);
+  const wsAId = wsARes.json.data.workspace.id;
+
+  const wsBRes = await apiRequest<{ ok: boolean; data: { workspace: { id: string; name: string } } }>(
+    '/api/v1/workspaces',
+    {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        name: 'Surf Thinker',
+        googleSheetId: 'sheet-surf-2',
+        googleDocBrainId: 'doc-surf-2',
+      },
+    },
+  );
+  assert.equal(wsBRes.status, 201, wsBRes.rawText);
+  const wsBId = wsBRes.json.data.workspace.id;
+
+  // Connect Facebook channel to Workspace A
+  const connectRes = await apiRequest<{
+    ok: boolean;
+    data: { channel: { id: string; workspaceId: string } };
+  }>('/api/v1/channels/connect/facebook', {
+    method: 'POST',
+    cookie,
+    tenantId,
+    body: {
+      workspaceId: wsAId,
+      externalAccountId: `fb-page-${runTag}`,
+      displayName: 'Wealth Blueprint FB',
+      accessToken: 'meta-token-wealth-123',
+      autoPostEnabled: true,
+    },
+  });
+  assert.equal(connectRes.status, 201, connectRes.rawText);
+  const channelId = connectRes.json.data.channel.id;
+  assert.equal(connectRes.json.data.channel.workspaceId, wsAId);
+
+  // Move / Reassign channel from Workspace A -> Workspace B via PATCH
+  const moveRes = await apiRequest<{
+    ok: boolean;
+    data: { channel: { id: string; workspaceId: string } };
+  }>(`/api/v1/channels/${encodeURIComponent(channelId)}`, {
+    method: 'PATCH',
+    cookie,
+    tenantId,
+    body: { workspaceId: wsBId },
+  });
+  assert.equal(moveRes.status, 200, moveRes.rawText);
+  assert.equal(moveRes.json.data.channel.workspaceId, wsBId);
+
+  // Verify channel list filters accurately by workspaceId after reassignment
+  const listARes = await apiRequest<{
+    ok: boolean;
+    data: { channels: Array<{ id: string }> };
+  }>(`/api/v1/channels?workspaceId=${encodeURIComponent(wsAId)}`, { cookie, tenantId });
+  const listBRes = await apiRequest<{
+    ok: boolean;
+    data: { channels: Array<{ id: string }> };
+  }>(`/api/v1/channels?workspaceId=${encodeURIComponent(wsBId)}`, { cookie, tenantId });
+  assert.equal(listARes.json.data.channels.length, 0);
+  assert.equal(listBRes.json.data.channels.some((c) => c.id === channelId), true);
+
+  // Verify white-label Brand Voice upload (cloned onto active Fish Audio backend) & lazy ElevenLabs switch
+  const prevFetch = globalThis.fetch;
+  const prevFishKey = process.env.FISH_AUDIO_API_KEY;
+  const prevElKey = process.env.ELEVENLABS_API_KEY;
+  let uploadedFilePath = '';
+
+  try {
+    process.env.FISH_AUDIO_API_KEY = 'fish-mock-key';
+    process.env.ELEVENLABS_API_KEY = 'el-mock-key';
+    await PlatformSettings.findOneAndUpdate(
+      { key: 'ai_models' },
+      { $set: { ttsProvider: 'fish-audio' } },
+      { upsert: true },
+    );
+    invalidateAiPlatformSettingsCache();
+
+    let fishCloneCalled = false;
+    let elCloneCalled = false;
+
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr === 'https://api.fish.audio/model') {
+        fishCloneCalled = true;
+        assert.ok(init?.body instanceof FormData, 'Fish Audio clone must send FormData');
+        return new Response(JSON.stringify({ _id: 'fish-ws-clone-101' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr === 'https://api.elevenlabs.io/v1/voices/add') {
+        elCloneCalled = true;
+        assert.ok(init?.body instanceof FormData, 'ElevenLabs clone must send FormData');
+        return new Response(JSON.stringify({ voice_id: 'el-ws-clone-202' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return prevFetch(input, init);
+    }) as typeof fetch;
+
+    const dummyMp3Base64 = Buffer.alloc(2048, 0xaa).toString('base64');
+    const uploadVoiceRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        workspace: {
+          hasCustomVoice: boolean;
+          voiceName: string;
+          voiceStatus: string;
+          voiceSampleUrl: string;
+          voiceFishAudioId?: string;
+          voiceElevenLabsId?: string;
+        };
+      };
+    }>(`/api/v1/workspaces/${encodeURIComponent(wsAId)}/voice`, {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        voiceName: 'Founder Voice Alpha',
+        fileName: 'founder.mp3',
+        mimeType: 'audio/mpeg',
+        audioBase64: `data:audio/mpeg;base64,${dummyMp3Base64}`,
+      },
+    });
+    assert.equal(uploadVoiceRes.status, 200, uploadVoiceRes.rawText);
+    assert.equal(fishCloneCalled, true);
+
+    const wsVoiceView = uploadVoiceRes.json.data.workspace;
+    assert.equal(wsVoiceView.hasCustomVoice, true);
+    assert.equal(wsVoiceView.voiceStatus, 'ready');
+    assert.equal(wsVoiceView.voiceName, 'Founder Voice Alpha');
+    assert.ok(wsVoiceView.voiceSampleUrl.includes('/uploads/voices/'));
+
+    // White-label privacy assertion: third-party vendor IDs & names must NEVER appear in API JSON
+    assert.equal(wsVoiceView.voiceFishAudioId, undefined);
+    assert.equal(wsVoiceView.voiceElevenLabsId, undefined);
+    assert.equal(/fish|elevenlabs/i.test(uploadVoiceRes.rawText), false);
+
+    // Track local uploaded sample file for cleanup
+    const markerIdx = wsVoiceView.voiceSampleUrl.indexOf('/uploads/voices/');
+    if (markerIdx !== -1) {
+      const fname = path.basename(
+        wsVoiceView.voiceSampleUrl.slice(markerIdx + '/uploads/voices/'.length),
+      );
+      uploadedFilePath = path.resolve(process.cwd(), 'uploads', 'voices', fname);
+    }
+
+    // Verify resolveWorkspaceVoiceOverride picks Fish Audio voice first
+    const wsDocAfterFish = await WorkspaceConfig.findById(wsAId);
+    const fishOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish);
+    assert.deepEqual(fishOverride, {
+      ttsProvider: 'fish-audio',
+      ttsFishAudioVoiceId: 'fish-ws-clone-101',
+    });
+
+    // Now simulate Super Admin switching TTS provider to ElevenLabs; lazy cross-engine sync runs!
+    await PlatformSettings.findOneAndUpdate(
+      { key: 'ai_models' },
+      { $set: { ttsProvider: 'elevenlabs' } },
+      { upsert: true },
+    );
+    invalidateAiPlatformSettingsCache();
+
+    const elOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish);
+    assert.equal(elCloneCalled, true, 'Switching admin provider must lazily clone stored sample');
+    assert.deepEqual(elOverride, {
+      ttsProvider: 'elevenlabs',
+      ttsElevenLabsVoiceId: 'el-ws-clone-202',
+    });
+
+    // Remove brand voice cleanly
+    const delVoiceRes = await apiRequest<{
+      ok: boolean;
+      data: { workspace: { hasCustomVoice: boolean; voiceStatus: string; voiceSampleUrl: string } };
+    }>(`/api/v1/workspaces/${encodeURIComponent(wsAId)}/voice`, {
+      method: 'DELETE',
+      cookie,
+      tenantId,
+    });
+    assert.equal(delVoiceRes.status, 200, delVoiceRes.rawText);
+    assert.equal(delVoiceRes.json.data.workspace.hasCustomVoice, false);
+    assert.equal(delVoiceRes.json.data.workspace.voiceStatus, 'none');
+    assert.equal(delVoiceRes.json.data.workspace.voiceSampleUrl, '');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevFishKey === undefined) delete process.env.FISH_AUDIO_API_KEY;
+    else process.env.FISH_AUDIO_API_KEY = prevFishKey;
+    if (prevElKey === undefined) delete process.env.ELEVENLABS_API_KEY;
+    else process.env.ELEVENLABS_API_KEY = prevElKey;
+    await PlatformSettings.deleteMany({});
+    invalidateAiPlatformSettingsCache();
+    if (uploadedFilePath) {
+      await fs.rm(uploadedFilePath, { force: true }).catch(() => {});
+    }
   }
 });

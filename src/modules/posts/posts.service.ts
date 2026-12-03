@@ -22,6 +22,7 @@ import {
   GeneratedContentOutput,
   generateContentForPost,
 } from '../content/content.service.js';
+import { resolveWorkspaceVoiceOverride } from '../content/tts.service.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
@@ -279,10 +280,12 @@ export async function executeClaimedPostJob(
         process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
         '';
       const brain = await getAiBrain(docId, { tenantId: job.tenantId });
+      const voiceOverride = await resolveWorkspaceVoiceOverride(workspace);
       const generated = await generateContentForPost({
         postType: job.postType,
         topic: job.topic,
         brainContent: brain.content,
+        voiceOverride,
       });
       if (!caption) {
         caption = generated.caption;
@@ -627,10 +630,12 @@ export async function syncWorkspacePosts(
           }
 
           if (!generated) {
+            const voiceOverride = await resolveWorkspaceVoiceOverride(workspace);
             generated = await generateContentForPost({
               postType: row.postType,
               topic: row.postTopic,
               brainContent: brain.content,
+              voiceOverride,
             });
           }
 

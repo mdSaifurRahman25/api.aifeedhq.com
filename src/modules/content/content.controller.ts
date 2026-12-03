@@ -5,6 +5,7 @@ import { releasePostQuota, reservePostQuota } from '../billing/quota.service.js'
 import { SocialChannel } from '../channels/channels.model.js';
 import { GoogleConfigError } from '../google/googleAuth.service.js';
 import { PostType } from '../posts/posts.model.js';
+import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
 import {
   generateContentForPost,
   getMediaCapabilities,
@@ -12,6 +13,7 @@ import {
 } from './content.service.js';
 import { serializeCapabilities, serializeGeneratedContent } from './content.view.js';
 import { AiConfigError } from './textGenerator.service.js';
+import { resolveWorkspaceVoiceOverride } from './tts.service.js';
 
 const VALID_TYPES = new Set<PostType>([
   'Text',
@@ -47,6 +49,7 @@ export async function generateContentHandler(req: Request, res: Response): Promi
       throw new AppError('topic is required', 400, 'VALIDATION_ERROR');
     }
 
+    let resolvedWorkspaceId = body.workspaceId;
     if (body.channelId) {
       const channel = await SocialChannel.findOne({
         _id: body.channelId,
@@ -56,22 +59,28 @@ export async function generateContentHandler(req: Request, res: Response): Promi
         throw new AppError('SocialChannel not found', 404, 'NOT_FOUND');
       }
       assertChannelSupportsPostType(channel.platform, postType);
+      if (!resolvedWorkspaceId && channel.workspaceId) {
+        resolvedWorkspaceId = String(channel.workspaceId);
+      }
     }
 
     // Atomically reserve 1 post quota unit BEFORE running AI/FFmpeg generation
     await reservePostQuota(req.tenant!.id);
 
     try {
+      const workspace = await resolveTenantWorkspace(req.tenant!.id, resolvedWorkspaceId);
       const brainContent = await resolveBrainContentForGeneration({
         tenantId: req.tenant!.id,
-        workspaceId: body.workspaceId,
+        workspaceId: resolvedWorkspaceId,
         brainText: body.brainText,
       });
+      const voiceOverride = await resolveWorkspaceVoiceOverride(workspace);
 
       const result = await generateContentForPost({
         postType,
         topic,
         brainContent,
+        voiceOverride,
       });
 
       sendApiSuccess(req, res, serializeGeneratedContent(result));

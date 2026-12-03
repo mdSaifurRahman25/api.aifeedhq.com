@@ -22,6 +22,11 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
       autoPostEnabled: false,
       autoCommentReplyEnabled: false,
       autoInboxReplyEnabled: false,
+      hasCustomVoice: false,
+      voiceName: '',
+      voiceStatus: 'none' as const,
+      voiceError: '',
+      voiceSampleUrl: '',
     };
   }
 
@@ -45,6 +50,13 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     autoPostEnabled: doc.autoPostEnabled,
     autoCommentReplyEnabled: doc.autoCommentReplyEnabled,
     autoInboxReplyEnabled: doc.autoInboxReplyEnabled,
+    hasCustomVoice: Boolean(
+      doc.voiceFishAudioId || doc.voiceElevenLabsId || doc.voiceSampleUrl,
+    ),
+    voiceName: doc.voiceName || '',
+    voiceStatus: doc.voiceStatus || 'none',
+    voiceError: doc.voiceError || '',
+    voiceSampleUrl: doc.voiceSampleUrl || '',
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };
