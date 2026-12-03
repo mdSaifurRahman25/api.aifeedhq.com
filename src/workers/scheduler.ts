@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import os from 'node:os';
 import cron, { ScheduledTask } from 'node-cron';
+import { runMediaRetentionCleanup } from '../modules/admin/mediaCleanup.service.js';
 import { SocialChannel } from '../modules/channels/channels.model.js';
 import {
   drainDuePostJobs,
@@ -18,6 +19,7 @@ let isSyncRunning = false;
 let isQueueDrainRunning = false;
 let mainCronTask: ScheduledTask | null = null;
 let storyCronTask: ScheduledTask | null = null;
+let cleanupCronTask: ScheduledTask | null = null;
 
 /**
  * Runs scheduled Google Sheet sync across all workspaces with `autoPostEnabled` channels.
@@ -108,14 +110,33 @@ export function startSchedulerCron(options: { force?: boolean } = {}): void {
       void runQueueAndStoryTick();
     });
   }
+  if (!cleanupCronTask) {
+    cleanupCronTask = cron.schedule('0 3 * * *', () => {
+      void runMediaRetentionCleanup({ ignoreAgeLimit: false })
+        .then((res) => {
+          if (res.deletedFilesCount > 0 || res.deletedOrphanFilesCount > 0 || res.deletedTempDirsCount > 0) {
+            console.log(
+              `[worker:${WORKER_INSTANCE_ID}] Media cleanup: purgedPublished=${res.purgedPublishedPosts}, purgedFailed=${res.purgedFailedPosts}, deletedFiles=${res.deletedFilesCount}, orphans=${res.deletedOrphanFilesCount}, tempDirs=${res.deletedTempDirsCount}, freedBytes=${res.freedBytes}`,
+            );
+          }
+        })
+        .catch((err) => {
+          console.error(
+            `[worker] Media retention cleanup failed: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+    });
+  }
   console.log(
-    `[worker:${WORKER_INSTANCE_ID}] Redis-coordinated scheduler active (sync: */10 * * * *, queue+stories: * * * * *)`,
+    `[worker:${WORKER_INSTANCE_ID}] Redis-coordinated scheduler active (sync: */10 * * * *, queue+stories: * * * * *, media-cleanup: 0 3 * * *)`,
   );
 }
 
 export function stopSchedulerCron(): void {
   mainCronTask?.stop();
   storyCronTask?.stop();
+  cleanupCronTask?.stop();
   mainCronTask = null;
   storyCronTask = null;
+  cleanupCronTask = null;
 }

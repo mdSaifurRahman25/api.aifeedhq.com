@@ -101,14 +101,72 @@ export function buildLocalPublicUploadUrl(filePath: string): string {
   return `${baseUrl}/uploads/${relative}`;
 }
 
+const CLEANABLE_UPLOAD_SUBDIRS = new Set(['images', 'videos', 'stories']);
+
+export function getUploadsRootDir(): string {
+  return path.resolve(process.cwd(), 'uploads');
+}
+
 /**
- * Signs an S3-compatible / Cloudflare R2 `PUT` request using AWS Signature Version 4.
+ * Resolves a local file path inside `uploads/{images,videos,stories}` from either `mediaPath`
+ * or `mediaUrl` (`/uploads/...`). Never resolves `uploads/voices` or paths outside `uploads/`.
  */
-export function buildSigV4PutHeaders(params: {
+export function resolveManagedMediaLocalPath(
+  mediaPath?: string,
+  mediaUrl?: string,
+): string | null {
+  const uploadsRoot = getUploadsRootDir();
+  const candidates: string[] = [];
+
+  if (mediaPath?.trim()) {
+    candidates.push(path.resolve(mediaPath.trim()));
+  }
+
+  if (mediaUrl?.trim()) {
+    const rawUrl = mediaUrl.trim();
+    const marker = '/uploads/';
+    const idx = rawUrl.indexOf(marker);
+    if (idx !== -1) {
+      const relPart = rawUrl.slice(idx + marker.length).split('?')[0].split('#')[0];
+      const decodedSegments = relPart
+        .split('/')
+        .filter(Boolean)
+        .map((seg) => {
+          try {
+            return decodeURIComponent(seg);
+          } catch {
+            return seg;
+          }
+        });
+      if (decodedSegments.length >= 2) {
+        candidates.push(path.resolve(uploadsRoot, ...decodedSegments));
+      }
+    }
+  }
+
+  for (const candidate of candidates) {
+    const rel = path.relative(uploadsRoot, candidate);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) {
+      continue;
+    }
+    const [topSubdir] = rel.split(path.sep);
+    if (topSubdir && CLEANABLE_UPLOAD_SUBDIRS.has(topSubdir)) {
+      return candidate;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Signs an S3-compatible / Cloudflare R2 request using AWS Signature Version 4.
+ */
+export function buildSigV4Headers(params: {
+  method: 'PUT' | 'DELETE';
   config: ObjectStorageConfig;
   canonicalUri: string;
   payloadHash: string;
-  contentType: string;
+  contentType?: string;
   host: string;
   now?: Date;
 }): Record<string, string> {
@@ -125,7 +183,7 @@ export function buildSigV4PutHeaders(params: {
   const signedHeaders = 'host;x-amz-content-sha256;x-amz-date';
 
   const canonicalRequest = [
-    'PUT',
+    params.method,
     params.canonicalUri,
     '',
     canonicalHeaders,
@@ -155,10 +213,21 @@ export function buildSigV4PutHeaders(params: {
 
   return {
     Authorization: authorization,
-    'Content-Type': params.contentType,
+    ...(params.contentType ? { 'Content-Type': params.contentType } : {}),
     'x-amz-content-sha256': params.payloadHash,
     'x-amz-date': amzDate,
   };
+}
+
+export function buildSigV4PutHeaders(params: {
+  config: ObjectStorageConfig;
+  canonicalUri: string;
+  payloadHash: string;
+  contentType: string;
+  host: string;
+  now?: Date;
+}): Record<string, string> {
+  return buildSigV4Headers({ ...params, method: 'PUT' });
 }
 
 /**
@@ -241,4 +310,69 @@ export async function uploadMediaToObjectStorage(params: {
     url: `${config.publicBaseUrl}/${encodedKey}`,
     filePath: shouldDeleteLocal ? '' : params.filePath || '',
   };
+}
+
+/**
+ * Hard-deletes a rendered media asset from local `/uploads/{images,videos,stories}`
+ * and/or Cloudflare R2 / S3 object storage without keeping any shadow copy.
+ */
+export async function deleteMediaFromObjectStorage(params: {
+  filePath?: string;
+  mediaUrl?: string;
+}): Promise<{
+  deletedLocal: boolean;
+  deletedRemote: boolean;
+  freedBytes: number;
+}> {
+  let deletedLocal = false;
+  let deletedRemote = false;
+  let freedBytes = 0;
+
+  const localPath = resolveManagedMediaLocalPath(params.filePath, params.mediaUrl);
+  if (localPath) {
+    try {
+      const stat = await fs.stat(localPath);
+      if (stat.isFile()) {
+        freedBytes += stat.size;
+        await fs.rm(localPath, { force: true });
+        deletedLocal = true;
+      }
+    } catch {
+      // Already deleted or not present locally
+    }
+  }
+
+  const config = getObjectStorageConfig();
+  const cleanUrl = params.mediaUrl?.trim() || '';
+  if (config && cleanUrl.startsWith(`${config.publicBaseUrl}/`)) {
+    const rawKey = cleanUrl
+      .slice(`${config.publicBaseUrl}/`.length)
+      .split('?')[0]
+      .split('#')[0];
+    const cleanKey = decodeURIComponent(rawKey).replace(/^\/+/, '');
+    const [topPrefix] = cleanKey.split('/');
+    if (cleanKey && topPrefix && CLEANABLE_UPLOAD_SUBDIRS.has(topPrefix)) {
+      const encodedKey = encodeS3Key(cleanKey);
+      const endpointUrl = new URL(config.endpoint);
+      const basePath = endpointUrl.pathname.replace(/\/+$/, '');
+      const canonicalUri = `${basePath}/${encodeURIComponent(config.bucket)}/${encodedKey}`;
+      const deleteUrl = `${endpointUrl.origin}${canonicalUri}`;
+      const emptyPayloadHash = sha256Hex('');
+
+      const headers = buildSigV4Headers({
+        method: 'DELETE',
+        config,
+        canonicalUri,
+        payloadHash: emptyPayloadHash,
+        host: endpointUrl.host,
+      });
+
+      const res = await fetch(deleteUrl, { method: 'DELETE', headers }).catch(() => null);
+      if (res && (res.ok || res.status === 404)) {
+        deletedRemote = res.status !== 404;
+      }
+    }
+  }
+
+  return { deletedLocal, deletedRemote, freedBytes };
 }

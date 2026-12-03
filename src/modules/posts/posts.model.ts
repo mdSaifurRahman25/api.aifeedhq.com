@@ -41,6 +41,7 @@ export interface IPostLog extends Document {
   usedImageModel: string;
   generationCostUsd: number;
   costIsEstimated: boolean;
+  mediaPurgedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -85,6 +86,7 @@ const postLogSchema = new Schema<IPostLog>(
     usedImageModel: { type: String, default: '' },
     generationCostUsd: { type: Number, default: 0 },
     costIsEstimated: { type: Boolean, default: true },
+    mediaPurgedAt: { type: Date, default: null },
   },
   {
     timestamps: true,

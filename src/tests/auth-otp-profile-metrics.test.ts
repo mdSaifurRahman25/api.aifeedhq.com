@@ -631,6 +631,13 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
   });
   assert.equal(ttsTestForbidden.status, 403);
 
+  const storageForbidden = await apiRequest('/api/v1/admin/storage/clean-now', {
+    method: 'POST',
+    cookie: usCookie,
+    body: {},
+  });
+  assert.equal(storageForbidden.status, 403);
+
   await getDb()
     .collection('user')
     .updateOne({ _id: new ObjectId(usUserId) }, { $set: { platformRole: 'SUPER_ADMIN' } });
@@ -892,6 +899,165 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     });
     assert.equal(resetRes.status, 200, resetRes.rawText);
     assert.equal(resetRes.json.data.settings.source, 'defaults');
+
+    // 8b. Verify Media Storage Retention (30d Published / 7d Failed) & Clean Now hard-delete
+    const uploadsVideosDir = path.resolve(process.cwd(), 'uploads', 'videos');
+    const uploadsVoicesDir = path.resolve(process.cwd(), 'uploads', 'voices');
+    await fs.mkdir(uploadsVideosDir, { recursive: true });
+    await fs.mkdir(uploadsVoicesDir, { recursive: true });
+
+    const oldPubPath = path.join(uploadsVideosDir, `test-pub-old-${runTag}.mp4`);
+    const freshPubPath = path.join(uploadsVideosDir, `test-pub-fresh-${runTag}.mp4`);
+    const oldFailPath = path.join(uploadsVideosDir, `test-fail-old-${runTag}.mp4`);
+    const oldSchedPath = path.join(uploadsVideosDir, `test-sched-old-${runTag}.mp4`);
+    const protectedVoicePath = path.join(uploadsVoicesDir, `test-voice-${runTag}.mp3`);
+
+    await Promise.all([
+      fs.writeFile(oldPubPath, Buffer.alloc(2048, 1)),
+      fs.writeFile(freshPubPath, Buffer.alloc(2048, 2)),
+      fs.writeFile(oldFailPath, Buffer.alloc(2048, 3)),
+      fs.writeFile(oldSchedPath, Buffer.alloc(2048, 4)),
+      fs.writeFile(protectedVoicePath, Buffer.alloc(2048, 5)),
+    ]);
+
+    const dayMs = 24 * 60 * 60 * 1000;
+    const oldPubDate = new Date(Date.now() - 31 * dayMs);
+    const freshPubDate = new Date(Date.now() - 5 * dayMs);
+    const oldFailDate = new Date(Date.now() - 8 * dayMs);
+    const oldSchedDate = new Date(Date.now() - 40 * dayMs);
+
+    try {
+      const createdPosts = await PostLog.collection.insertMany([
+        {
+          userId: usUserId,
+          tenantId: usTenantId,
+          workspaceId: wsCreate.json.data.workspace.id,
+          platform: 'facebook',
+          postId: `purge-pub-old-${runTag}`,
+          postType: 'Reel',
+          topic: 'Old published reel',
+          mediaPath: oldPubPath,
+          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(oldPubPath)}`,
+          status: 'Published',
+          scheduledTime: oldPubDate,
+          createdAt: oldPubDate,
+          updatedAt: oldPubDate,
+        },
+        {
+          userId: usUserId,
+          tenantId: usTenantId,
+          workspaceId: wsCreate.json.data.workspace.id,
+          platform: 'facebook',
+          postId: `purge-pub-fresh-${runTag}`,
+          postType: 'Reel',
+          topic: 'Fresh published reel',
+          mediaPath: freshPubPath,
+          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(freshPubPath)}`,
+          status: 'Published',
+          scheduledTime: freshPubDate,
+          createdAt: freshPubDate,
+          updatedAt: freshPubDate,
+        },
+        {
+          userId: usUserId,
+          tenantId: usTenantId,
+          workspaceId: wsCreate.json.data.workspace.id,
+          platform: 'facebook',
+          postId: `purge-fail-old-${runTag}`,
+          postType: 'Reel',
+          topic: 'Old failed reel',
+          mediaPath: oldFailPath,
+          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(oldFailPath)}`,
+          status: 'Failed',
+          scheduledTime: oldFailDate,
+          createdAt: oldFailDate,
+          updatedAt: oldFailDate,
+        },
+        {
+          userId: usUserId,
+          tenantId: usTenantId,
+          workspaceId: wsCreate.json.data.workspace.id,
+          platform: 'facebook',
+          postId: `purge-sched-old-${runTag}`,
+          postType: 'Reel',
+          topic: 'Scheduled reel must stay protected',
+          mediaPath: oldSchedPath,
+          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(oldSchedPath)}`,
+          status: 'Scheduled',
+          scheduledTime: new Date(Date.now() + 30 * dayMs),
+          createdAt: oldSchedDate,
+          updatedAt: oldSchedDate,
+        },
+      ]);
+      assert.equal(createdPosts.insertedCount, 4);
+
+      const summaryBefore = await apiRequest<{
+        ok: boolean;
+        data: {
+          storage: {
+            policy: { publishedMediaRetentionDays: number; failedMediaRetentionDays: number };
+            posts: { eligiblePublishedCount: number; eligibleFailedCount: number };
+          };
+        };
+      }>('/api/v1/admin/storage/summary', { cookie: usCookie });
+      assert.equal(summaryBefore.status, 200, summaryBefore.rawText);
+      assert.equal(summaryBefore.json.data.storage.policy.publishedMediaRetentionDays, 30);
+      assert.equal(summaryBefore.json.data.storage.policy.failedMediaRetentionDays, 7);
+      assert.ok(summaryBefore.json.data.storage.posts.eligiblePublishedCount >= 1);
+      assert.ok(summaryBefore.json.data.storage.posts.eligibleFailedCount >= 1);
+
+      const cleanPolicyRes = await apiRequest<{
+        ok: boolean;
+        data: {
+          cleanup: {
+            purgedPublishedPosts: number;
+            purgedFailedPosts: number;
+            deletedFilesCount: number;
+            freedBytes: number;
+          };
+        };
+      }>('/api/v1/admin/storage/clean-now', {
+        method: 'POST',
+        cookie: usCookie,
+        body: { ignoreAgeLimit: false, tenantId: usTenantId },
+      });
+      assert.equal(cleanPolicyRes.status, 200, cleanPolicyRes.rawText);
+      assert.equal(cleanPolicyRes.json.data.cleanup.purgedPublishedPosts, 1);
+      assert.equal(cleanPolicyRes.json.data.cleanup.purgedFailedPosts, 1);
+      assert.equal(cleanPolicyRes.json.data.cleanup.deletedFilesCount, 2);
+      assert.ok(cleanPolicyRes.json.data.cleanup.freedBytes >= 4096);
+
+      // Expired files are hard-deleted; fresh Published, Scheduled, and Brand Voice remain intact
+      await assert.rejects(() => fs.stat(oldPubPath));
+      await assert.rejects(() => fs.stat(oldFailPath));
+      await fs.stat(freshPubPath);
+      await fs.stat(oldSchedPath);
+      await fs.stat(protectedVoicePath);
+
+      const purgedOldPubDoc = await PostLog.findOne({ postId: `purge-pub-old-${runTag}` }).lean();
+      assert.equal(purgedOldPubDoc?.mediaPath, '');
+      assert.equal(purgedOldPubDoc?.mediaUrl, '');
+      assert.ok(purgedOldPubDoc?.mediaPurgedAt);
+
+      // Clean Now with ignoreAgeLimit=true also purges fresh Published while protecting Scheduled & Voice
+      const cleanAllRes = await apiRequest<{ ok: boolean }>('/api/v1/admin/storage/clean-now', {
+        method: 'POST',
+        cookie: usCookie,
+        body: { ignoreAgeLimit: true, tenantId: usTenantId },
+      });
+      assert.equal(cleanAllRes.status, 200, cleanAllRes.rawText);
+      await assert.rejects(() => fs.stat(freshPubPath));
+      await fs.stat(oldSchedPath);
+      await fs.stat(protectedVoicePath);
+    } finally {
+      await Promise.all([
+        fs.rm(oldPubPath, { force: true }).catch(() => {}),
+        fs.rm(freshPubPath, { force: true }).catch(() => {}),
+        fs.rm(oldFailPath, { force: true }).catch(() => {}),
+        fs.rm(oldSchedPath, { force: true }).catch(() => {}),
+        fs.rm(protectedVoicePath, { force: true }).catch(() => {}),
+      ]);
+    }
 
     // 9. Verify Mobile Google OAuth deep-link allowlist & single-use exchange
     assert.equal(isAllowedMobileRedirectUri('aifeedhq://auth-callback'), true);

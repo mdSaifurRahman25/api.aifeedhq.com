@@ -18,6 +18,10 @@ import {
   updateUserPlatformRole,
 } from './admin.service.js';
 import {
+  getMediaStorageSummary,
+  runMediaRetentionCleanup,
+} from './mediaCleanup.service.js';
+import {
   getAdminCostSummary,
   getEffectiveAiPlatformSettings,
   UpdateAiSettingsInput,
@@ -228,5 +232,40 @@ export async function testTtsVoiceHandler(
     sendControllerError(res, err, 'Failed to synthesize voice preview');
   } finally {
     await fs.rm(tempPath, { force: true }).catch(() => undefined);
+  }
+}
+
+export async function getStorageSummaryHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const summary = await getMediaStorageSummary();
+    sendApiSuccess(req, res, { storage: summary });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to inspect media storage summary');
+  }
+}
+
+export async function runStorageCleanNowHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as { ignoreAgeLimit?: boolean; tenantId?: string };
+    const result = await runMediaRetentionCleanup({
+      ignoreAgeLimit: Boolean(body.ignoreAgeLimit),
+      ...(typeof body.tenantId === 'string' && body.tenantId.trim()
+        ? { tenantId: body.tenantId.trim() }
+        : {}),
+      actorUserId: req.auth!.user.id,
+      actorRole: req.auth!.user.platformRole,
+      ip: req.ip,
+      throwOnLockConflict: true,
+    });
+    const summary = await getMediaStorageSummary();
+    sendApiSuccess(req, res, { cleanup: result, storage: summary });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to clean expired media files');
   }
 }

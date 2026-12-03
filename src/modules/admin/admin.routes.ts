@@ -4,12 +4,14 @@ import { requireAuth } from '../../middleware/requireAuth.js';
 import {
   getAdminCostSummaryHandler,
   getAiSettingsHandler,
+  getStorageSummaryHandler,
   getTenantDiagnosticsHandler,
   listAdminTenantsHandler,
   listAuditLogsHandler,
   listPlatformUsersHandler,
   overrideTenantQuotaHandler,
   retryPostJobHandler,
+  runStorageCleanNowHandler,
   testTtsVoiceHandler,
   updateAiSettingsHandler,
   updatePlatformUserRoleHandler,
@@ -71,4 +73,14 @@ adminRouter.post(
   '/tts/test',
   requirePlatformRole(['SUPER_ADMIN']),
   testTtsVoiceHandler,
+);
+adminRouter.get(
+  '/storage/summary',
+  requirePlatformRole(['SUPER_ADMIN']),
+  getStorageSummaryHandler,
+);
+adminRouter.post(
+  '/storage/clean-now',
+  requirePlatformRole(['SUPER_ADMIN']),
+  runStorageCleanNowHandler,
 );

@@ -49,6 +49,8 @@ export interface AiPlatformSettingsView {
   fishAudioApiKeyConfigured: boolean;
   elevenLabsApiKeyConfigured: boolean;
   ttsPresets: TtsVoicePreset[];
+  publishedMediaRetentionDays: number;
+  failedMediaRetentionDays: number;
   updatedAt: string | null;
   updatedByUserId: string;
 }
@@ -238,6 +240,20 @@ function resolveDefaultEdgeVoice(): string {
   return process.env.EDGE_TTS_VOICE?.trim() || 'bn-BD-PradeepNeural';
 }
 
+function clampRetentionDays(raw: unknown, fallback: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(365, Math.max(1, Math.round(num)));
+}
+
+function resolveDefaultPublishedRetentionDays(): number {
+  return clampRetentionDays(process.env.PUBLISHED_MEDIA_RETENTION_DAYS, 30);
+}
+
+function resolveDefaultFailedRetentionDays(): number {
+  return clampRetentionDays(process.env.FAILED_MEDIA_RETENTION_DAYS, 7);
+}
+
 function buildDefaultSettingsView(): AiPlatformSettingsView {
   return {
     source: 'defaults',
@@ -255,6 +271,8 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
     elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
     ttsPresets: [...TTS_VOICE_PRESETS],
+    publishedMediaRetentionDays: resolveDefaultPublishedRetentionDays(),
+    failedMediaRetentionDays: resolveDefaultFailedRetentionDays(),
     updatedAt: null,
     updatedByUserId: '',
   };
@@ -338,6 +356,14 @@ export async function getEffectiveAiPlatformSettings(options?: {
       fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
       elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
       ttsPresets: [...TTS_VOICE_PRESETS],
+      publishedMediaRetentionDays:
+        typeof doc.publishedMediaRetentionDays === 'number'
+          ? clampRetentionDays(doc.publishedMediaRetentionDays, resolveDefaultPublishedRetentionDays())
+          : resolveDefaultPublishedRetentionDays(),
+      failedMediaRetentionDays:
+        typeof doc.failedMediaRetentionDays === 'number'
+          ? clampRetentionDays(doc.failedMediaRetentionDays, resolveDefaultFailedRetentionDays())
+          : resolveDefaultFailedRetentionDays(),
       updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null,
       updatedByUserId: doc.updatedByUserId || '',
     };
@@ -392,6 +418,17 @@ export async function getActiveTtsConfig(): Promise<{
   };
 }
 
+export async function getActiveMediaRetentionPolicy(): Promise<{
+  publishedMediaRetentionDays: number;
+  failedMediaRetentionDays: number;
+}> {
+  const settings = await getEffectiveAiPlatformSettings();
+  return {
+    publishedMediaRetentionDays: settings.publishedMediaRetentionDays,
+    failedMediaRetentionDays: settings.failedMediaRetentionDays,
+  };
+}
+
 export interface UpdateAiSettingsInput {
   resetToDefaults?: boolean;
   imageModels?: Array<{
@@ -415,6 +452,8 @@ export interface UpdateAiSettingsInput {
   ttsFishAudioModel?: string;
   ttsElevenLabsVoiceId?: string;
   ttsElevenLabsModelId?: string;
+  publishedMediaRetentionDays?: number;
+  failedMediaRetentionDays?: number;
 }
 
 function sanitizeImageModels(
@@ -592,6 +631,32 @@ export async function updateAiPlatformSettings(params: {
       ? params.input.ttsElevenLabsModelId.trim().slice(0, 100) || 'eleven_v3'
       : current.ttsElevenLabsModelId;
 
+  let publishedMediaRetentionDays = current.publishedMediaRetentionDays;
+  if (params.input.publishedMediaRetentionDays !== undefined) {
+    const num = Number(params.input.publishedMediaRetentionDays);
+    if (!Number.isFinite(num) || num < 1 || num > 365) {
+      throw new AppError(
+        'publishedMediaRetentionDays must be between 1 and 365 days',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    publishedMediaRetentionDays = Math.round(num);
+  }
+
+  let failedMediaRetentionDays = current.failedMediaRetentionDays;
+  if (params.input.failedMediaRetentionDays !== undefined) {
+    const num = Number(params.input.failedMediaRetentionDays);
+    if (!Number.isFinite(num) || num < 1 || num > 365) {
+      throw new AppError(
+        'failedMediaRetentionDays must be between 1 and 365 days',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    failedMediaRetentionDays = Math.round(num);
+  }
+
   await PlatformSettings.findOneAndUpdate(
     { key: SETTINGS_KEY },
     {
@@ -606,6 +671,8 @@ export async function updateAiPlatformSettings(params: {
         ttsFishAudioModel,
         ttsElevenLabsVoiceId,
         ttsElevenLabsModelId,
+        publishedMediaRetentionDays,
+        failedMediaRetentionDays,
         updatedByUserId: params.actorUserId,
       },
     },

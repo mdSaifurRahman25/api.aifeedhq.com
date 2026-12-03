@@ -29,6 +29,8 @@ export interface IPlatformSettings extends Document {
   ttsFishAudioModel: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
+  publishedMediaRetentionDays: number;
+  failedMediaRetentionDays: number;
   updatedByUserId: string;
   createdAt: Date;
   updatedAt: Date;
@@ -72,6 +74,8 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     ttsFishAudioModel: { type: String, default: 's2.1-pro', trim: true },
     ttsElevenLabsVoiceId: { type: String, default: '', trim: true },
     ttsElevenLabsModelId: { type: String, default: 'eleven_v3', trim: true },
+    publishedMediaRetentionDays: { type: Number, default: 30, min: 1, max: 365 },
+    failedMediaRetentionDays: { type: Number, default: 7, min: 1, max: 365 },
     updatedByUserId: { type: String, default: '' },
   },
   {
