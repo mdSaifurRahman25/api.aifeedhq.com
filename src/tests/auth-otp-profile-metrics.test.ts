@@ -121,6 +121,20 @@ function extractSixDigitOtp(mail: MailPayload): string {
   return match?.[1] || '';
 }
 
+async function restorePlatformSettingsSnapshot(
+  snapshot: object | null,
+): Promise<void> {
+  await PlatformSettings.deleteMany({});
+  if (snapshot) {
+    const restorable = { ...(snapshot as Record<string, unknown>) };
+    delete restorable._id;
+    delete restorable.createdAt;
+    delete restorable.updatedAt;
+    await PlatformSettings.create(restorable);
+  }
+  invalidateAiPlatformSettingsCache();
+}
+
 before(async () => {
   await connectToMongoDB();
   const app = createApp();
@@ -621,6 +635,10 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     .collection('user')
     .updateOne({ _id: new ObjectId(usUserId) }, { $set: { platformRole: 'SUPER_ADMIN' } });
 
+  const previousPlatformSettings = await PlatformSettings.findOne({ key: 'ai_models' }).lean();
+  await PlatformSettings.deleteMany({});
+  invalidateAiPlatformSettingsCache();
+
   try {
     const getDefaults = await apiRequest<{
       ok: boolean;
@@ -780,6 +798,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       process.env.ELEVENLABS_API_KEY = 'el-mock-key';
       let capturedFishModel = '';
       let capturedFishRef = '';
+      let capturedFishBody: Record<string, unknown> = {};
       let capturedElModel = '';
 
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -787,8 +806,9 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         if (urlStr === 'https://api.fish.audio/v1/tts') {
           const headers = new Headers(init?.headers);
           capturedFishModel = headers.get('model') || '';
-          const parsedBody = JSON.parse(String(init?.body || '{}')) as { reference_id?: string };
-          capturedFishRef = parsedBody.reference_id || '';
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+          capturedFishBody = parsedBody;
+          capturedFishRef = typeof parsedBody.reference_id === 'string' ? parsedBody.reference_id : '';
           return new Response(Buffer.from('mock-fish-mp3'), {
             status: 200,
             headers: { 'Content-Type': 'audio/mpeg' },
@@ -820,6 +840,10 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       assert.ok(fishTestRes.json.data.audioDataUrl.startsWith('data:audio/mpeg;base64,'));
       assert.equal(capturedFishModel, 's2.1-pro');
       assert.equal(capturedFishRef, 'fish-clone-bd-99');
+      assert.equal(capturedFishBody.normalize, true);
+      assert.equal(capturedFishBody.temperature, 0.4);
+      assert.equal(capturedFishBody.top_p, 0.7);
+      assert.equal(capturedFishBody.repetition_penalty, 1.1);
 
       const elRes = await synthesizeSpeech(
         'স্বাগতম স্মার্ট ফাইন্যান্সে',
@@ -928,8 +952,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(pollReady.json.data.status, 'ready');
     assert.equal(pollReady.json.data.code, 'ready-code-789');
   } finally {
-    await PlatformSettings.deleteMany({});
-    invalidateAiPlatformSettingsCache();
+    await restorePlatformSettingsSnapshot(previousPlatformSettings);
   }
 });
 
@@ -1051,6 +1074,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
   const prevFishKey = process.env.FISH_AUDIO_API_KEY;
   const prevElKey = process.env.ELEVENLABS_API_KEY;
   let uploadedFilePath = '';
+  const previousPlatformSettingsForVoice = await PlatformSettings.findOne({ key: 'ai_models' }).lean();
 
   try {
     process.env.FISH_AUDIO_API_KEY = 'fish-mock-key';
@@ -1175,8 +1199,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     else process.env.FISH_AUDIO_API_KEY = prevFishKey;
     if (prevElKey === undefined) delete process.env.ELEVENLABS_API_KEY;
     else process.env.ELEVENLABS_API_KEY = prevElKey;
-    await PlatformSettings.deleteMany({});
-    invalidateAiPlatformSettingsCache();
+    await restorePlatformSettingsSnapshot(previousPlatformSettingsForVoice);
     if (uploadedFilePath) {
       await fs.rm(uploadedFilePath, { force: true }).catch(() => {});
     }

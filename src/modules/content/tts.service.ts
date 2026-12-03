@@ -45,6 +45,17 @@ export function resolveEdgeVoiceForText(
   return 'en-US-AriaNeural';
 }
 
+function parseClampedEnvFloat(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number,
+): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
 async function synthesizeWithFishAudio(params: {
   text: string;
   outputPath: string;
@@ -60,6 +71,15 @@ async function synthesizeWithFishAudio(params: {
   const payload: Record<string, unknown> = {
     text: params.text,
     format: 'mp3',
+    normalize: true,
+    temperature: parseClampedEnvFloat(process.env.FISH_AUDIO_TEMPERATURE, 0.4, 0.1, 1.0),
+    top_p: parseClampedEnvFloat(process.env.FISH_AUDIO_TOP_P, 0.7, 0.1, 1.0),
+    repetition_penalty: parseClampedEnvFloat(
+      process.env.FISH_AUDIO_REPETITION_PENALTY,
+      1.1,
+      0.9,
+      2.0,
+    ),
     ...(referenceId ? { reference_id: referenceId } : {}),
   };
 
