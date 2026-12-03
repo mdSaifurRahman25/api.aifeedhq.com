@@ -6,11 +6,14 @@ import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
 import { synthesizeSpeech, TtsOverrideConfig } from '../content/tts.service.js';
+import { PlanCode } from '../billing/billing.model.js';
 import { TenantStatus } from '../tenants/tenants.model.js';
 import {
   getTenantDiagnostics,
+  grantTenantCreditsForAdmin,
   listAuditLogs,
   listPlatformUsers,
+  listRecentCreditGrantsForAdmin,
   listTenantsForAdmin,
   overrideTenantQuotaForAdmin,
   retryFailedPostLog,
@@ -151,6 +154,55 @@ export async function overrideTenantQuotaHandler(
     sendApiSuccess(req, res, { usage });
   } catch (err) {
     sendControllerError(res, err, 'Failed to override organization quota');
+  }
+}
+
+export async function grantTenantCreditsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const paramTenantId =
+      typeof req.params.tenantId === 'string' ? req.params.tenantId.trim() : '';
+    const body = (req.body || {}) as {
+      tenantId?: string;
+      userEmail?: string;
+      addPosts?: number;
+      addReplies?: number;
+      promoPlanCode?: PlanCode;
+      promoDurationDays?: number;
+      note?: string;
+    };
+
+    const result = await grantTenantCreditsForAdmin({
+      tenantId: paramTenantId || body.tenantId,
+      userEmail: body.userEmail,
+      addPosts: body.addPosts,
+      addReplies: body.addReplies,
+      promoPlanCode: body.promoPlanCode,
+      promoDurationDays: body.promoDurationDays,
+      note: body.note,
+      actorUserId: req.auth!.user.id,
+      actorRole: req.auth!.user.platformRole,
+      ip: req.ip,
+    });
+
+    sendApiSuccess(req, res, result);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to grant credits to organization');
+  }
+}
+
+export async function listRecentCreditGrantsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const limit = Number(req.query.limit) || 30;
+    const grants = await listRecentCreditGrantsForAdmin(limit);
+    sendApiSuccess(req, res, { grants });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to load recent credit grants');
   }
 }
 

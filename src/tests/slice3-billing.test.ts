@@ -512,3 +512,153 @@ test('Slice 3: Atomic quota concurrency, RBAC billing guard, EPS & Stripe idempo
   assert.equal(reply31.reserved, true);
   assert.equal(reply31.ledger.repliesUsed, 31);
 });
+
+test('Slice 3: Paid one-time Credit Top-Up Packs credit atomically via EPS & Stripe and survive plan upgrades', async () => {
+  const buyer = await signUpTestUser('topup-buyer');
+  const meRes = await apiRequest<{
+    ok: boolean;
+    data: { tenants: Array<{ id: string }> };
+  }>('/api/v1/me', { cookie: buyer.cookie });
+  assert.equal(meRes.status, 200);
+  const tenantId = meRes.json.data.tenants[0].id;
+  createdTenantIds.push(tenantId);
+
+  // 1. Public plans endpoint exposes topupPacks alongside subscription plans
+  const plansRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      plans: Array<{ code: string }>;
+      topupPacks: Array<{
+        code: string;
+        postCredits: number;
+        replyCredits: number;
+        priceBdt: number;
+        priceUsd: number;
+      }>;
+    };
+  }>('/api/v1/billing/plans');
+  assert.equal(plansRes.status, 200);
+  const pack50 = plansRes.json.data.topupPacks.find((p) => p.code === 'topup_50');
+  assert.ok(pack50);
+  assert.equal(pack50.postCredits, 50);
+  assert.equal(pack50.replyCredits, 150);
+
+  // 2. Initiate EPS top-up checkout (mock EPS endpoints)
+  process.env.EPS_BASE_URL = 'https://mock-eps.local/api';
+  process.env.EPS_USERNAME = 'eps_user';
+  process.env.EPS_PASSWORD = 'eps_password';
+  process.env.EPS_HASH_KEY = 'eps_test_hash_key_secret';
+  process.env.EPS_MERCHANT_ID = 'MERCHANT_TOPUP';
+  process.env.EPS_STORE_ID = 'STORE_TOPUP';
+
+  globalThis.fetch = (async (url: string | URL) => {
+    const target = String(url);
+    if (target.includes('/GetToken')) {
+      return new Response(JSON.stringify({ token: 'eps-mock-jwt' }), { status: 200 });
+    }
+    if (target.includes('/InitializeEPS')) {
+      return new Response(
+        JSON.stringify({
+          TransactionId: 'EPS_TOPUP_INIT_1',
+          RedirectURL: 'https://eps.mock/pay/topup',
+        }),
+        { status: 200 },
+      );
+    }
+    return new Response('not found', { status: 404 });
+  }) as typeof fetch;
+
+  const checkoutRes = await apiRequest<{
+    ok: boolean;
+    data: { checkoutUrl: string; merchantTransactionId: string; amount: number; currency: string };
+  }>('/api/v1/billing/checkout', {
+    method: 'POST',
+    cookie: buyer.cookie,
+    tenantId,
+    body: {
+      purchaseType: 'topup',
+      packCode: 'topup_50',
+      provider: 'eps',
+    },
+  });
+  globalThis.fetch = originalFetch;
+  assert.equal(checkoutRes.status, 201, checkoutRes.rawText);
+  assert.equal(checkoutRes.json.data.amount, pack50.priceBdt);
+  assert.equal(checkoutRes.json.data.currency, 'BDT');
+
+  const topupTxId = checkoutRes.json.data.merchantTransactionId;
+
+  // 3. Idempotent payment crediting adds +50 posts & +150 replies without altering free subscription plan
+  const firstCredit = await creditVerifiedPayment({
+    merchantTransactionId: topupTxId,
+    provider: 'eps',
+    providerTransactionId: 'EPS_TOPUP_OK_1',
+    paidAmount: pack50.priceBdt,
+    paidCurrency: 'BDT',
+    rawMeta: { test: true },
+  });
+  assert.equal(firstCredit.alreadyCredited, false);
+
+  const dupCredit = await creditVerifiedPayment({
+    merchantTransactionId: topupTxId,
+    provider: 'eps',
+    providerTransactionId: 'EPS_TOPUP_OK_1',
+    paidAmount: pack50.priceBdt,
+    paidCurrency: 'BDT',
+    rawMeta: { test: true },
+  });
+  assert.equal(dupCredit.alreadyCredited, true);
+
+  const sumAfterTopup = await apiRequest<{
+    ok: boolean;
+    data: {
+      subscription: { planCode: string; status: string };
+      usage: {
+        postLimit: number;
+        replyLimit: number;
+        bonusPostCredits: number;
+        bonusReplyCredits: number;
+      };
+    };
+  }>('/api/v1/billing/summary', { cookie: buyer.cookie, tenantId });
+  assert.equal(sumAfterTopup.status, 200);
+  assert.equal(sumAfterTopup.json.data.subscription.planCode, 'free');
+  assert.equal(sumAfterTopup.json.data.usage.postLimit, 10 + 50);
+  assert.equal(sumAfterTopup.json.data.usage.replyLimit, 30 + 150);
+  assert.equal(sumAfterTopup.json.data.usage.bonusPostCredits, 50);
+  assert.equal(sumAfterTopup.json.data.usage.bonusReplyCredits, 150);
+
+  // 4. Upgrading to Starter plan afterwards preserves the +50 / +150 bonus credits
+  const upgradeTx = await PaymentTransaction.create({
+    tenantId,
+    provider: 'stripe',
+    purchaseType: 'subscription',
+    merchantTransactionId: `UPG_${runTag}`,
+    providerTransactionId: '',
+    planCode: 'starter',
+    amount: 15,
+    currency: 'USD',
+    status: 'initiated',
+  });
+  await creditVerifiedPayment({
+    merchantTransactionId: upgradeTx.merchantTransactionId,
+    provider: 'stripe',
+    providerTransactionId: `cs_upg_${runTag}`,
+    paidAmount: 15,
+    paidCurrency: 'USD',
+    rawMeta: { test: true },
+  });
+
+  const sumAfterUpgrade = await apiRequest<{
+    ok: boolean;
+    data: {
+      subscription: { planCode: string; status: string };
+      usage: { postLimit: number; replyLimit: number; bonusPostCredits: number };
+    };
+  }>('/api/v1/billing/summary', { cookie: buyer.cookie, tenantId });
+  assert.equal(sumAfterUpgrade.status, 200);
+  assert.equal(sumAfterUpgrade.json.data.subscription.planCode, 'starter');
+  assert.equal(sumAfterUpgrade.json.data.usage.postLimit, 60 + 50);
+  assert.equal(sumAfterUpgrade.json.data.usage.replyLimit, 300 + 150);
+  assert.equal(sumAfterUpgrade.json.data.usage.bonusPostCredits, 50);
+});

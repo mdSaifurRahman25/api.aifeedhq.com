@@ -8,8 +8,9 @@ export type SubscriptionStatus =
   | 'past_due'
   | 'expired'
   | 'cancelled';
-export type BillingProvider = 'none' | 'eps' | 'stripe';
+export type BillingProvider = 'none' | 'eps' | 'stripe' | 'promo';
 export type PaymentProvider = 'eps' | 'stripe';
+export type PurchaseType = 'subscription' | 'topup';
 export type PaymentTxStatus =
   | 'initiated'
   | 'validating'
@@ -95,7 +96,7 @@ const subscriptionSchema = new Schema<ISubscription>(
     provider: {
       type: String,
       required: true,
-      enum: ['none', 'eps', 'stripe'],
+      enum: ['none', 'eps', 'stripe', 'promo'],
       default: 'none',
     },
     stripeCustomerId: { type: String, default: '', index: true },
@@ -121,6 +122,8 @@ export interface IUsageLedger extends Document {
   postsUsed: number;
   replyLimit: number;
   repliesUsed: number;
+  bonusPostCredits: number;
+  bonusReplyCredits: number;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -133,6 +136,8 @@ const usageLedgerSchema = new Schema<IUsageLedger>(
     postsUsed: { type: Number, required: true, default: 0, min: 0 },
     replyLimit: { type: Number, required: true, default: 30, min: 0 },
     repliesUsed: { type: Number, required: true, default: 0, min: 0 },
+    bonusPostCredits: { type: Number, required: true, default: 0, min: 0 },
+    bonusReplyCredits: { type: Number, required: true, default: 0, min: 0 },
   },
   {
     timestamps: true,
@@ -149,9 +154,13 @@ export const UsageLedger: Model<IUsageLedger> =
 export interface IPaymentTransaction extends Document {
   tenantId: string;
   provider: PaymentProvider;
+  purchaseType: PurchaseType;
   merchantTransactionId: string;
   providerTransactionId: string;
   planCode: PlanCode;
+  topupPackCode: string;
+  topupPostCredits: number;
+  topupReplyCredits: number;
   amount: number;
   currency: 'BDT' | 'USD';
   status: PaymentTxStatus;
@@ -169,13 +178,23 @@ const paymentTransactionSchema = new Schema<IPaymentTransaction>(
       required: true,
       enum: ['eps', 'stripe'],
     },
+    purchaseType: {
+      type: String,
+      required: true,
+      enum: ['subscription', 'topup'],
+      default: 'subscription',
+    },
     merchantTransactionId: { type: String, required: true, unique: true },
     providerTransactionId: { type: String, default: '' },
     planCode: {
       type: String,
       required: true,
       enum: ['free', 'starter', 'growth', 'agency'],
+      default: 'free',
     },
+    topupPackCode: { type: String, default: '' },
+    topupPostCredits: { type: Number, default: 0, min: 0 },
+    topupReplyCredits: { type: Number, default: 0, min: 0 },
     amount: { type: Number, required: true, min: 0 },
     currency: { type: String, required: true, enum: ['BDT', 'USD'] },
     status: {

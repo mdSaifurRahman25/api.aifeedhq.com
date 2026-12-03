@@ -1,6 +1,6 @@
 import Stripe from 'stripe';
 import { AppError } from '../../core/errors.js';
-import { PlanCode } from './billing.model.js';
+import { PlanCode, PurchaseType } from './billing.model.js';
 
 let cachedStripeClient: Stripe | null = null;
 let cachedStripeKey = '';
@@ -32,8 +32,10 @@ function resolveEnvStripePriceId(planCode: PlanCode, storedPriceId?: string): st
 export async function createStripeCheckoutSession(params: {
   tenantId: string;
   merchantTransactionId: string;
+  purchaseType?: PurchaseType;
   planCode: PlanCode;
   planName: string;
+  topupPackCode?: string;
   amountUsd: number;
   storedStripePriceId?: string;
   customerEmail?: string;
@@ -42,10 +44,10 @@ export async function createStripeCheckoutSession(params: {
   cancelUrl: string;
 }): Promise<{ checkoutUrl: string; sessionId: string }> {
   const stripe = getStripeClient();
-  const configuredPriceId = resolveEnvStripePriceId(
-    params.planCode,
-    params.storedStripePriceId,
-  );
+  const isTopup = params.purchaseType === 'topup';
+  const configuredPriceId = isTopup
+    ? ''
+    : resolveEnvStripePriceId(params.planCode, params.storedStripePriceId);
 
   const lineItem: Stripe.Checkout.SessionCreateParams.LineItem = configuredPriceId
     ? { price: configuredPriceId, quantity: 1 }
@@ -53,16 +55,26 @@ export async function createStripeCheckoutSession(params: {
         price_data: {
           currency: 'usd',
           unit_amount: Math.round(params.amountUsd * 100),
-          recurring: { interval: 'month' },
+          ...(isTopup ? {} : { recurring: { interval: 'month' } }),
           product_data: {
-            name: `AIFeedHQ ${params.planName} Plan`,
+            name: isTopup
+              ? `AIFeedHQ ${params.planName}`
+              : `AIFeedHQ ${params.planName} Plan`,
           },
         },
         quantity: 1,
       };
 
+  const metadata: Record<string, string> = {
+    tenantId: params.tenantId,
+    merchantTransactionId: params.merchantTransactionId,
+    purchaseType: isTopup ? 'topup' : 'subscription',
+    planCode: params.planCode,
+    ...(params.topupPackCode ? { topupPackCode: params.topupPackCode } : {}),
+  };
+
   const session = await stripe.checkout.sessions.create({
-    mode: 'subscription',
+    mode: isTopup ? 'payment' : 'subscription',
     line_items: [lineItem],
     ...(params.stripeCustomerId
       ? { customer: params.stripeCustomerId }
@@ -70,18 +82,8 @@ export async function createStripeCheckoutSession(params: {
         ? { customer_email: params.customerEmail }
         : {}),
     client_reference_id: params.tenantId,
-    metadata: {
-      tenantId: params.tenantId,
-      merchantTransactionId: params.merchantTransactionId,
-      planCode: params.planCode,
-    },
-    subscription_data: {
-      metadata: {
-        tenantId: params.tenantId,
-        merchantTransactionId: params.merchantTransactionId,
-        planCode: params.planCode,
-      },
-    },
+    metadata,
+    ...(isTopup ? {} : { subscription_data: { metadata } }),
     success_url: params.successUrl,
     cancel_url: params.cancelUrl,
   });

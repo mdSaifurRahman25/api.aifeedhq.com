@@ -6,9 +6,11 @@ import {
   getAiSettingsHandler,
   getStorageSummaryHandler,
   getTenantDiagnosticsHandler,
+  grantTenantCreditsHandler,
   listAdminTenantsHandler,
   listAuditLogsHandler,
   listPlatformUsersHandler,
+  listRecentCreditGrantsHandler,
   overrideTenantQuotaHandler,
   retryPostJobHandler,
   runStorageCleanNowHandler,
@@ -23,10 +25,13 @@ export const adminRouter = Router();
 adminRouter.use(requireAuth);
 adminRouter.use(requirePlatformRole(['PLATFORM_OPERATOR', 'SUPER_ADMIN']));
 
-// Support & Operator read/retry endpoints
+// Support & Operator read/retry & credit grant endpoints
 adminRouter.get('/tenants', listAdminTenantsHandler);
 adminRouter.get('/tenants/:tenantId/diagnostics', getTenantDiagnosticsHandler);
 adminRouter.post('/posts/:postLogId/retry', retryPostJobHandler);
+adminRouter.get('/credits/grants', listRecentCreditGrantsHandler);
+adminRouter.post('/credits/grant', grantTenantCreditsHandler);
+adminRouter.post('/tenants/:tenantId/credits/grant', grantTenantCreditsHandler);
 
 // SUPER_ADMIN-only mutations & audit logs
 adminRouter.patch(

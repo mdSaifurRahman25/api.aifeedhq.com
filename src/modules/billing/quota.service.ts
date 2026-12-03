@@ -85,6 +85,55 @@ export const DEFAULT_PLANS: DefaultPlanSeed[] = [
   },
 ];
 
+export interface TopupPackSeed {
+  code: string;
+  name: string;
+  description: string;
+  postCredits: number;
+  replyCredits: number;
+  priceBdt: number;
+  priceUsd: number;
+  isActive: boolean;
+}
+
+export const DEFAULT_TOPUP_PACKS: TopupPackSeed[] = [
+  {
+    code: 'topup_50',
+    name: 'Starter Boost',
+    description: 'Instant +50 AI Posts & +150 Auto-Replies added to this month.',
+    postCredits: 50,
+    replyCredits: 150,
+    priceBdt: 490,
+    priceUsd: 5,
+    isActive: true,
+  },
+  {
+    code: 'topup_150',
+    name: 'Creator Boost',
+    description: 'Instant +150 AI Posts & +500 Auto-Replies added to this month.',
+    postCredits: 150,
+    replyCredits: 500,
+    priceBdt: 1290,
+    priceUsd: 13,
+    isActive: true,
+  },
+  {
+    code: 'topup_500',
+    name: 'Studio Boost',
+    description: 'High-volume +500 AI Posts & +2,000 Auto-Replies for busy campaigns.',
+    postCredits: 500,
+    replyCredits: 2000,
+    priceBdt: 3490,
+    priceUsd: 35,
+    isActive: true,
+  },
+];
+
+export function findTopupPack(code: string): TopupPackSeed | undefined {
+  const clean = code.trim();
+  return DEFAULT_TOPUP_PACKS.find((p) => p.code === clean && p.isActive);
+}
+
 let plansSeeded = false;
 
 /**
@@ -173,7 +222,7 @@ export async function ensureTenantBillingState(tenantId: string): Promise<{
     { upsert: true, returnDocument: 'after' },
   );
 
-  // Grace-period enforcement for expired paid terms
+  // Grace-period enforcement for expired paid or promo terms
   const nowMs = Date.now();
   if (
     subscription.planCode !== 'free' &&
@@ -181,7 +230,8 @@ export async function ensureTenantBillingState(tenantId: string): Promise<{
     nowMs > subscription.currentPeriodEnd.getTime() + GRACE_PERIOD_MS &&
     (subscription.status === 'past_due' ||
       subscription.status === 'cancelled' ||
-      (subscription.provider === 'eps' && subscription.status === 'active'))
+      ((subscription.provider === 'eps' || subscription.provider === 'promo') &&
+        subscription.status === 'active'))
   ) {
     subscription.planCode = 'free';
     subscription.status = 'expired';
@@ -212,6 +262,8 @@ export async function ensureTenantBillingState(tenantId: string): Promise<{
         postsUsed: 0,
         replyLimit: plan.monthlyReplyLimit,
         repliesUsed: 0,
+        bonusPostCredits: 0,
+        bonusReplyCredits: 0,
       },
     },
     { upsert: true, returnDocument: 'after' },
@@ -447,4 +499,127 @@ export async function overrideTenantQuota(params: {
     throw new AppError('Usage ledger not found', 404, 'NOT_FOUND');
   }
   return updated;
+}
+
+/**
+ * Atomically adds bonus post and/or reply credits onto the tenant's active monthly UsageLedger.
+ * Used by both paid one-time top-up packs and Admin/Maintenance influencer credit grants.
+ */
+export async function addTenantBonusCredits(params: {
+  tenantId: string;
+  addPosts?: number;
+  addReplies?: number;
+}): Promise<IUsageLedger> {
+  const addPosts =
+    typeof params.addPosts === 'number' && Number.isFinite(params.addPosts) && params.addPosts > 0
+      ? Math.floor(params.addPosts)
+      : 0;
+  const addReplies =
+    typeof params.addReplies === 'number' &&
+    Number.isFinite(params.addReplies) &&
+    params.addReplies > 0
+      ? Math.floor(params.addReplies)
+      : 0;
+
+  if (addPosts <= 0 && addReplies <= 0) {
+    throw new AppError(
+      'Provide a positive addPosts and/or addReplies credit amount',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  await ensureTenantBillingState(params.tenantId);
+  const periodKey = getCurrentPeriodKey();
+
+  const updated = await UsageLedger.findOneAndUpdate(
+    { tenantId: params.tenantId, periodKey },
+    {
+      $inc: {
+        postLimit: addPosts,
+        replyLimit: addReplies,
+        bonusPostCredits: addPosts,
+        bonusReplyCredits: addReplies,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+
+  if (!updated) {
+    throw new AppError('Usage ledger not found', 404, 'NOT_FOUND');
+  }
+  return updated;
+}
+
+/**
+ * Grants a promotional plan (e.g. Growth/Agency for influencers) without payment,
+ * preserving any existing bonus credits on the active monthly UsageLedger.
+ */
+export async function grantTenantPromoPlan(params: {
+  tenantId: string;
+  planCode: PlanCode;
+  durationDays?: number;
+}): Promise<{ subscription: ISubscription; ledger: IUsageLedger; plan: IPlan }> {
+  await ensureDefaultPlans();
+  const plan = await Plan.findOne({ code: params.planCode });
+  if (!plan) {
+    throw new AppError(`Plan "${params.planCode}" not found`, 404, 'NOT_FOUND');
+  }
+
+  const days =
+    typeof params.durationDays === 'number' && Number.isFinite(params.durationDays)
+      ? Math.min(Math.max(Math.floor(params.durationDays), 1), 3650)
+      : 30;
+
+  const { ledger: currentLedger } = await ensureTenantBillingState(params.tenantId);
+  const now = new Date();
+  const periodEnd = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
+
+  const subscription = await Subscription.findOneAndUpdate(
+    { tenantId: params.tenantId },
+    {
+      $set: {
+        planCode: plan.code,
+        status: plan.code === 'free' ? 'free' : 'active',
+        provider: plan.code === 'free' ? 'none' : 'promo',
+        currentPeriodStart: now,
+        currentPeriodEnd: periodEnd,
+        cancelAtPeriodEnd: false,
+      },
+    },
+    { upsert: true, returnDocument: 'after' },
+  );
+
+  if (!subscription) {
+    throw new AppError('Subscription record not found', 404, 'NOT_FOUND');
+  }
+
+  const existingBonusPosts = currentLedger.bonusPostCredits || 0;
+  const existingBonusReplies = currentLedger.bonusReplyCredits || 0;
+  const nextPostLimit = Math.max(
+    currentLedger.postLimit,
+    plan.monthlyPostLimit + existingBonusPosts,
+  );
+  const nextReplyLimit = Math.max(
+    currentLedger.replyLimit,
+    plan.monthlyReplyLimit + existingBonusReplies,
+  );
+
+  const periodKey = getCurrentPeriodKey(now);
+  const updatedLedger = await UsageLedger.findOneAndUpdate(
+    { tenantId: params.tenantId, periodKey },
+    {
+      $set: {
+        postLimit: nextPostLimit,
+        replyLimit: nextReplyLimit,
+      },
+    },
+    { returnDocument: 'after' },
+  );
+
+  if (!updatedLedger) {
+    throw new AppError('Usage ledger not found', 404, 'NOT_FOUND');
+  }
+
+  return { subscription, ledger: updatedLedger, plan };
 }

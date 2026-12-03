@@ -5,6 +5,7 @@ import {
   IUsageLedger,
   PaymentProvider,
 } from './billing.model.js';
+import { TopupPackSeed } from './quota.service.js';
 
 export function serializePlan(plan: IPlan) {
   return {
@@ -22,9 +23,18 @@ export function serializePlan(plan: IPlan) {
   };
 }
 
-export function serializePlanList(plans: IPlan[]) {
+export function serializePlanList(plans: IPlan[], topupPacks: TopupPackSeed[] = []) {
   return {
     plans: plans.map(serializePlan),
+    topupPacks: topupPacks.map((pack) => ({
+      code: pack.code,
+      name: pack.name,
+      description: pack.description,
+      postCredits: pack.postCredits,
+      replyCredits: pack.replyCredits,
+      priceBdt: pack.priceBdt,
+      priceUsd: pack.priceUsd,
+    })),
   };
 }
 
@@ -48,9 +58,11 @@ export function serializeUsageLedger(ledger: IUsageLedger) {
     postLimit: ledger.postLimit,
     postsUsed: ledger.postsUsed,
     postsRemaining: Math.max(0, ledger.postLimit - ledger.postsUsed),
+    bonusPostCredits: ledger.bonusPostCredits || 0,
     replyLimit: ledger.replyLimit,
     repliesUsed: ledger.repliesUsed,
     repliesRemaining: Math.max(0, ledger.replyLimit - ledger.repliesUsed),
+    bonusReplyCredits: ledger.bonusReplyCredits || 0,
     updatedAt: ledger.updatedAt,
   };
 }
@@ -60,9 +72,13 @@ export function serializePaymentTransaction(tx: IPaymentTransaction) {
     id: tx._id.toString(),
     tenantId: tx.tenantId,
     provider: tx.provider,
+    purchaseType: tx.purchaseType || 'subscription',
     merchantTransactionId: tx.merchantTransactionId,
     providerTransactionId: tx.providerTransactionId,
     planCode: tx.planCode,
+    topupPackCode: tx.topupPackCode || '',
+    topupPostCredits: tx.topupPostCredits || 0,
+    topupReplyCredits: tx.topupReplyCredits || 0,
     amount: tx.amount,
     currency: tx.currency,
     status: tx.status,

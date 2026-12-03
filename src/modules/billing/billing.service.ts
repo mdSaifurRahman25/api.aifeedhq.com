@@ -8,6 +8,7 @@ import {
   PaymentTransaction,
   Plan,
   PlanCode,
+  PurchaseType,
   Subscription,
   UsageLedger,
 } from './billing.model.js';
@@ -18,8 +19,11 @@ import {
 } from './billing.view.js';
 import { initializeEpsPayment, verifyEpsTransaction } from './eps.service.js';
 import {
+  addTenantBonusCredits,
+  DEFAULT_TOPUP_PACKS,
   ensureDefaultPlans,
   ensureTenantBillingState,
+  findTopupPack,
   getCurrentPeriodKey,
 } from './quota.service.js';
 import {
@@ -43,7 +47,10 @@ function getBackendPublicUrl(): string {
 export async function listPublicPlans() {
   await ensureDefaultPlans();
   const plans = await Plan.find({ isActive: true }).sort({ priceUsd: 1 });
-  return serializePlanList(plans);
+  return serializePlanList(
+    plans,
+    DEFAULT_TOPUP_PACKS.filter((pack) => pack.isActive),
+  );
 }
 
 export async function getBillingSummary(tenantId: string) {
@@ -64,20 +71,13 @@ export async function initiateCheckout(params: {
   tenantId: string;
   userEmail?: string;
   userName?: string;
-  planCode: PlanCode;
+  purchaseType?: PurchaseType;
+  planCode?: PlanCode;
+  packCode?: string;
   provider: PaymentProvider;
   currency?: 'BDT' | 'USD';
 }) {
   await ensureDefaultPlans();
-
-  if (params.planCode === 'free') {
-    throw new AppError('Free plan does not require checkout', 400, 'VALIDATION_ERROR');
-  }
-
-  const plan = await Plan.findOne({ code: params.planCode, isActive: true });
-  if (!plan) {
-    throw new AppError(`Plan "${params.planCode}" not found`, 404, 'NOT_FOUND');
-  }
 
   const tenant = await Tenant.findById(params.tenantId);
   if (!tenant) {
@@ -85,8 +85,48 @@ export async function initiateCheckout(params: {
   }
 
   const { subscription } = await ensureTenantBillingState(params.tenantId);
+  const purchaseType: PurchaseType =
+    params.purchaseType === 'topup' || Boolean(params.packCode) ? 'topup' : 'subscription';
   const currency: 'BDT' | 'USD' = params.provider === 'eps' ? 'BDT' : 'USD';
-  const amount = currency === 'BDT' ? plan.priceBdt : plan.priceUsd;
+
+  let resolvedPlanCode: PlanCode = 'free';
+  let productTitle = '';
+  let amount = 0;
+  let stripePriceId = '';
+  let topupPackCode = '';
+  let topupPostCredits = 0;
+  let topupReplyCredits = 0;
+
+  if (purchaseType === 'topup') {
+    const pack = params.packCode ? findTopupPack(params.packCode) : undefined;
+    if (!pack) {
+      throw new AppError(
+        `Top-up pack "${params.packCode || ''}" not found`,
+        404,
+        'NOT_FOUND',
+      );
+    }
+    resolvedPlanCode = subscription.planCode || 'free';
+    productTitle = `AIFeedHQ ${pack.name} (+${pack.postCredits} Posts, +${pack.replyCredits} Replies)`;
+    amount = currency === 'BDT' ? pack.priceBdt : pack.priceUsd;
+    topupPackCode = pack.code;
+    topupPostCredits = pack.postCredits;
+    topupReplyCredits = pack.replyCredits;
+  } else {
+    if (!params.planCode || params.planCode === 'free') {
+      throw new AppError('Free plan does not require checkout', 400, 'VALIDATION_ERROR');
+    }
+
+    const plan = await Plan.findOne({ code: params.planCode, isActive: true });
+    if (!plan) {
+      throw new AppError(`Plan "${params.planCode}" not found`, 404, 'NOT_FOUND');
+    }
+    resolvedPlanCode = plan.code;
+    productTitle = `AIFeedHQ ${plan.name} (Monthly)`;
+    amount = currency === 'BDT' ? plan.priceBdt : plan.priceUsd;
+    stripePriceId = plan.stripePriceId;
+  }
+
   const merchantTransactionId = `AIF_${Date.now()}_${crypto
     .randomBytes(4)
     .toString('hex')
@@ -95,9 +135,13 @@ export async function initiateCheckout(params: {
   const tx = await PaymentTransaction.create({
     tenantId: params.tenantId,
     provider: params.provider,
+    purchaseType,
     merchantTransactionId,
     providerTransactionId: '',
-    planCode: plan.code,
+    planCode: resolvedPlanCode,
+    topupPackCode,
+    topupPostCredits,
+    topupReplyCredits,
     amount,
     currency,
     status: 'initiated',
@@ -123,7 +167,7 @@ export async function initiateCheckout(params: {
         amount,
         customerName: params.userName || tenant.name,
         customerEmail: params.userEmail || tenant.billingEmail || 'billing@aifeedhq.com',
-        productName: `AIFeedHQ ${plan.name} (Monthly)`,
+        productName: productTitle,
         successUrl,
         failUrl,
         cancelUrl,
@@ -148,15 +192,17 @@ export async function initiateCheckout(params: {
     }
   }
 
-  // Stripe USD recurring subscription checkout
+  // Stripe USD checkout (subscription plan or one-time credit top-up pack)
   try {
     const stripeRes = await createStripeCheckoutSession({
       tenantId: params.tenantId,
       merchantTransactionId,
-      planCode: plan.code,
-      planName: plan.name,
-      amountUsd: plan.priceUsd,
-      storedStripePriceId: plan.stripePriceId,
+      purchaseType,
+      planCode: resolvedPlanCode,
+      planName: productTitle.replace(/^AIFeedHQ\s+/i, ''),
+      topupPackCode: topupPackCode || undefined,
+      amountUsd: amount,
+      storedStripePriceId: stripePriceId || undefined,
       customerEmail: params.userEmail || tenant.billingEmail || undefined,
       stripeCustomerId: subscription.stripeCustomerId || undefined,
       successUrl: `${frontendBase}/billing?payment=success&provider=stripe&tx=${encodeURIComponent(
@@ -270,6 +316,27 @@ export async function creditVerifiedPayment(params: {
     };
   }
 
+  if (transitioned.purchaseType === 'topup') {
+    await addTenantBonusCredits({
+      tenantId: transitioned.tenantId,
+      addPosts: transitioned.topupPostCredits,
+      addReplies: transitioned.topupReplyCredits,
+    });
+
+    if (params.stripeCustomerId) {
+      await Subscription.findOneAndUpdate(
+        { tenantId: transitioned.tenantId },
+        { $set: { stripeCustomerId: params.stripeCustomerId } },
+      );
+    }
+
+    return {
+      alreadyCredited: false,
+      tenantId: transitioned.tenantId,
+      planCode: transitioned.planCode,
+    };
+  }
+
   await ensureDefaultPlans();
   const plan = await Plan.findOne({ code: transitioned.planCode });
   if (!plan) {
@@ -300,18 +367,27 @@ export async function creditVerifiedPayment(params: {
   );
 
   const periodKey = getCurrentPeriodKey(now);
+  const existingLedger = await UsageLedger.findOne({
+    tenantId: transitioned.tenantId,
+    periodKey,
+  });
+  const bonusPosts = existingLedger?.bonusPostCredits || 0;
+  const bonusReplies = existingLedger?.bonusReplyCredits || 0;
+
   await UsageLedger.findOneAndUpdate(
     { tenantId: transitioned.tenantId, periodKey },
     {
       $set: {
-        postLimit: plan.monthlyPostLimit,
-        replyLimit: plan.monthlyReplyLimit,
+        postLimit: plan.monthlyPostLimit + bonusPosts,
+        replyLimit: plan.monthlyReplyLimit + bonusReplies,
       },
       $setOnInsert: {
         tenantId: transitioned.tenantId,
         periodKey,
         postsUsed: 0,
         repliesUsed: 0,
+        bonusPostCredits: 0,
+        bonusReplyCredits: 0,
       },
     },
     { upsert: true, returnDocument: 'after' },
@@ -453,18 +529,26 @@ export async function processStripeWebhook(
 
         if (plan) {
           const periodKey = getCurrentPeriodKey(now);
+          const existingLedger = await UsageLedger.findOne({
+            tenantId: existingSub.tenantId,
+            periodKey,
+          });
+          const bonusPosts = existingLedger?.bonusPostCredits || 0;
+          const bonusReplies = existingLedger?.bonusReplyCredits || 0;
           await UsageLedger.findOneAndUpdate(
             { tenantId: existingSub.tenantId, periodKey },
             {
               $set: {
-                postLimit: plan.monthlyPostLimit,
-                replyLimit: plan.monthlyReplyLimit,
+                postLimit: plan.monthlyPostLimit + bonusPosts,
+                replyLimit: plan.monthlyReplyLimit + bonusReplies,
               },
               $setOnInsert: {
                 tenantId: existingSub.tenantId,
                 periodKey,
                 postsUsed: 0,
                 repliesUsed: 0,
+                bonusPostCredits: 0,
+                bonusReplyCredits: 0,
               },
             },
             { upsert: true },

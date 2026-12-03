@@ -23,6 +23,7 @@ import {
   isValidIanaTimeZone,
   parseZonedDateTime,
 } from '../core/timezone.js';
+import { AuditLog } from '../modules/admin/auditLog.model.js';
 import {
   getActiveOverlayFonts,
   getActiveRunwareModels,
@@ -156,6 +157,7 @@ after(async () => {
   });
 
   if (createdTenantIds.length > 0) {
+    await AuditLog.deleteMany({ tenantId: { $in: createdTenantIds } });
     await SocialChannel.deleteMany({ tenantId: { $in: createdTenantIds } });
     await PostLog.deleteMany({ tenantId: { $in: createdTenantIds } });
     await InteractionLog.deleteMany({ tenantId: { $in: createdTenantIds } });
@@ -1579,4 +1581,160 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
   assert.equal(delRes.status, 200, delRes.rawText);
   assert.equal(delRes.json.data.deleted, true);
   assert.equal(await PostLog.findById(firstJobId), null);
+});
+
+test('Admin & Maintenance panel credit grant and influencer promo plan access (SUPER_ADMIN & PLATFORM_OPERATOR)', async () => {
+  const influencerEmail = `${runTag}-influencer@example.com`;
+  const operatorEmail = `${runTag}-operator@example.com`;
+  const superAdminEmail = `${runTag}-superadmin@example.com`;
+  const password = 'StrongPassword#2026!';
+
+  const [infSignup, opSignup, saSignup] = await Promise.all([
+    apiRequest<{ user?: { id: string } }>('/api/auth/sign-up/email', {
+      method: 'POST',
+      body: { email: influencerEmail, password, name: 'Influencer User' },
+    }),
+    apiRequest<{ user?: { id: string } }>('/api/auth/sign-up/email', {
+      method: 'POST',
+      body: { email: operatorEmail, password, name: 'Maintenance Operator' },
+    }),
+    apiRequest<{ user?: { id: string } }>('/api/auth/sign-up/email', {
+      method: 'POST',
+      body: { email: superAdminEmail, password, name: 'Super Admin' },
+    }),
+  ]);
+
+  assert.equal(infSignup.status, 200);
+  assert.equal(opSignup.status, 200);
+  assert.equal(saSignup.status, 200);
+
+  const infUserId = infSignup.json.user!.id;
+  const opUserId = opSignup.json.user!.id;
+  const saUserId = saSignup.json.user!.id;
+  createdUserIds.push(infUserId, opUserId, saUserId);
+
+  const infCookie = cookieFromSetCookies(infSignup.setCookies);
+  const opCookie = cookieFromSetCookies(opSignup.setCookies);
+  const saCookie = cookieFromSetCookies(saSignup.setCookies);
+
+  // Set platform roles directly for operator and superAdmin
+  const usersColl = getDb().collection('user');
+  for (const [uid, role] of [
+    [opUserId, 'PLATFORM_OPERATOR'],
+    [saUserId, 'SUPER_ADMIN'],
+  ] as const) {
+    const cond: Array<Record<string, unknown>> = [{ id: uid }];
+    if (ObjectId.isValid(uid)) cond.push({ _id: new ObjectId(uid) });
+    await usersColl.updateOne({ $or: cond }, { $set: { platformRole: role } });
+  }
+
+  const [infMe, opMe, saMe] = await Promise.all([
+    apiRequest<{ ok: boolean; data: { tenants: Array<{ id: string }> } }>('/api/v1/me', {
+      cookie: infCookie,
+    }),
+    apiRequest<{ ok: boolean; data: { tenants: Array<{ id: string }> } }>('/api/v1/me', {
+      cookie: opCookie,
+    }),
+    apiRequest<{ ok: boolean; data: { tenants: Array<{ id: string }> } }>('/api/v1/me', {
+      cookie: saCookie,
+    }),
+  ]);
+  const infTenantId = infMe.json.data.tenants[0].id;
+  const opTenantId = opMe.json.data.tenants[0].id;
+  const saTenantId = saMe.json.data.tenants[0].id;
+  createdTenantIds.push(infTenantId, opTenantId, saTenantId);
+
+  // 1. Regular USER cannot call /api/v1/admin/credits/grant (403)
+  const forbiddenRes = await apiRequest('/api/v1/admin/credits/grant', {
+    method: 'POST',
+    cookie: infCookie,
+    body: { userEmail: influencerEmail, addPosts: 100 },
+  });
+  assert.equal(forbiddenRes.status, 403);
+
+  // 2. PLATFORM_OPERATOR (Website Maintenance Panel) grants +100 post credits & +300 reply credits by email
+  const opGrantRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      tenant: { id: string };
+      usage: {
+        postLimit: number;
+        replyLimit: number;
+        bonusPostCredits: number;
+        bonusReplyCredits: number;
+      };
+    };
+  }>('/api/v1/admin/credits/grant', {
+    method: 'POST',
+    cookie: opCookie,
+    body: {
+      userEmail: influencerEmail,
+      addPosts: 100,
+      addReplies: 300,
+      note: 'Maintenance support top-up',
+    },
+  });
+  assert.equal(opGrantRes.status, 200, opGrantRes.rawText);
+  assert.equal(opGrantRes.json.data.tenant.id, infTenantId);
+  assert.equal(opGrantRes.json.data.usage.postLimit, 110);
+  assert.equal(opGrantRes.json.data.usage.replyLimit, 330);
+  assert.equal(opGrantRes.json.data.usage.bonusPostCredits, 100);
+  assert.equal(opGrantRes.json.data.usage.bonusReplyCredits, 300);
+
+  // 3. SUPER_ADMIN grants Growth Promo Plan (60 days) + extra 50 posts — bonus credits stack & preserve!
+  const saGrantRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      subscription: { planCode: string; status: string; provider: string };
+      usage: {
+        postLimit: number;
+        replyLimit: number;
+        bonusPostCredits: number;
+        bonusReplyCredits: number;
+      };
+    };
+  }>(`/api/v1/admin/tenants/${encodeURIComponent(infTenantId)}/credits/grant`, {
+    method: 'POST',
+    cookie: saCookie,
+    body: {
+      addPosts: 50,
+      promoPlanCode: 'growth',
+      promoDurationDays: 60,
+      note: 'Influencer VIP 60d Growth Promo',
+    },
+  });
+  assert.equal(saGrantRes.status, 200, saGrantRes.rawText);
+  assert.equal(saGrantRes.json.data.subscription.planCode, 'growth');
+  assert.equal(saGrantRes.json.data.subscription.status, 'active');
+  assert.equal(saGrantRes.json.data.subscription.provider, 'promo');
+  // Growth base (250 posts / 1500 replies) + accumulated bonus (150 posts / 300 replies)
+  assert.equal(saGrantRes.json.data.usage.postLimit, 400);
+  assert.equal(saGrantRes.json.data.usage.replyLimit, 1800);
+  assert.equal(saGrantRes.json.data.usage.bonusPostCredits, 150);
+
+  // 4. Both PLATFORM_OPERATOR and SUPER_ADMIN can view /api/v1/admin/credits/grants and billing diagnostics
+  const [grantsListRes, diagRes] = await Promise.all([
+    apiRequest<{
+      ok: boolean;
+      data: { grants: Array<{ action: string; actorRole: string; metadata?: Record<string, unknown> }> };
+    }>('/api/v1/admin/credits/grants?limit=10', { cookie: opCookie }),
+    apiRequest<{
+      ok: boolean;
+      data: {
+        billing?: {
+          plan: { code: string };
+          subscription: { provider: string };
+          usage: { postLimit: number; bonusPostCredits: number };
+        };
+      };
+    }>(`/api/v1/admin/tenants/${encodeURIComponent(infTenantId)}/diagnostics`, {
+      cookie: opCookie,
+    }),
+  ]);
+  assert.equal(grantsListRes.status, 200, grantsListRes.rawText);
+  assert.ok(grantsListRes.json.data.grants.some((g) => g.action === 'TENANT_CREDITS_GRANTED'));
+  assert.equal(diagRes.status, 200, diagRes.rawText);
+  assert.equal(diagRes.json.data.billing?.plan.code, 'growth');
+  assert.equal(diagRes.json.data.billing?.subscription.provider, 'promo');
+  assert.equal(diagRes.json.data.billing?.usage.postLimit, 400);
 });

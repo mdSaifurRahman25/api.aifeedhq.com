@@ -3,14 +3,25 @@ import mongoose from 'mongoose';
 import { getDb } from '../../config/db.js';
 import { AppError } from '../../core/errors.js';
 import {
+  findPlatformUserByEmail,
   findPlatformUserById,
   normalizePlatformRole,
   PlatformRole,
   PlatformUserRecord,
 } from '../../core/userLookup.js';
+import { PlanCode } from '../billing/billing.model.js';
 import { PostLog } from '../posts/posts.model.js';
-import { overrideTenantQuota } from '../billing/quota.service.js';
-import { serializeUsageLedger } from '../billing/billing.view.js';
+import {
+  addTenantBonusCredits,
+  ensureTenantBillingState,
+  grantTenantPromoPlan,
+  overrideTenantQuota,
+} from '../billing/quota.service.js';
+import {
+  serializePlan,
+  serializeSubscription,
+  serializeUsageLedger,
+} from '../billing/billing.view.js';
 import { Tenant, TenantMember, TenantStatus } from '../tenants/tenants.model.js';
 import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
@@ -49,10 +60,25 @@ export async function listTenantsForAdmin(search?: string) {
   const q = search?.trim();
   if (q) {
     const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const matchedUsers = await getDb()
+      .collection('user')
+      .find({
+        $or: [
+          { email: { $regex: escaped, $options: 'i' } },
+          { name: { $regex: escaped, $options: 'i' } },
+        ],
+      })
+      .limit(20)
+      .toArray();
+    const matchedUserIds = matchedUsers
+      .map((u) => (typeof u.id === 'string' && u.id ? u.id : u._id ? String(u._id) : ''))
+      .filter(Boolean);
+
     filter.$or = [
       { name: { $regex: escaped, $options: 'i' } },
       { slug: { $regex: escaped, $options: 'i' } },
       { billingEmail: { $regex: escaped, $options: 'i' } },
+      ...(matchedUserIds.length > 0 ? [{ ownerUserId: { $in: matchedUserIds } }] : []),
     ];
   }
 
@@ -88,12 +114,13 @@ export async function getTenantDiagnostics(tenantId: string) {
     throw new AppError('Organization not found', 404, 'NOT_FOUND');
   }
 
-  const [workspaces, failedJobs, memberCount] = await Promise.all([
+  const [workspaces, failedJobs, memberCount, billingState] = await Promise.all([
     WorkspaceConfig.find({ tenantId }).sort({ createdAt: 1 }),
     PostLog.find({ tenantId, status: 'Failed' })
       .sort({ updatedAt: -1 })
       .limit(25),
     TenantMember.countDocuments({ tenantId, status: 'active' }),
+    ensureTenantBillingState(tenantId),
   ]);
 
   return {
@@ -104,6 +131,11 @@ export async function getTenantDiagnostics(tenantId: string) {
     }),
     workspaces: workspaces.map(serializeAdminWorkspaceSafe),
     failedJobs: failedJobs.map(serializeAdminFailedJob),
+    billing: {
+      plan: serializePlan(billingState.plan),
+      subscription: serializeSubscription(billingState.subscription),
+      usage: serializeUsageLedger(billingState.ledger),
+    },
   };
 }
 
@@ -335,4 +367,164 @@ export async function overrideTenantQuotaForAdmin(params: {
   });
 
   return serializeUsageLedger(updatedLedger);
+}
+
+const GRANTABLE_PROMO_PLANS = new Set<PlanCode>(['free', 'starter', 'growth', 'agency']);
+
+/**
+ * Allows both SUPER_ADMIN and PLATFORM_OPERATOR (maintenance/support staff) to add bonus post/reply credits
+ * and/or grant a promotional plan (e.g. Growth/Agency for influencers) to any user or organization.
+ */
+export async function grantTenantCreditsForAdmin(params: {
+  tenantId?: string;
+  userEmail?: string;
+  addPosts?: number;
+  addReplies?: number;
+  promoPlanCode?: PlanCode;
+  promoDurationDays?: number;
+  note?: string;
+  actorUserId: string;
+  actorRole: PlatformRole;
+  ip?: string;
+}) {
+  let tenant = null;
+  let resolvedEmail = params.userEmail?.trim().toLowerCase() || '';
+
+  if (params.tenantId?.trim()) {
+    const cleanTenantId = params.tenantId.trim();
+    if (!mongoose.Types.ObjectId.isValid(cleanTenantId)) {
+      throw new AppError('Invalid tenant ID', 400, 'VALIDATION_ERROR');
+    }
+    tenant = await Tenant.findById(cleanTenantId);
+  } else if (resolvedEmail) {
+    const targetUser = await findPlatformUserByEmail(resolvedEmail);
+    if (targetUser) {
+      resolvedEmail = targetUser.email;
+      tenant = await Tenant.findOne({ ownerUserId: targetUser.id }).sort({ createdAt: 1 });
+      if (!tenant) {
+        const membership = await TenantMember.findOne({
+          userId: targetUser.id,
+          status: 'active',
+        }).sort({ createdAt: 1 });
+        if (membership) {
+          tenant = await Tenant.findById(membership.tenantId);
+        }
+      }
+    }
+    if (!tenant) {
+      tenant = await Tenant.findOne({ billingEmail: resolvedEmail }).sort({ createdAt: 1 });
+    }
+  } else {
+    throw new AppError(
+      'Provide either tenantId or userEmail to target an organization',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  if (!tenant) {
+    throw new AppError(
+      'No organization found for the specified tenantId or userEmail',
+      404,
+      'NOT_FOUND',
+    );
+  }
+
+  const tenantId = tenant._id.toString();
+  const addPosts =
+    typeof params.addPosts === 'number' && Number.isFinite(params.addPosts) && params.addPosts > 0
+      ? Math.floor(params.addPosts)
+      : 0;
+  const addReplies =
+    typeof params.addReplies === 'number' &&
+    Number.isFinite(params.addReplies) &&
+    params.addReplies > 0
+      ? Math.floor(params.addReplies)
+      : 0;
+
+  const hasPromoPlan =
+    typeof params.promoPlanCode === 'string' && params.promoPlanCode.trim().length > 0;
+  const promoPlanCode = hasPromoPlan
+    ? (params.promoPlanCode!.trim().toLowerCase() as PlanCode)
+    : undefined;
+
+  if (promoPlanCode && !GRANTABLE_PROMO_PLANS.has(promoPlanCode)) {
+    throw new AppError(
+      'Invalid promoPlanCode. Choose free, starter, growth, or agency.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  if (addPosts <= 0 && addReplies <= 0 && !promoPlanCode) {
+    throw new AppError(
+      'Provide addPosts, addReplies, and/or promoPlanCode to grant credits',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  if (promoPlanCode) {
+    await grantTenantPromoPlan({
+      tenantId,
+      planCode: promoPlanCode,
+      durationDays: params.promoDurationDays,
+    });
+  }
+
+  if (addPosts > 0 || addReplies > 0) {
+    await addTenantBonusCredits({
+      tenantId,
+      addPosts,
+      addReplies,
+    });
+  }
+
+  const finalState = await ensureTenantBillingState(tenantId);
+  const owner = tenant.ownerUserId ? await findPlatformUserById(tenant.ownerUserId) : null;
+
+  await recordAuditLog({
+    actorUserId: params.actorUserId,
+    actorRole: params.actorRole,
+    tenantId,
+    action: 'TENANT_CREDITS_GRANTED',
+    targetType: 'UsageLedger',
+    targetId: finalState.ledger._id.toString(),
+    metadata: {
+      tenantName: tenant.name,
+      targetEmail: resolvedEmail || owner?.email || tenant.billingEmail || '',
+      addPosts,
+      addReplies,
+      promoPlanCode: promoPlanCode || '',
+      promoDurationDays: promoPlanCode ? params.promoDurationDays || 30 : 0,
+      note: params.note?.trim().slice(0, 300) || '',
+      postLimit: finalState.ledger.postLimit,
+      replyLimit: finalState.ledger.replyLimit,
+      bonusPostCredits: finalState.ledger.bonusPostCredits,
+      bonusReplyCredits: finalState.ledger.bonusReplyCredits,
+    },
+    ip: params.ip,
+  });
+
+  return {
+    tenant: {
+      id: tenantId,
+      name: tenant.name,
+      slug: tenant.slug,
+      billingEmail: owner?.email || tenant.billingEmail,
+    },
+    plan: serializePlan(finalState.plan),
+    subscription: serializeSubscription(finalState.subscription),
+    usage: serializeUsageLedger(finalState.ledger),
+  };
+}
+
+export async function listRecentCreditGrantsForAdmin(limit = 30) {
+  const logs = await AuditLog.find({
+    action: { $in: ['TENANT_CREDITS_GRANTED', 'TENANT_QUOTA_OVERRIDE'] },
+  })
+    .sort({ createdAt: -1 })
+    .limit(Math.min(100, Math.max(1, limit)));
+
+  return logs.map(serializeAuditLogEntry);
 }
