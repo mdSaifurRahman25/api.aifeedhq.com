@@ -13,7 +13,7 @@ import {
 const LINKEDIN_API_BASE = 'https://api.linkedin.com';
 
 function getLinkedInVersion(): string {
-  return process.env.LINKEDIN_API_VERSION?.trim() || '202411';
+  return process.env.LINKEDIN_API_VERSION?.trim() || '202611';
 }
 
 function linkedInHeaders(accessToken: string, contentType?: string): Record<string, string> {

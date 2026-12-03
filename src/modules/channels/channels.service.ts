@@ -674,14 +674,19 @@ export async function buildSocialOAuthAuthorizeUrl(params: {
       platform: 'linkedin',
       exp: Date.now() + 15 * 60 * 1000,
     });
+    const customScope = process.env.LINKEDIN_OAUTH_SCOPES?.trim();
+    const includeOrgScopes = process.env.LINKEDIN_INCLUDE_ORG_SCOPES === 'true';
+    const linkedInScope =
+      customScope ||
+      (includeOrgScopes
+        ? 'openid profile email w_member_social w_organization_social r_organization_social'
+        : 'openid profile email w_member_social');
+
     const url = new URL('https://www.linkedin.com/oauth/v2/authorization');
     url.searchParams.set('response_type', 'code');
     url.searchParams.set('client_id', clientId);
     url.searchParams.set('redirect_uri', redirectUri);
-    url.searchParams.set(
-      'scope',
-      'openid profile email w_member_social w_organization_social r_organization_social',
-    );
+    url.searchParams.set('scope', linkedInScope);
     url.searchParams.set('state', state);
     return { authorizeUrl: url.toString() };
   }
@@ -840,7 +845,7 @@ export async function handleExternalSocialOAuthCallback(params: {
       refreshToken: tokenJson.refresh_token,
     });
 
-    return { redirectUrl: `${frontendBase}/dashboard?oauth=linkedin&connected=1` };
+    return { redirectUrl: `${frontendBase}/settings?oauth=linkedin&connected=1` };
   }
 
   if (params.platform === 'pinterest') {

@@ -324,7 +324,42 @@ test('Slice 5: Distributed locks, LinkedIn & X channels, plan gating, and non-du
     { $set: { postLimit: 250, replyLimit: 1500 } },
   );
 
-  // 3. Connect LinkedIn and X channels on growth plan
+  // 3. Connect LinkedIn and X channels on growth plan (and verify LinkedIn Personal Profile OAuth default scopes)
+  const prevLiClientId = process.env.LINKEDIN_CLIENT_ID;
+  const prevLiOrgScopes = process.env.LINKEDIN_INCLUDE_ORG_SCOPES;
+  try {
+    process.env.LINKEDIN_CLIENT_ID = 'li-test-client-id';
+    delete process.env.LINKEDIN_INCLUDE_ORG_SCOPES;
+
+    const liOAuthDefaultRes = await apiRequest<{
+      ok: boolean;
+      data: { authorizeUrl: string };
+    }>(`/api/v1/channels/oauth/linkedin?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      cookie: adminUser.cookie,
+      tenantId,
+    });
+    assert.equal(liOAuthDefaultRes.status, 200, liOAuthDefaultRes.rawText);
+    const defaultScope = new URL(liOAuthDefaultRes.json.data.authorizeUrl).searchParams.get('scope');
+    assert.equal(defaultScope, 'openid profile email w_member_social');
+
+    process.env.LINKEDIN_INCLUDE_ORG_SCOPES = 'true';
+    const liOAuthOrgRes = await apiRequest<{
+      ok: boolean;
+      data: { authorizeUrl: string };
+    }>(`/api/v1/channels/oauth/linkedin?workspaceId=${encodeURIComponent(workspaceId)}`, {
+      cookie: adminUser.cookie,
+      tenantId,
+    });
+    assert.equal(liOAuthOrgRes.status, 200, liOAuthOrgRes.rawText);
+    const orgScope = new URL(liOAuthOrgRes.json.data.authorizeUrl).searchParams.get('scope');
+    assert.ok(orgScope?.includes('w_organization_social'));
+  } finally {
+    if (prevLiClientId === undefined) delete process.env.LINKEDIN_CLIENT_ID;
+    else process.env.LINKEDIN_CLIENT_ID = prevLiClientId;
+    if (prevLiOrgScopes === undefined) delete process.env.LINKEDIN_INCLUDE_ORG_SCOPES;
+    else process.env.LINKEDIN_INCLUDE_ORG_SCOPES = prevLiOrgScopes;
+  }
+
   const liConnectRes = await apiRequest<{
     ok: boolean;
     data: { channel: { id: string; platform: string; displayName: string } };
