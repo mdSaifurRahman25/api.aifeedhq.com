@@ -10,8 +10,9 @@ import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
 import { syncLegacyFacebookChannelFromWorkspace } from '../channels/channels.service.js';
 import { cloneVoiceFromAudioBuffer } from '../content/tts.service.js';
+import { getAiBrain } from '../google/brain.service.js';
 import { UserProfile } from '../profile/profile.model.js';
-import { IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
+import { AiBrainSource, IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
 
 export interface WorkspaceInputBody {
   workspaceId?: string;
@@ -19,6 +20,8 @@ export interface WorkspaceInputBody {
   timezone?: string;
   googleSheetId?: string;
   googleDocBrainId?: string;
+  aiBrainSource?: AiBrainSource;
+  aiBrainText?: string;
   fbPageId?: string;
   fbPageAccessToken?: string;
   webhookVerifyToken?: string;
@@ -32,12 +35,30 @@ interface WorkspaceUpdateFields {
   timezone?: string;
   googleSheetId?: string;
   googleDocBrainId?: string;
+  aiBrainSource?: AiBrainSource;
+  aiBrainText?: string;
   fbPageId?: string;
   fbPageAccessToken?: string;
   webhookVerifyToken?: string;
   autoPostEnabled?: boolean;
   autoCommentReplyEnabled?: boolean;
   autoInboxReplyEnabled?: boolean;
+}
+
+const MAX_IN_APP_BRAIN_CHARS = 30_000;
+
+/**
+ * Extracts a Google Sheets/Docs ID whether the user pastes a full `docs.google.com/.../d/<ID>/edit` URL
+ * or the raw document/spreadsheet ID directly.
+ */
+export function extractGoogleResourceId(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const urlMatch = /\/d\/([a-zA-Z0-9_-]{10,})/.exec(trimmed);
+  if (urlMatch?.[1]) {
+    return urlMatch[1];
+  }
+  return trimmed;
 }
 
 function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
@@ -57,10 +78,16 @@ function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
     updateFields.timezone = cleanTz;
   }
   if (typeof body.googleSheetId === 'string') {
-    updateFields.googleSheetId = body.googleSheetId.trim();
+    updateFields.googleSheetId = extractGoogleResourceId(body.googleSheetId);
   }
   if (typeof body.googleDocBrainId === 'string') {
-    updateFields.googleDocBrainId = body.googleDocBrainId.trim();
+    updateFields.googleDocBrainId = extractGoogleResourceId(body.googleDocBrainId);
+  }
+  if (body.aiBrainSource === 'in_app' || body.aiBrainSource === 'google_doc') {
+    updateFields.aiBrainSource = body.aiBrainSource;
+  }
+  if (typeof body.aiBrainText === 'string') {
+    updateFields.aiBrainText = body.aiBrainText.trim().slice(0, MAX_IN_APP_BRAIN_CHARS);
   }
   if (typeof body.fbPageId === 'string') {
     updateFields.fbPageId = body.fbPageId.trim();
@@ -115,6 +142,87 @@ export async function resolveWorkspaceGoogleIds(
       config?.googleDocBrainId?.trim() ||
       process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
       '',
+  };
+}
+
+/**
+ * Returns whether a workspace has either an In-App AI Brain text or a Google Doc Brain ID configured.
+ */
+export function hasConfiguredWorkspaceAiBrain(
+  workspace: IWorkspaceConfig | null | undefined,
+): boolean {
+  if (!workspace) return false;
+  if (workspace.aiBrainSource === 'in_app') {
+    return Boolean(workspace.aiBrainText?.trim());
+  }
+  return Boolean(
+    workspace.googleDocBrainId?.trim() ||
+      process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
+      workspace.aiBrainText?.trim(),
+  );
+}
+
+/**
+ * Resolves the active AI Brain instructions for a workspace — supporting both
+ * In-App AI Brain text and live Google Doc AI Brain seamlessly.
+ */
+export async function resolveWorkspaceBrainContent(
+  workspace: IWorkspaceConfig | null | undefined,
+  options: { forceRefresh?: boolean; tenantId?: string } = {},
+): Promise<{
+  source: AiBrainSource;
+  documentId: string;
+  title: string;
+  content: string;
+  fetchedAt: string;
+  expiresAt: string;
+  cached: boolean;
+}> {
+  const inAppText = workspace?.aiBrainText?.trim() || '';
+  const docId =
+    workspace?.googleDocBrainId?.trim() ||
+    process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
+    '';
+
+  const useInApp =
+    workspace?.aiBrainSource === 'in_app' || (!docId && Boolean(inAppText));
+
+  if (useInApp) {
+    if (!inAppText) {
+      throw new AppError(
+        'In-App AI Brain content is empty. Write or generate your AI Brain in Channels & Settings.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const nowIso = new Date().toISOString();
+    return {
+      source: 'in_app',
+      documentId: 'in-app',
+      title: `${workspace?.name || 'Workspace'} (In-App AI Brain)`,
+      content: inAppText,
+      fetchedAt: nowIso,
+      expiresAt: nowIso,
+      cached: false,
+    };
+  }
+
+  if (!docId) {
+    throw new AppError(
+      'AI Brain is not configured. Write your In-App AI Brain or connect a Google Doc ID in Channels & Settings.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const brain = await getAiBrain(docId, {
+    forceRefresh: options.forceRefresh,
+    tenantId: options.tenantId || workspace?.tenantId,
+  });
+
+  return {
+    source: 'google_doc',
+    ...brain,
   };
 }
 
@@ -177,6 +285,10 @@ export async function createWorkspace(
     timezone: fields.timezone ?? '',
     googleSheetId: fields.googleSheetId ?? '',
     googleDocBrainId: fields.googleDocBrainId ?? '',
+    aiBrainSource:
+      fields.aiBrainSource ??
+      (fields.aiBrainText && !fields.googleDocBrainId ? 'in_app' : 'google_doc'),
+    aiBrainText: fields.aiBrainText ?? '',
     fbPageId,
     fbPageAccessToken: fields.fbPageAccessToken ?? '',
     webhookVerifyToken: fields.webhookVerifyToken ?? '',
@@ -255,6 +367,10 @@ export async function upsertLegacyWorkspace(
       name: (typeof fields.name === 'string' && fields.name) || 'Primary Page',
       googleSheetId: fields.googleSheetId ?? '',
       googleDocBrainId: fields.googleDocBrainId ?? '',
+      aiBrainSource:
+        fields.aiBrainSource ??
+        (fields.aiBrainText && !fields.googleDocBrainId ? 'in_app' : 'google_doc'),
+      aiBrainText: fields.aiBrainText ?? '',
       fbPageId: fields.fbPageId ?? '',
       fbPageAccessToken: fields.fbPageAccessToken ?? '',
       webhookVerifyToken: fields.webhookVerifyToken ?? '',

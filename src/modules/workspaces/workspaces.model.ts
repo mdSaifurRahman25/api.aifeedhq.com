@@ -1,6 +1,7 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
 
 export type WorkspaceVoiceStatus = 'none' | 'ready' | 'failed';
+export type AiBrainSource = 'google_doc' | 'in_app';
 
 export interface IWorkspaceConfig extends Document {
   tenantId: string;
@@ -9,6 +10,8 @@ export interface IWorkspaceConfig extends Document {
   timezone: string;
   googleSheetId: string;
   googleDocBrainId: string;
+  aiBrainSource: AiBrainSource;
+  aiBrainText: string;
   fbPageId: string;
   fbPageAccessToken: string;
   webhookVerifyToken: string;
@@ -33,6 +36,12 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     timezone: { type: String, default: '' },
     googleSheetId: { type: String, default: '' },
     googleDocBrainId: { type: String, default: '' },
+    aiBrainSource: {
+      type: String,
+      enum: ['google_doc', 'in_app'],
+      default: 'google_doc',
+    },
+    aiBrainText: { type: String, default: '' },
     fbPageId: { type: String, default: '', index: true },
     fbPageAccessToken: { type: String, default: '' },
     webhookVerifyToken: { type: String, default: '' },

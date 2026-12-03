@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
+import { AiBrainDraftInput, generateAiBrainDraft } from '../content/textGenerator.service.js';
 import {
   clearWorkspaceBrandVoice,
   createWorkspace,
@@ -105,5 +106,29 @@ export async function clearWorkspaceVoiceHandler(req: Request, res: Response): P
     sendApiSuccess(req, res, { workspace: serializeWorkspace(updated) });
   } catch (err) {
     sendControllerError(res, err, 'Failed to clear workspace brand voice');
+  }
+}
+
+export async function generateWorkspaceAiBrainHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as Partial<AiBrainDraftInput>;
+    const result = await generateAiBrainDraft({
+      brandName: String(body.brandName || ''),
+      audience: String(body.audience || ''),
+      topics: String(body.topics || ''),
+      languageTone: typeof body.languageTone === 'string' ? body.languageTone : undefined,
+      avoidRules: typeof body.avoidRules === 'string' ? body.avoidRules : undefined,
+      extraNotes: typeof body.extraNotes === 'string' ? body.extraNotes : undefined,
+    });
+    sendApiSuccess(req, res, {
+      draft: result.content,
+      provider: result.provider,
+      model: result.model,
+    });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to generate AI Brain draft');
   }
 }

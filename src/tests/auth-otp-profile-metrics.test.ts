@@ -1371,3 +1371,212 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     }
   }
 });
+
+test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions, and Bulk In-App Scheduler', async () => {
+  const email = `${runTag}-inapp@example.com`;
+  const password = 'StrongPassword#2026!';
+  const signUp = await apiRequest<{ user?: { id: string } }>('/api/auth/sign-up/email', {
+    method: 'POST',
+    body: { email, password, name: 'No-Code User' },
+  });
+  assert.equal(signUp.status, 200, signUp.rawText);
+  const userId = signUp.json.user?.id || '';
+  assert.ok(userId);
+  createdUserIds.push(userId);
+
+  const cookie = cookieFromSetCookies(signUp.setCookies);
+  const me = await apiRequest<{ ok: boolean; data: { tenants: Array<{ id: string }> } }>(
+    '/api/v1/me',
+    { cookie },
+  );
+  assert.equal(me.status, 200);
+  const tenantId = me.json.data.tenants[0].id;
+  createdTenantIds.push(tenantId);
+
+  // Create workspace using In-App AI Brain + full Google Sheet URL (auto-extracted ID)
+  const wsCreate = await apiRequest<{
+    ok: boolean;
+    data: {
+      workspace: {
+        id: string;
+        aiBrainSource: string;
+        aiBrainText: string;
+        googleSheetId: string;
+        googleDocBrainId: string;
+      };
+    };
+  }>('/api/v1/workspaces', {
+    method: 'POST',
+    cookie,
+    tenantId,
+    body: {
+      name: 'Simple Finance Page',
+      googleSheetId: 'https://docs.google.com/spreadsheets/d/1ISjzlHxJinchGxaz41xdY4mmftMvFZIewoJlS_w3xOI/edit?gid=0#gid=0',
+      googleDocBrainId: 'https://docs.google.com/document/d/1G4ltiJ0hdOvIksfRTTf_6y8FMzrDXbocUWSJwfZ7B7o/edit',
+      aiBrainSource: 'in_app',
+      aiBrainText: '# Simple Finance AI Brain\nWrite warm Bangladeshi personal finance tips.',
+    },
+  });
+  assert.equal(wsCreate.status, 201, wsCreate.rawText);
+  const ws = wsCreate.json.data.workspace;
+  assert.equal(ws.aiBrainSource, 'in_app');
+  assert.equal(ws.googleSheetId, '1ISjzlHxJinchGxaz41xdY4mmftMvFZIewoJlS_w3xOI');
+  assert.equal(ws.googleDocBrainId, '1G4ltiJ0hdOvIksfRTTf_6y8FMzrDXbocUWSJwfZ7B7o');
+
+  // Verify /api/v1/brain and /api/v1/brain/refresh resolve the In-App AI Brain directly
+  const brainRes = await apiRequest<{
+    ok: boolean;
+    data: { brain: { source: string; content: string } };
+  }>(`/api/v1/brain?workspaceId=${encodeURIComponent(ws.id)}`, { cookie, tenantId });
+  assert.equal(brainRes.status, 200, brainRes.rawText);
+  assert.equal(brainRes.json.data.brain.source, 'in_app');
+  assert.ok(brainRes.json.data.brain.content.includes('Simple Finance AI Brain'));
+
+  // Connect two channels (Facebook & Instagram) to verify multi-channel bulk scheduling
+  const [fbCh, igCh] = await Promise.all([
+    apiRequest<{ ok: boolean; data: { channel: { id: string } } }>(
+      '/api/v1/channels/connect/facebook',
+      {
+        method: 'POST',
+        cookie,
+        tenantId,
+        body: {
+          workspaceId: ws.id,
+          externalAccountId: `fb-${runTag}`,
+          displayName: 'Simple Finance FB',
+          accessToken: 'fb-tok-test',
+          autoPostEnabled: true,
+        },
+      },
+    ),
+    apiRequest<{ ok: boolean; data: { channel: { id: string } } }>(
+      '/api/v1/channels/connect/instagram',
+      {
+        method: 'POST',
+        cookie,
+        tenantId,
+        body: {
+          workspaceId: ws.id,
+          externalAccountId: `ig-${runTag}`,
+          displayName: 'Simple Finance IG',
+          accessToken: 'ig-tok-test',
+          autoPostEnabled: true,
+        },
+      },
+    ),
+  ]);
+  assert.equal(fbCh.status, 201, fbCh.rawText);
+  assert.equal(igCh.status, 201, igCh.rawText);
+  const fbChId = fbCh.json.data.channel.id;
+  const igChId = igCh.json.data.channel.id;
+
+  // Mock LLM completion endpoint for AI Brain Draft + Topic Suggestions
+  const prevFetch = globalThis.fetch;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const prevAiProvider = process.env.AI_TEXT_PROVIDER;
+  try {
+    process.env.AI_TEXT_PROVIDER = 'openrouter';
+    process.env.OPENROUTER_API_KEY = 'or-mock-key';
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const urlStr = typeof input === 'string' ? input : input.toString();
+      if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
+        const bodyText = String(init?.body || '');
+        const isTopicCall = bodyText.includes('Allowed postType values');
+        const mockContent = isTopicCall
+          ? JSON.stringify({
+              items: [
+                { postType: 'Text', topic: 'Salary day 50/30/20 rule' },
+                { postType: 'Image', topic: 'Emergency fund vs credit card' },
+              ],
+            })
+          : '# Generated AI Brain\n1. Brand Identity: Simple Finance\n2. Audience: Young earners';
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: mockContent } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return prevFetch(input, init);
+    }) as typeof fetch;
+
+    const brainDraftRes = await apiRequest<{
+      ok: boolean;
+      data: { draft: string; provider: string };
+    }>('/api/v1/workspaces/brain/generate', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        brandName: 'Simple Finance',
+        audience: 'Bangladeshi salaried professionals',
+        topics: 'Saving, budgeting, safe investing',
+        languageTone: 'Friendly Bengali',
+      },
+    });
+    assert.equal(brainDraftRes.status, 200, brainDraftRes.rawText);
+    assert.ok(brainDraftRes.json.data.draft.includes('Generated AI Brain'));
+
+    const suggestRes = await apiRequest<{
+      ok: boolean;
+      data: { items: Array<{ postType: string; topic: string }> };
+    }>('/api/v1/posts/suggest-topics', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: { workspaceId: ws.id, count: 2 },
+    });
+    assert.equal(suggestRes.status, 200, suggestRes.rawText);
+    assert.equal(suggestRes.json.data.items.length, 2);
+    assert.equal(suggestRes.json.data.items[0]?.postType, 'Text');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+    if (prevAiProvider === undefined) delete process.env.AI_TEXT_PROVIDER;
+    else process.env.AI_TEXT_PROVIDER = prevAiProvider;
+  }
+
+  // Bulk schedule 2 items across 2 channels (= 4 QUEUED jobs)
+  const bulkRes = await apiRequest<{
+    ok: boolean;
+    data: { count: number; jobs: Array<{ _id: string; topic: string; status: string }> };
+  }>('/api/v1/posts/schedule/bulk', {
+    method: 'POST',
+    cookie,
+    tenantId,
+    body: {
+      workspaceId: ws.id,
+      channelIds: [fbChId, igChId],
+      items: [
+        { postType: 'Image', topic: 'Budgeting rule #1', scheduledTime: new Date(Date.now() + 3600_000).toISOString() },
+        { postType: 'Reel', topic: 'Emergency fund tip #2', scheduledTime: new Date(Date.now() + 7200_000).toISOString() },
+      ],
+    },
+  });
+  assert.equal(bulkRes.status, 201, bulkRes.rawText);
+  assert.equal(bulkRes.json.data.count, 4);
+
+  const firstJobId = bulkRes.json.data.jobs[0]._id;
+
+  // Edit a QUEUED job
+  const editRes = await apiRequest<{
+    ok: boolean;
+    data: { job: { topic: string; postType: string } };
+  }>(`/api/v1/posts/${encodeURIComponent(firstJobId)}`, {
+    method: 'PATCH',
+    cookie,
+    tenantId,
+    body: { topic: 'Updated Budgeting Rule #1', postType: 'Reel' },
+  });
+  assert.equal(editRes.status, 200, editRes.rawText);
+  assert.equal(editRes.json.data.job.topic, 'Updated Budgeting Rule #1');
+  assert.equal(editRes.json.data.job.postType, 'Reel');
+
+  // Cancel / remove a QUEUED job
+  const delRes = await apiRequest<{ ok: boolean; data: { deleted: boolean } }>(
+    `/api/v1/posts/${encodeURIComponent(firstJobId)}`,
+    { method: 'DELETE', cookie, tenantId },
+  );
+  assert.equal(delRes.status, 200, delRes.rawText);
+  assert.equal(delRes.json.data.deleted, true);
+  assert.equal(await PostLog.findById(firstJobId), null);
+});

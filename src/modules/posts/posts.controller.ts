@@ -2,10 +2,13 @@ import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PostType } from './posts.model.js';
 import {
+  cancelQueuedInAppPost,
   getDashboardMetrics,
   listPostLogs,
-  scheduleInAppPost,
+  scheduleBulkInAppPosts,
+  suggestWorkspaceTopics,
   triggerManualPostSync,
+  updateQueuedInAppPost,
 } from './posts.service.js';
 import { serializePostLogs, serializeSyncSummary } from './posts.view.js';
 
@@ -18,11 +21,21 @@ const VALID_TYPES = new Set<PostType>([
   'Long_Video',
 ]);
 
+function parseOptionalIsoDate(raw?: string): Date | undefined {
+  if (!raw) return undefined;
+  const parsed = new Date(raw);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new AppError('Invalid scheduledTime ISO string', 400, 'VALIDATION_ERROR');
+  }
+  return parsed;
+}
+
 export async function schedulePostHandler(req: Request, res: Response): Promise<void> {
   try {
     const body = (req.body || {}) as {
       workspaceId?: string;
       channelId?: string;
+      channelIds?: string[];
       postType?: PostType;
       topic?: string;
       caption?: string;
@@ -31,9 +44,15 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
       scheduledTime?: string;
     };
 
-    if (!body.workspaceId || !body.channelId || !body.topic?.trim()) {
+    const channelIds = Array.isArray(body.channelIds)
+      ? body.channelIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+      : body.channelId
+        ? [body.channelId]
+        : [];
+
+    if (!body.workspaceId || channelIds.length === 0 || !body.topic?.trim()) {
       throw new AppError(
-        'workspaceId, channelId, and topic are required',
+        'workspaceId, channelId (or channelIds), and topic are required',
         400,
         'VALIDATION_ERROR',
       );
@@ -42,31 +61,149 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
     const postType =
       body.postType && VALID_TYPES.has(body.postType) ? body.postType : 'Text';
 
-    let scheduledTime = new Date();
-    if (body.scheduledTime) {
-      const parsed = new Date(body.scheduledTime);
-      if (Number.isNaN(parsed.getTime())) {
-        throw new AppError('Invalid scheduledTime ISO string', 400, 'VALIDATION_ERROR');
-      }
-      scheduledTime = parsed;
-    }
+    const scheduledTime = parseOptionalIsoDate(body.scheduledTime) ?? new Date();
 
-    const job = await scheduleInAppPost({
+    const jobs = await scheduleBulkInAppPosts({
       tenantId: req.tenant!.id,
       userId: req.auth!.user.id,
       workspaceId: body.workspaceId,
-      channelId: body.channelId,
-      postType,
-      topic: body.topic,
-      caption: body.caption,
-      mediaPath: body.mediaPath,
-      mediaUrl: body.mediaUrl,
-      scheduledTime,
+      channelIds,
+      items: [
+        {
+          postType,
+          topic: body.topic,
+          caption: body.caption,
+          mediaPath: body.mediaPath,
+          mediaUrl: body.mediaUrl,
+          scheduledTime,
+        },
+      ],
     });
 
-    sendApiSuccess(req, res, { job }, 201);
+    sendApiSuccess(req, res, { job: jobs[0], jobs, count: jobs.length }, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to schedule post');
+  }
+}
+
+export async function scheduleBulkPostsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      channelId?: string;
+      channelIds?: string[];
+      items?: Array<{
+        postType?: PostType;
+        topic?: string;
+        caption?: string;
+        mediaPath?: string;
+        mediaUrl?: string;
+        scheduledTime?: string;
+      }>;
+    };
+
+    const channelIds = Array.isArray(body.channelIds)
+      ? body.channelIds.filter((id): id is string => typeof id === 'string' && Boolean(id.trim()))
+      : body.channelId
+        ? [body.channelId]
+        : [];
+
+    if (!body.workspaceId || channelIds.length === 0 || !Array.isArray(body.items)) {
+      throw new AppError(
+        'workspaceId, channelIds, and items array are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+
+    const normalizedItems = body.items.map((item) => ({
+      postType: item.postType && VALID_TYPES.has(item.postType) ? item.postType : 'Text',
+      topic: String(item.topic || ''),
+      caption: item.caption,
+      mediaPath: item.mediaPath,
+      mediaUrl: item.mediaUrl,
+      scheduledTime: parseOptionalIsoDate(item.scheduledTime) ?? new Date(),
+    }));
+
+    const jobs = await scheduleBulkInAppPosts({
+      tenantId: req.tenant!.id,
+      userId: req.auth!.user.id,
+      workspaceId: body.workspaceId,
+      channelIds,
+      items: normalizedItems,
+    });
+
+    sendApiSuccess(req, res, { jobs, count: jobs.length }, 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to bulk schedule posts');
+  }
+}
+
+export async function suggestTopicsHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      count?: number;
+      preferredTypes?: PostType[];
+    };
+    const preferredTypes = Array.isArray(body.preferredTypes)
+      ? body.preferredTypes.filter((t): t is PostType => VALID_TYPES.has(t))
+      : undefined;
+    const items = await suggestWorkspaceTopics({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      count: body.count,
+      preferredTypes,
+    });
+    sendApiSuccess(req, res, { items });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to suggest post topics');
+  }
+}
+
+export async function updateQueuedPostHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const postLogId = String(req.params.postLogId || '');
+    const body = (req.body || {}) as {
+      postType?: PostType;
+      topic?: string;
+      caption?: string;
+      mediaUrl?: string;
+      scheduledTime?: string;
+    };
+
+    if (body.postType && !VALID_TYPES.has(body.postType)) {
+      throw new AppError('Invalid postType', 400, 'VALIDATION_ERROR');
+    }
+
+    const job = await updateQueuedInAppPost({
+      tenantId: req.tenant!.id,
+      postLogId,
+      postType: body.postType,
+      topic: body.topic,
+      caption: body.caption,
+      mediaUrl: body.mediaUrl,
+      scheduledTime: parseOptionalIsoDate(body.scheduledTime),
+    });
+    sendApiSuccess(req, res, { job });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to update queued post');
+  }
+}
+
+export async function cancelQueuedPostHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const postLogId = String(req.params.postLogId || '');
+    await cancelQueuedInAppPost({
+      tenantId: req.tenant!.id,
+      postLogId,
+    });
+    sendApiSuccess(req, res, { deleted: true, id: postLogId });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to cancel post');
   }
 }
 

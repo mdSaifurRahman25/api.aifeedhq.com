@@ -22,14 +22,19 @@ import {
   GeneratedContentOutput,
   generateContentForPost,
 } from '../content/content.service.js';
+import {
+  generateTopicSuggestionsFromBrain,
+  SuggestedTopicItem,
+} from '../content/textGenerator.service.js';
 import { resolveWorkspaceVoiceOverride } from '../content/tts.service.js';
-import { getAiBrain } from '../google/brain.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
 import { Tenant } from '../tenants/tenants.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
+  hasConfiguredWorkspaceAiBrain,
   resolveTenantWorkspace,
+  resolveWorkspaceBrainContent,
   resolveWorkspaceEffectiveTimeZone,
 } from '../workspaces/workspaces.service.js';
 import { IPostLog, PostLog, PostType } from './posts.model.js';
@@ -107,17 +112,68 @@ export async function scheduleInAppPost(params: {
   mediaUrl?: string;
   scheduledTime?: Date;
 }): Promise<IPostLog> {
+  const jobs = await scheduleBulkInAppPosts({
+    tenantId: params.tenantId,
+    userId: params.userId,
+    workspaceId: params.workspaceId,
+    channelIds: [params.channelId],
+    items: [
+      {
+        postType: params.postType,
+        topic: params.topic,
+        caption: params.caption,
+        mediaPath: params.mediaPath,
+        mediaUrl: params.mediaUrl,
+        scheduledTime: params.scheduledTime,
+      },
+    ],
+  });
+  return jobs[0];
+}
+
+export interface BulkScheduleItemInput {
+  postType: PostType;
+  topic: string;
+  caption?: string;
+  mediaPath?: string;
+  mediaUrl?: string;
+  scheduledTime?: Date;
+}
+
+/**
+ * Queues one or more in-app scheduled posts (`QUEUED`) across one or more connected `SocialChannel`s.
+ */
+export async function scheduleBulkInAppPosts(params: {
+  tenantId: string;
+  userId: string;
+  workspaceId: string;
+  channelIds: string[];
+  items: BulkScheduleItemInput[];
+}): Promise<IPostLog[]> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
     throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
   }
-  if (!mongoose.Types.ObjectId.isValid(params.channelId)) {
-    throw new AppError('Invalid channelId', 400, 'VALIDATION_ERROR');
+
+  const uniqueChannelIds = Array.from(
+    new Set(params.channelIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueChannelIds.length === 0) {
+    throw new AppError('At least one channelId is required', 400, 'VALIDATION_ERROR');
+  }
+  for (const chId of uniqueChannelIds) {
+    if (!mongoose.Types.ObjectId.isValid(chId)) {
+      throw new AppError(`Invalid channelId: ${chId}`, 400, 'VALIDATION_ERROR');
+    }
   }
 
-  const [workspace, channel] = await Promise.all([
+  if (params.items.length === 0 || params.items.length > 30) {
+    throw new AppError('Provide between 1 and 30 posts to queue at once', 400, 'VALIDATION_ERROR');
+  }
+
+  const [workspace, channels] = await Promise.all([
     WorkspaceConfig.findOne({ _id: params.workspaceId, tenantId: params.tenantId }),
-    SocialChannel.findOne({
-      _id: params.channelId,
+    SocialChannel.find({
+      _id: { $in: uniqueChannelIds },
       tenantId: params.tenantId,
       workspaceId: params.workspaceId,
     }),
@@ -126,36 +182,158 @@ export async function scheduleInAppPost(params: {
   if (!workspace) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
-  if (!channel || channel.status === 'disconnected') {
-    throw new AppError('SocialChannel not found or disconnected', 404, 'NOT_FOUND');
+
+  const channelMap = new Map(channels.map((ch) => [ch._id.toString(), ch]));
+  const orderedChannels: ISocialChannel[] = [];
+  for (const chId of uniqueChannelIds) {
+    const ch = channelMap.get(chId);
+    if (!ch || ch.status === 'disconnected') {
+      throw new AppError('SocialChannel not found or disconnected', 404, 'NOT_FOUND');
+    }
+    orderedChannels.push(ch);
   }
 
-  assertChannelSupportsPostType(channel.platform, params.postType);
+  for (const item of params.items) {
+    if (!item.topic?.trim()) {
+      throw new AppError('Every post item requires a topic', 400, 'VALIDATION_ERROR');
+    }
+    for (const ch of orderedChannels) {
+      assertChannelSupportsPostType(ch.platform, item.postType);
+    }
+  }
 
-  const postId = `APP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-  const job = await PostLog.create({
+  const createdJobs: IPostLog[] = [];
+  for (const item of params.items) {
+    for (const channel of orderedChannels) {
+      const postId = `APP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+      const job = await PostLog.create({
+        tenantId: params.tenantId,
+        userId: params.userId,
+        workspaceId: params.workspaceId,
+        channelId: channel._id.toString(),
+        platform: channel.platform,
+        fbPageId: channel.externalAccountId,
+        postId,
+        sheetRowIndex: 0,
+        postType: item.postType,
+        topic: item.topic.trim(),
+        generatedContent: item.caption?.trim() || '',
+        mediaPath: item.mediaPath?.trim() || '',
+        mediaUrl: item.mediaUrl?.trim() || '',
+        scheduledTime: item.scheduledTime || new Date(),
+        status: 'QUEUED',
+        workerLockOwner: '',
+        workerLockUntil: null,
+        attemptCount: 0,
+      });
+      await enqueueRedisJobId(job._id.toString());
+      createdJobs.push(job);
+    }
+  }
+
+  return createdJobs;
+}
+
+/**
+ * Generates topic & format suggestions from the workspace's active AI Brain (In-App or Google Doc).
+ */
+export async function suggestWorkspaceTopics(params: {
+  tenantId: string;
+  workspaceId?: string;
+  count?: number;
+  preferredTypes?: PostType[];
+}): Promise<SuggestedTopicItem[]> {
+  const workspace = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  const brain = await resolveWorkspaceBrainContent(workspace, {
     tenantId: params.tenantId,
-    userId: params.userId,
-    workspaceId: params.workspaceId,
-    channelId: channel._id.toString(),
-    platform: channel.platform,
-    fbPageId: channel.externalAccountId,
-    postId,
-    sheetRowIndex: 0,
-    postType: params.postType,
-    topic: params.topic.trim(),
-    generatedContent: params.caption?.trim() || '',
-    mediaPath: params.mediaPath?.trim() || '',
-    mediaUrl: params.mediaUrl?.trim() || '',
-    scheduledTime: params.scheduledTime || new Date(),
-    status: 'QUEUED',
-    workerLockOwner: '',
-    workerLockUntil: null,
-    attemptCount: 0,
   });
+  return generateTopicSuggestionsFromBrain({
+    brainContent: brain.content,
+    count: params.count,
+    preferredTypes: params.preferredTypes,
+  });
+}
 
-  await enqueueRedisJobId(job._id.toString());
+/**
+ * Updates a `QUEUED` post log before worker execution.
+ */
+export async function updateQueuedInAppPost(params: {
+  tenantId: string;
+  postLogId: string;
+  postType?: PostType;
+  topic?: string;
+  caption?: string;
+  mediaUrl?: string;
+  scheduledTime?: Date;
+}): Promise<IPostLog> {
+  if (!mongoose.Types.ObjectId.isValid(params.postLogId)) {
+    throw new AppError('Invalid postLogId', 400, 'VALIDATION_ERROR');
+  }
+
+  const job = await PostLog.findOne({ _id: params.postLogId, tenantId: params.tenantId });
+  if (!job) {
+    throw new AppError('Post job not found', 404, 'NOT_FOUND');
+  }
+  if (job.status !== 'QUEUED') {
+    throw new AppError(
+      `Only QUEUED posts can be edited (current status: ${job.status})`,
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  if (params.postType && params.postType !== job.postType) {
+    assertChannelSupportsPostType(job.platform, params.postType);
+    job.postType = params.postType;
+  }
+  if (typeof params.topic === 'string') {
+    const cleanTopic = params.topic.trim();
+    if (!cleanTopic) {
+      throw new AppError('Topic cannot be empty', 400, 'VALIDATION_ERROR');
+    }
+    job.topic = cleanTopic;
+  }
+  if (typeof params.caption === 'string') {
+    job.generatedContent = params.caption.trim();
+  }
+  if (typeof params.mediaUrl === 'string') {
+    job.mediaUrl = params.mediaUrl.trim();
+  }
+  if (params.scheduledTime) {
+    job.scheduledTime = params.scheduledTime;
+  }
+
+  await job.save();
   return job;
+}
+
+/**
+ * Cancels/removes a `QUEUED` or `Failed` post job scoped to the active tenant.
+ */
+export async function cancelQueuedInAppPost(params: {
+  tenantId: string;
+  postLogId: string;
+}): Promise<void> {
+  if (!mongoose.Types.ObjectId.isValid(params.postLogId)) {
+    throw new AppError('Invalid postLogId', 400, 'VALIDATION_ERROR');
+  }
+
+  const job = await PostLog.findOne({ _id: params.postLogId, tenantId: params.tenantId });
+  if (!job) {
+    throw new AppError('Post job not found', 404, 'NOT_FOUND');
+  }
+  if (job.status !== 'QUEUED' && job.status !== 'Failed') {
+    throw new AppError(
+      `Only QUEUED or Failed posts can be removed (current status: ${job.status})`,
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  await PostLog.deleteOne({ _id: job._id, tenantId: params.tenantId });
 }
 
 /**
@@ -275,11 +453,9 @@ export async function executeClaimedPostJob(
     let costIsEstimated = job.costIsEstimated ?? true;
 
     if (!caption || (job.postType !== 'Text' && !mediaPath && !mediaUrl)) {
-      const docId =
-        workspace?.googleDocBrainId?.trim() ||
-        process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
-        '';
-      const brain = await getAiBrain(docId, { tenantId: job.tenantId });
+      const brain = await resolveWorkspaceBrainContent(workspace, {
+        tenantId: job.tenantId,
+      });
       const voiceOverride = await resolveWorkspaceVoiceOverride(workspace);
       const generated = await generateContentForPost({
         postType: job.postType,
@@ -523,14 +699,11 @@ export async function syncWorkspacePosts(
       workspace.googleSheetId?.trim() ||
       process.env.DEFAULT_GOOGLE_SHEET_ID?.trim() ||
       '';
-    const googleDocBrainId =
-      workspace.googleDocBrainId?.trim() ||
-      process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
-      '';
+    const hasConfiguredBrain = hasConfiguredWorkspaceAiBrain(workspace);
 
-    if (!googleSheetId || !googleDocBrainId) {
+    if (!googleSheetId || !hasConfiguredBrain) {
       throw new AppError(
-        `[${workspace.name}] Google Sheet ID and Google Doc Brain ID must be configured before syncing.`,
+        `[${workspace.name}] Google Sheet ID and an AI Brain (In-App or Google Doc) must be configured before syncing.`,
         400,
         'VALIDATION_ERROR',
       );
@@ -570,7 +743,9 @@ export async function syncWorkspacePosts(
       return summary;
     }
 
-    const brain = await getAiBrain(googleDocBrainId, { tenantId: workspace.tenantId });
+    const brain = await resolveWorkspaceBrainContent(workspace, {
+      tenantId: workspace.tenantId,
+    });
 
     for (const row of pendingRows) {
       const postId = row.postId || `ROW-${row.rowIndex}`;

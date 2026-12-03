@@ -3,10 +3,14 @@ import { rateLimitByTenant } from '../../middleware/rateLimit.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
+  cancelQueuedPostHandler,
   getDashboardMetricsHandler,
   getPostLogsHandler,
+  scheduleBulkPostsHandler,
   schedulePostHandler,
+  suggestTopicsHandler,
   syncPostsHandler,
+  updateQueuedPostHandler,
 } from './posts.controller.js';
 
 export const postsRouter = Router();
@@ -23,8 +27,20 @@ postsRouter.post(
   schedulePostHandler,
 );
 postsRouter.post(
+  '/schedule/bulk',
+  rateLimitByTenant({ keyPrefix: 'posts-schedule-bulk', limit: 20, windowSeconds: 60 }),
+  scheduleBulkPostsHandler,
+);
+postsRouter.post(
+  '/suggest-topics',
+  rateLimitByTenant({ keyPrefix: 'posts-suggest-topics', limit: 20, windowSeconds: 60 }),
+  suggestTopicsHandler,
+);
+postsRouter.post(
   '/sync',
   rateLimitByTenant({ keyPrefix: 'posts-sync', limit: 20, windowSeconds: 60 }),
   syncPostsHandler,
 );
+postsRouter.patch('/:postLogId', updateQueuedPostHandler);
+postsRouter.delete('/:postLogId', cancelQueuedPostHandler);
 postLogsRouter.get('/posts', getPostLogsHandler);

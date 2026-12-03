@@ -6,6 +6,7 @@ import {
   clearWorkspaceVoiceHandler,
   createWorkspaceHandler,
   deleteWorkspaceHandler,
+  generateWorkspaceAiBrainHandler,
   getLegacyWorkspaceHandler,
   listWorkspacesHandler,
   saveLegacyWorkspaceHandler,
@@ -20,6 +21,11 @@ workspacesRouter.use(requireAuth, requireTenantContext);
 legacyWorkspaceRouter.use(requireAuth, requireTenantContext);
 
 workspacesRouter.get('/', listWorkspacesHandler);
+workspacesRouter.post(
+  '/brain/generate',
+  requireTenantRole(['TENANT_ADMIN']),
+  generateWorkspaceAiBrainHandler,
+);
 workspacesRouter.post('/', requireTenantRole(['TENANT_ADMIN']), createWorkspaceHandler);
 workspacesRouter.put('/:id', requireTenantRole(['TENANT_ADMIN']), updateWorkspaceHandler);
 workspacesRouter.post(

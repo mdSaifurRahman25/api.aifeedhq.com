@@ -10,9 +10,11 @@ import {
   getActiveRunwareModels,
   getActiveTextModels,
 } from '../admin/platformSettings.service.js';
-import { getAiBrain } from '../google/brain.service.js';
 import { PostType } from '../posts/posts.model.js';
-import { resolveTenantWorkspace } from '../workspaces/workspaces.service.js';
+import {
+  resolveTenantWorkspace,
+  resolveWorkspaceBrainContent,
+} from '../workspaces/workspaces.service.js';
 import {
   checkFfmpegAvailable,
   renderImageWithHeadlineOverlay,
@@ -148,11 +150,9 @@ export async function resolveBrainContentForGeneration(params: {
   }
 
   const config = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
-  const docId =
-    config?.googleDocBrainId?.trim() ||
-    process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
-    '';
-  const brain = await getAiBrain(docId, { tenantId: params.tenantId });
+  const brain = await resolveWorkspaceBrainContent(config, {
+    tenantId: params.tenantId,
+  });
   return brain.content;
 }
 

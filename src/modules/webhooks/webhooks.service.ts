@@ -12,12 +12,15 @@ import {
   generateCommentReply,
   generateInboxReply,
 } from '../content/textGenerator.service.js';
-import { getAiBrain } from '../google/brain.service.js';
 import { MessengerConversation } from '../interactions/conversation.model.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
 import { PostLog } from '../posts/posts.model.js';
 import { isTenantActive } from '../posts/posts.service.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
+import {
+  hasConfiguredWorkspaceAiBrain,
+  resolveWorkspaceBrainContent,
+} from '../workspaces/workspaces.service.js';
 
 export interface MetaWebhookPayload {
   object?: string;
@@ -159,15 +162,12 @@ async function handleNormalizedCommentEvent(params: {
   }
 
   const accessToken = getDecryptedChannelToken(channel);
-  const docId =
-    workspace.googleDocBrainId?.trim() ||
-    process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
-    '';
+  const hasBrain = hasConfiguredWorkspaceAiBrain(workspace);
 
-  if (!accessToken || !docId) {
+  if (!accessToken || !hasBrain) {
     const reason = !accessToken
       ? 'Missing decrypted channel access token'
-      : 'Configure Google Doc AI Brain ID in Channels & Settings';
+      : 'Configure an In-App AI Brain or Google Doc AI Brain ID in Channels & Settings';
     console.warn(`[webhook:${channel.platform}] Comment skipped for channel=${channel.externalAccountId}: ${reason}`);
     await recordInteraction({
       channel,
@@ -204,7 +204,7 @@ async function handleNormalizedCommentEvent(params: {
   const adapter = getSocialChannelAdapter(channel.platform);
   try {
     const [brain, postCaption] = await Promise.all([
-      getAiBrain(docId, { tenantId: channel.tenantId }),
+      resolveWorkspaceBrainContent(workspace, { tenantId: channel.tenantId }),
       adapter.fetchPostCaption(params.postId, accessToken),
     ]);
 
@@ -286,15 +286,12 @@ async function handleNormalizedMessagingEvent(params: {
   }
 
   const accessToken = getDecryptedChannelToken(channel);
-  const docId =
-    workspace.googleDocBrainId?.trim() ||
-    process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
-    '';
+  const hasBrain = hasConfiguredWorkspaceAiBrain(workspace);
 
-  if (!accessToken || !docId) {
+  if (!accessToken || !hasBrain) {
     const reason = !accessToken
       ? 'Missing decrypted channel access token'
-      : 'Configure Google Doc AI Brain ID in Channels & Settings';
+      : 'Configure an In-App AI Brain or Google Doc AI Brain ID in Channels & Settings';
     console.warn(`[webhook:${channel.platform}] DM skipped for channel=${channel.externalAccountId}: ${reason}`);
     await recordInteraction({
       channel,
@@ -340,7 +337,9 @@ async function handleNormalizedMessagingEvent(params: {
   }));
 
   try {
-    const brain = await getAiBrain(docId, { tenantId: channel.tenantId });
+    const brain = await resolveWorkspaceBrainContent(workspace, {
+      tenantId: channel.tenantId,
+    });
     const aiReply = await generateInboxReply({
       brainContent: brain.content,
       history,

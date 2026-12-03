@@ -395,3 +395,118 @@ export async function generateInboxReply(params: {
 
   return content;
 }
+
+export interface AiBrainDraftInput {
+  brandName: string;
+  audience: string;
+  topics: string;
+  languageTone?: string;
+  avoidRules?: string;
+  extraNotes?: string;
+}
+
+/**
+ * Generates a structured Markdown AI Brain document from user-supplied brand & audience details.
+ */
+export async function generateAiBrainDraft(input: AiBrainDraftInput): Promise<{
+  content: string;
+  provider: TextProvider;
+  model: string;
+}> {
+  const brandName = input.brandName.trim();
+  const audience = input.audience.trim();
+  const topics = input.topics.trim();
+  if (!brandName || !audience || !topics) {
+    throw new AiConfigError(
+      'Brand/Page Name, Target Audience, and Core Topics are required to generate an AI Brain.',
+      400,
+    );
+  }
+
+  const systemPrompt =
+    'You are an expert social media strategist and prompt architect. Write a clear, structured Markdown AI Brain instruction manual for an automated social media AI engine. Include sections: 1. Brand Identity & Tone, 2. Target Audience, 3. Core Content Pillars & Guardrails, 4. Language & TTS-Friendly Voiceover Rules (remind the AI to avoid emojis, hashtags, and markdown symbols inside voiceoverScript), 5. Format Rules (Text, Image, Carousel, Reel, Story, Long_Video — remind visual prompts must be concise English with no embedded text), and 6. Comment & Messenger DM Auto-Reply Policy. Write the manual in the primary language requested by the user.';
+
+  const userPrompt = [
+    `Brand / Page Name: ${brandName}`,
+    `Target Audience: ${audience}`,
+    `Core Topics / Niche: ${topics}`,
+    input.languageTone?.trim() ? `Language & Tone: ${input.languageTone.trim()}` : '',
+    input.avoidRules?.trim() ? `Topics / Claims to Avoid: ${input.avoidRules.trim()}` : '',
+    input.extraNotes?.trim() ? `Additional Notes: ${input.extraNotes.trim()}` : '',
+    '',
+    'Return only the final Markdown AI Brain document (no extra commentary outside the document).',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { content, provider, model } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  return {
+    content: content.replace(/^```(?:markdown|md)?\s*/i, '').replace(/\s*```$/i, '').trim(),
+    provider,
+    model,
+  };
+}
+
+export interface SuggestedTopicItem {
+  postType: PostType;
+  topic: string;
+}
+
+/**
+ * Generates topic & format suggestions strictly aligned with the user's live AI Brain.
+ */
+export async function generateTopicSuggestionsFromBrain(params: {
+  brainContent: string;
+  count?: number;
+  preferredTypes?: PostType[];
+}): Promise<SuggestedTopicItem[]> {
+  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const count = Math.min(14, Math.max(1, Math.round(params.count || 7)));
+  const allowedTypes: PostType[] =
+    params.preferredTypes && params.preferredTypes.length > 0
+      ? params.preferredTypes
+      : ['Text', 'Image', 'Reel', 'Story', 'Long_Video'];
+
+  const userPrompt = [
+    `Generate ${count} engaging, distinct social media post ideas strictly aligned with your brand instructions above.`,
+    `Allowed postType values: ${allowedTypes.join(', ')}`,
+    '',
+    'Return ONLY a JSON object with this exact shape:',
+    '{"items": [{"postType": "Reel", "topic": "..."}]}',
+  ].join('\n');
+
+  const { content } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  const parsed = parseJsonObject<{
+    items?: Array<{ postType?: string; topic?: string }>;
+  }>(content);
+
+  const validSet = new Set<PostType>([
+    'Text',
+    'Image',
+    'Carousel',
+    'Reel',
+    'Story',
+    'Long_Video',
+  ]);
+  const results: SuggestedTopicItem[] = [];
+  for (const item of parsed.items || []) {
+    const cleanTopic = typeof item.topic === 'string' ? item.topic.trim() : '';
+    if (!cleanTopic) continue;
+    const rawType = (item.postType || 'Text').trim() as PostType;
+    const postType: PostType = validSet.has(rawType) ? rawType : allowedTypes[0] || 'Text';
+    results.push({ postType, topic: cleanTopic });
+  }
+
+  if (results.length === 0) {
+    throw new Error('AI did not return valid topic suggestions');
+  }
+  return results.slice(0, count);
+}

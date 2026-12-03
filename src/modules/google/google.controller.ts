@@ -3,10 +3,11 @@ import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { extractRequestTimeZone } from '../../core/timezone.js';
 import {
   resolveTenantWorkspace,
+  resolveWorkspaceBrainContent,
   resolveWorkspaceEffectiveTimeZone,
   resolveWorkspaceGoogleIds,
 } from '../workspaces/workspaces.service.js';
-import { getAiBrain, invalidateBrainCache } from './brain.service.js';
+import { invalidateBrainCache } from './brain.service.js';
 import { serializeBrainResponse, serializeSheetPreview } from './google.view.js';
 import { getSheetRows } from './sheets.service.js';
 
@@ -23,31 +24,39 @@ function extractWorkspaceId(req: Request): string | undefined {
 
 export async function getBrainHandler(req: Request, res: Response): Promise<void> {
   try {
-    const { googleDocBrainId } = await resolveWorkspaceGoogleIds(
+    const workspace = await resolveTenantWorkspace(
       req.tenant!.id,
       extractWorkspaceId(req),
     );
-    const brain = await getAiBrain(googleDocBrainId, { tenantId: req.tenant!.id });
+    const brain = await resolveWorkspaceBrainContent(workspace, {
+      tenantId: req.tenant!.id,
+    });
     sendApiSuccess(req, res, serializeBrainResponse(brain));
   } catch (err) {
-    sendControllerError(res, err, 'Failed to fetch Google Doc AI Brain');
+    sendControllerError(res, err, 'Failed to fetch AI Brain');
   }
 }
 
 export async function refreshBrainHandler(req: Request, res: Response): Promise<void> {
   try {
-    const { googleDocBrainId } = await resolveWorkspaceGoogleIds(
+    const workspace = await resolveTenantWorkspace(
       req.tenant!.id,
       extractWorkspaceId(req),
     );
-    await invalidateBrainCache(googleDocBrainId, req.tenant!.id);
-    const brain = await getAiBrain(googleDocBrainId, {
+    if (workspace?.aiBrainSource !== 'in_app') {
+      const { googleDocBrainId } = await resolveWorkspaceGoogleIds(
+        req.tenant!.id,
+        extractWorkspaceId(req),
+      );
+      await invalidateBrainCache(googleDocBrainId, req.tenant!.id);
+    }
+    const brain = await resolveWorkspaceBrainContent(workspace, {
       forceRefresh: true,
       tenantId: req.tenant!.id,
     });
     sendApiSuccess(req, res, serializeBrainResponse(brain, true));
   } catch (err) {
-    sendControllerError(res, err, 'Failed to refresh Google Doc AI Brain');
+    sendControllerError(res, err, 'Failed to refresh AI Brain');
   }
 }
 

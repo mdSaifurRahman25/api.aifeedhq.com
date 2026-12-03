@@ -1,6 +1,6 @@
 import { docs_v1 } from 'googleapis';
 import { cacheDel, cacheGetJson, cacheSetJson } from '../../config/redis.js';
-import { getDocsClient, GoogleConfigError } from './googleAuth.service.js';
+import { getDocsClient, GoogleConfigError, mapGoogleApiError } from './googleAuth.service.js';
 
 const BRAIN_CACHE_TTL_SECONDS = 5 * 60;
 const BRAIN_CACHE_TTL_MS = BRAIN_CACHE_TTL_SECONDS * 1000;
@@ -96,8 +96,13 @@ export async function getAiBrain(
   }
 
   const docs = getDocsClient();
-  const response = await docs.documents.get({ documentId: docId });
-  const doc = response.data;
+  let doc: docs_v1.Schema$Document;
+  try {
+    const response = await docs.documents.get({ documentId: docId });
+    doc = response.data;
+  } catch (err) {
+    mapGoogleApiError(err, 'Google Doc AI Brain');
+  }
 
   const lines = extractStructuralElements(doc.body?.content);
   const content = lines.join('\n').trim();
@@ -112,7 +117,9 @@ export async function getAiBrain(
     expiresAt,
   };
 
-  await cacheSetJson(key, record, BRAIN_CACHE_TTL_SECONDS);
+  if (content) {
+    await cacheSetJson(key, record, BRAIN_CACHE_TTL_SECONDS);
+  }
 
   return {
     ...record,

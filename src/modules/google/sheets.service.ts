@@ -1,6 +1,6 @@
 import { normalizeTimeZone, parseZonedDateTime } from '../../core/timezone.js';
 import { PostStatus, PostType } from '../posts/posts.model.js';
-import { getSheetsClient, GoogleConfigError } from './googleAuth.service.js';
+import { getSheetsClient, GoogleConfigError, mapGoogleApiError } from './googleAuth.service.js';
 
 export const SHEET_COLUMNS = [
   'Post_ID',
@@ -84,17 +84,21 @@ function normalizeStatus(raw: string): PostStatus {
 
 async function resolveSheetMeta(spreadsheetId: string, preferredTitle?: string) {
   const sheets = getSheetsClient();
-  const meta = await sheets.spreadsheets.get({
-    spreadsheetId,
-    fields: 'properties.title,sheets.properties.title',
-  });
+  try {
+    const meta = await sheets.spreadsheets.get({
+      spreadsheetId,
+      fields: 'properties.title,sheets.properties.title',
+    });
 
-  const firstTitle = meta.data.sheets?.[0]?.properties?.title;
-  const sheetTitle = preferredTitle || firstTitle || 'Sheet1';
-  return {
-    spreadsheetTitle: meta.data.properties?.title || spreadsheetId,
-    sheetTitle,
-  };
+    const firstTitle = meta.data.sheets?.[0]?.properties?.title;
+    const sheetTitle = preferredTitle || firstTitle || 'Sheet1';
+    return {
+      spreadsheetTitle: meta.data.properties?.title || spreadsheetId,
+      sheetTitle,
+    };
+  } catch (err) {
+    mapGoogleApiError(err, 'Google Sheet');
+  }
 }
 
 /**
@@ -255,11 +259,15 @@ export async function updateSheetRow(
     return;
   }
 
-  await sheets.spreadsheets.values.batchUpdate({
-    spreadsheetId,
-    requestBody: {
-      valueInputOption: 'USER_ENTERED',
-      data,
-    },
-  });
+  try {
+    await sheets.spreadsheets.values.batchUpdate({
+      spreadsheetId,
+      requestBody: {
+        valueInputOption: 'USER_ENTERED',
+        data,
+      },
+    });
+  } catch (err) {
+    mapGoogleApiError(err, 'Google Sheet');
+  }
 }
