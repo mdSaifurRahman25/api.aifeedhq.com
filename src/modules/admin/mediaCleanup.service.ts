@@ -12,12 +12,16 @@ import {
 } from '../../core/storage.js';
 import { PlatformRole } from '../../core/userLookup.js';
 import { PostLog } from '../posts/posts.model.js';
+import { UserProfile } from '../profile/profile.model.js';
+import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import { AuditLog } from './auditLog.model.js';
 import { getActiveMediaRetentionPolicy } from './platformSettings.service.js';
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-const ORPHAN_TEMP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+const ORPHAN_TEMP_MAX_AGE_MS = 24 * HOUR_MS;
 const CLEANUP_LOCK_KEY = 'lock:media:cleanup';
+const VIDEO_EXT_REGEX = /\.(mp4|mov|webm)(?:$|[?#])/i;
 
 export interface FolderUsageStats {
   count: number;
@@ -27,6 +31,7 @@ export interface FolderUsageStats {
 export interface MediaStorageSummary {
   storageProvider: 'r2' | 'local';
   policy: {
+    publishedVideoRetentionHours: number;
     publishedMediaRetentionDays: number;
     failedMediaRetentionDays: number;
   };
@@ -43,6 +48,8 @@ export interface MediaStorageSummary {
   };
   posts: {
     eligiblePublishedCount: number;
+    eligiblePublishedVideoCount: number;
+    eligiblePublishedImageCount: number;
     eligibleFailedCount: number;
     totalPublishedWithMediaCount: number;
     totalFailedWithMediaCount: number;
@@ -53,6 +60,7 @@ export interface MediaStorageSummary {
 export interface MediaCleanupResult {
   ignoreAgeLimit: boolean;
   policy: {
+    publishedVideoRetentionHours: number;
     publishedMediaRetentionDays: number;
     failedMediaRetentionDays: number;
   };
@@ -99,6 +107,38 @@ function nonEmptyMediaFilter() {
   };
 }
 
+function buildPublishedVideoMatch(): Record<string, unknown> {
+  return {
+    $or: [
+      { postType: { $in: ['Reel', 'Long_Video'] } },
+      {
+        postType: 'Story',
+        $or: [
+          { mediaUrl: { $regex: VIDEO_EXT_REGEX } },
+          { mediaPath: { $regex: VIDEO_EXT_REGEX } },
+        ],
+      },
+    ],
+  };
+}
+
+function buildPublishedExpiredClause(
+  videoCutoff: Date,
+  imageCutoff: Date,
+): Record<string, unknown> {
+  return {
+    status: 'Published',
+    $or: [
+      {
+        $and: [buildPublishedVideoMatch(), { updatedAt: { $lte: videoCutoff } }],
+      },
+      {
+        $and: [{ $nor: [buildPublishedVideoMatch()] }, { updatedAt: { $lte: imageCutoff } }],
+      },
+    ],
+  };
+}
+
 /**
  * Computes current hosting disk usage across `uploads/*` and counts media eligible for purge.
  */
@@ -106,7 +146,12 @@ export async function getMediaStorageSummary(): Promise<MediaStorageSummary> {
   const uploadsRoot = getUploadsRootDir();
   const policy = await getActiveMediaRetentionPolicy();
   const now = Date.now();
-  const publishedCutoff = new Date(now - policy.publishedMediaRetentionDays * DAY_MS);
+  const publishedVideoCutoff = new Date(
+    now - policy.publishedVideoRetentionHours * HOUR_MS,
+  );
+  const publishedImageCutoff = new Date(
+    now - policy.publishedMediaRetentionDays * DAY_MS,
+  );
   const failedCutoff = new Date(now - policy.failedMediaRetentionDays * DAY_MS);
 
   const [
@@ -114,7 +159,8 @@ export async function getMediaStorageSummary(): Promise<MediaStorageSummary> {
     videos,
     stories,
     voices,
-    eligiblePublishedCount,
+    eligiblePublishedVideoCount,
+    eligiblePublishedImageCount,
     eligibleFailedCount,
     totalPublishedWithMediaCount,
     totalFailedWithMediaCount,
@@ -125,9 +171,18 @@ export async function getMediaStorageSummary(): Promise<MediaStorageSummary> {
     scanDirectoryStats(path.join(uploadsRoot, 'stories')),
     scanDirectoryStats(path.join(uploadsRoot, 'voices')),
     PostLog.countDocuments({
-      status: 'Published',
-      updatedAt: { $lte: publishedCutoff },
-      ...nonEmptyMediaFilter(),
+      $and: [
+        nonEmptyMediaFilter(),
+        { status: 'Published', updatedAt: { $lte: publishedVideoCutoff } },
+        buildPublishedVideoMatch(),
+      ],
+    }),
+    PostLog.countDocuments({
+      $and: [
+        nonEmptyMediaFilter(),
+        { status: 'Published', updatedAt: { $lte: publishedImageCutoff } },
+        { $nor: [buildPublishedVideoMatch()] },
+      ],
     }),
     PostLog.countDocuments({
       status: 'Failed',
@@ -163,7 +218,9 @@ export async function getMediaStorageSummary(): Promise<MediaStorageSummary> {
       voicesCount: voices.count,
     },
     posts: {
-      eligiblePublishedCount,
+      eligiblePublishedCount: eligiblePublishedVideoCount + eligiblePublishedImageCount,
+      eligiblePublishedVideoCount,
+      eligiblePublishedImageCount,
       eligibleFailedCount,
       totalPublishedWithMediaCount,
       totalFailedWithMediaCount,
@@ -206,12 +263,13 @@ async function cleanupOrphanTempDirectories(maxAgeMs: number): Promise<{
 
 async function cleanupOrphanUploadFiles(params: {
   protectedLocalPaths: Set<string>;
-  maxAgeMs: number;
+  videoMaxAgeMs: number;
+  imageMaxAgeMs: number;
 }): Promise<{ deletedCount: number; freedBytes: number }> {
   let deletedCount = 0;
   let freedBytes = 0;
   const uploadsRoot = getUploadsRootDir();
-  const cutoffMs = Date.now() - params.maxAgeMs;
+  const nowMs = Date.now();
 
   for (const subdir of ['images', 'videos', 'stories'] as const) {
     const dirPath = path.join(uploadsRoot, subdir);
@@ -222,7 +280,12 @@ async function cleanupOrphanUploadFiles(params: {
         const fullPath = path.resolve(dirPath, entry.name);
         if (params.protectedLocalPaths.has(fullPath)) continue;
         const stat = await fs.stat(fullPath).catch(() => null);
-        if (!stat || stat.mtimeMs > cutoffMs) continue;
+        if (!stat) continue;
+        const maxAgeMs =
+          subdir === 'videos' || (subdir === 'stories' && VIDEO_EXT_REGEX.test(entry.name))
+            ? params.videoMaxAgeMs
+            : params.imageMaxAgeMs;
+        if (stat.mtimeMs > nowMs - maxAgeMs) continue;
         await fs.rm(fullPath, { force: true });
         deletedCount += 1;
         freedBytes += stat.size;
@@ -236,8 +299,8 @@ async function cleanupOrphanUploadFiles(params: {
 }
 
 /**
- * Permanently purges expired `Published` and `Failed` media assets without keeping shadow copies.
- * Never removes `uploads/voices` brand voice samples or media used by active/scheduled posts.
+ * Permanently purges expired `Published` (24h videos, 7d images) and `Failed` media assets.
+ * Never removes `uploads/voices`, user profile avatars, or media referenced by `Pending`/`QUEUED`/`Processing`/`Scheduled` posts.
  */
 export async function runMediaRetentionCleanup(options: {
   ignoreAgeLimit?: boolean;
@@ -275,7 +338,10 @@ export async function runMediaRetentionCleanup(options: {
     const ignoreAgeLimit = Boolean(options.ignoreAgeLimit);
     const policy = await getActiveMediaRetentionPolicy();
     const now = new Date();
-    const publishedCutoff = new Date(
+    const publishedVideoCutoff = new Date(
+      now.getTime() - policy.publishedVideoRetentionHours * HOUR_MS,
+    );
+    const publishedImageCutoff = new Date(
       now.getTime() - policy.publishedMediaRetentionDays * DAY_MS,
     );
     const failedCutoff = new Date(
@@ -297,10 +363,7 @@ export async function runMediaRetentionCleanup(options: {
             nonEmptyMediaFilter(),
             {
               $or: [
-                {
-                  status: 'Published',
-                  updatedAt: { $lte: publishedCutoff },
-                },
+                buildPublishedExpiredClause(publishedVideoCutoff, publishedImageCutoff),
                 {
                   status: 'Failed',
                   updatedAt: { $lte: failedCutoff },
@@ -323,14 +386,22 @@ export async function runMediaRetentionCleanup(options: {
 
     const eligibleIds = eligiblePosts.map((p) => p._id);
 
-    // Protect any file/URL still referenced by active, scheduled, or non-expired posts.
+    // Protect any file/URL still referenced by active/scheduled/queued posts, profile avatars, or brand voices.
     const remainingQuery: Record<string, unknown> = {
       ...(eligibleIds.length > 0 ? { _id: { $nin: eligibleIds } } : {}),
       ...nonEmptyMediaFilter(),
     };
-    const remainingPosts = await PostLog.find(remainingQuery)
-      .select('mediaPath mediaUrl')
-      .lean<Array<{ mediaPath?: string; mediaUrl?: string }>>();
+    const [remainingPosts, profilesWithAvatar, workspacesWithVoice] = await Promise.all([
+      PostLog.find(remainingQuery)
+        .select('mediaPath mediaUrl')
+        .lean<Array<{ mediaPath?: string; mediaUrl?: string }>>(),
+      UserProfile.find({ avatarUrl: { $exists: true, $ne: '' } })
+        .select('avatarUrl')
+        .lean<Array<{ avatarUrl?: string }>>(),
+      WorkspaceConfig.find({ voiceSampleUrl: { $exists: true, $ne: '' } })
+        .select('voiceSampleUrl')
+        .lean<Array<{ voiceSampleUrl?: string }>>(),
+    ]);
 
     const protectedLocalPaths = new Set<string>();
     const protectedUrls = new Set<string>();
@@ -338,6 +409,20 @@ export async function runMediaRetentionCleanup(options: {
       const local = resolveManagedMediaLocalPath(p.mediaPath, p.mediaUrl);
       if (local) protectedLocalPaths.add(local);
       if (p.mediaUrl?.trim()) protectedUrls.add(p.mediaUrl.trim());
+    }
+    for (const profile of profilesWithAvatar) {
+      const url = profile.avatarUrl?.trim();
+      if (!url) continue;
+      protectedUrls.add(url);
+      const local = resolveManagedMediaLocalPath(undefined, url);
+      if (local) protectedLocalPaths.add(local);
+    }
+    for (const ws of workspacesWithVoice) {
+      const url = ws.voiceSampleUrl?.trim();
+      if (!url) continue;
+      protectedUrls.add(url);
+      const local = resolveManagedMediaLocalPath(undefined, url);
+      if (local) protectedLocalPaths.add(local);
     }
 
     let purgedPublishedPosts = 0;
@@ -382,16 +467,20 @@ export async function runMediaRetentionCleanup(options: {
       );
     }
 
-    const orphanUploadMaxAgeMs = ignoreAgeLimit
-      ? 60 * 60 * 1000
-      : Math.min(policy.publishedMediaRetentionDays, policy.failedMediaRetentionDays) * DAY_MS;
+    const orphanVideoMaxAgeMs = ignoreAgeLimit
+      ? HOUR_MS
+      : policy.publishedVideoRetentionHours * HOUR_MS;
+    const orphanImageMaxAgeMs = ignoreAgeLimit
+      ? HOUR_MS
+      : policy.publishedMediaRetentionDays * DAY_MS;
 
     const [orphanUploads, orphanTemps] = await Promise.all([
       cleanupOrphanUploadFiles({
         protectedLocalPaths,
-        maxAgeMs: orphanUploadMaxAgeMs,
+        videoMaxAgeMs: orphanVideoMaxAgeMs,
+        imageMaxAgeMs: orphanImageMaxAgeMs,
       }),
-      cleanupOrphanTempDirectories(ignoreAgeLimit ? 60 * 60 * 1000 : ORPHAN_TEMP_MAX_AGE_MS),
+      cleanupOrphanTempDirectories(ignoreAgeLimit ? HOUR_MS : ORPHAN_TEMP_MAX_AGE_MS),
     ]);
 
     freedBytes += orphanUploads.freedBytes + orphanTemps.freedBytes;

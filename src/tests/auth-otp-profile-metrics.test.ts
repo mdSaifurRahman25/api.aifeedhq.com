@@ -902,63 +902,112 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(resetRes.status, 200, resetRes.rawText);
     assert.equal(resetRes.json.data.settings.source, 'defaults');
 
-    // 8b. Verify Media Storage Retention (30d Published / 7d Failed) & Clean Now hard-delete
+    // 8b. Verify Media Storage Retention (24h Published Videos / 7d Published Images / 7d Failed)
     const uploadsVideosDir = path.resolve(process.cwd(), 'uploads', 'videos');
+    const uploadsImagesDir = path.resolve(process.cwd(), 'uploads', 'images');
     const uploadsVoicesDir = path.resolve(process.cwd(), 'uploads', 'voices');
     await fs.mkdir(uploadsVideosDir, { recursive: true });
+    await fs.mkdir(uploadsImagesDir, { recursive: true });
     await fs.mkdir(uploadsVoicesDir, { recursive: true });
 
-    const oldPubPath = path.join(uploadsVideosDir, `test-pub-old-${runTag}.mp4`);
-    const freshPubPath = path.join(uploadsVideosDir, `test-pub-fresh-${runTag}.mp4`);
+    const oldVideoPath = path.join(uploadsVideosDir, `test-reel-old-${runTag}.mp4`);
+    const freshVideoPath = path.join(uploadsVideosDir, `test-long-fresh-${runTag}.mp4`);
+    const oldImagePath = path.join(uploadsImagesDir, `test-img-old-${runTag}.png`);
+    const freshImagePath = path.join(uploadsImagesDir, `test-img-fresh-${runTag}.png`);
     const oldFailPath = path.join(uploadsVideosDir, `test-fail-old-${runTag}.mp4`);
     const oldSchedPath = path.join(uploadsVideosDir, `test-sched-old-${runTag}.mp4`);
+    const queuedVideoPath = path.join(uploadsVideosDir, `test-queued-${runTag}.mp4`);
     const protectedVoicePath = path.join(uploadsVoicesDir, `test-voice-${runTag}.mp3`);
+    const protectedAvatarPath = path.join(uploadsImagesDir, `test-avatar-${runTag}.png`);
 
     await Promise.all([
-      fs.writeFile(oldPubPath, Buffer.alloc(2048, 1)),
-      fs.writeFile(freshPubPath, Buffer.alloc(2048, 2)),
-      fs.writeFile(oldFailPath, Buffer.alloc(2048, 3)),
-      fs.writeFile(oldSchedPath, Buffer.alloc(2048, 4)),
-      fs.writeFile(protectedVoicePath, Buffer.alloc(2048, 5)),
+      fs.writeFile(oldVideoPath, Buffer.alloc(2048, 1)),
+      fs.writeFile(freshVideoPath, Buffer.alloc(2048, 2)),
+      fs.writeFile(oldImagePath, Buffer.alloc(2048, 3)),
+      fs.writeFile(freshImagePath, Buffer.alloc(2048, 4)),
+      fs.writeFile(oldFailPath, Buffer.alloc(2048, 5)),
+      fs.writeFile(oldSchedPath, Buffer.alloc(2048, 6)),
+      fs.writeFile(queuedVideoPath, Buffer.alloc(2048, 7)),
+      fs.writeFile(protectedVoicePath, Buffer.alloc(2048, 8)),
+      fs.writeFile(protectedAvatarPath, Buffer.alloc(2048, 9)),
     ]);
 
-    const dayMs = 24 * 60 * 60 * 1000;
-    const oldPubDate = new Date(Date.now() - 31 * dayMs);
-    const freshPubDate = new Date(Date.now() - 5 * dayMs);
+    const hourMs = 60 * 60 * 1000;
+    const dayMs = 24 * hourMs;
+    const oldVideoDate = new Date(Date.now() - 25 * hourMs);
+    const freshVideoDate = new Date(Date.now() - 12 * hourMs);
+    const oldImageDate = new Date(Date.now() - 8 * dayMs);
+    const freshImageDate = new Date(Date.now() - 3 * dayMs);
     const oldFailDate = new Date(Date.now() - 8 * dayMs);
     const oldSchedDate = new Date(Date.now() - 40 * dayMs);
 
     try {
+      await UserProfile.findOneAndUpdate(
+        { userId: usUserId },
+        { $set: { avatarUrl: `http://localhost:5000/uploads/images/${path.basename(protectedAvatarPath)}` } },
+        { upsert: true },
+      );
+
       const createdPosts = await PostLog.collection.insertMany([
         {
           userId: usUserId,
           tenantId: usTenantId,
           workspaceId: wsCreate.json.data.workspace.id,
           platform: 'facebook',
-          postId: `purge-pub-old-${runTag}`,
+          postId: `purge-vid-old-${runTag}`,
           postType: 'Reel',
-          topic: 'Old published reel',
-          mediaPath: oldPubPath,
-          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(oldPubPath)}`,
+          topic: 'Old published reel (>24h)',
+          mediaPath: oldVideoPath,
+          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(oldVideoPath)}`,
           status: 'Published',
-          scheduledTime: oldPubDate,
-          createdAt: oldPubDate,
-          updatedAt: oldPubDate,
+          scheduledTime: oldVideoDate,
+          createdAt: oldVideoDate,
+          updatedAt: oldVideoDate,
         },
         {
           userId: usUserId,
           tenantId: usTenantId,
           workspaceId: wsCreate.json.data.workspace.id,
           platform: 'facebook',
-          postId: `purge-pub-fresh-${runTag}`,
-          postType: 'Reel',
-          topic: 'Fresh published reel',
-          mediaPath: freshPubPath,
-          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(freshPubPath)}`,
+          postId: `purge-vid-fresh-${runTag}`,
+          postType: 'Long_Video',
+          topic: 'Fresh published long video (<24h)',
+          mediaPath: freshVideoPath,
+          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(freshVideoPath)}`,
           status: 'Published',
-          scheduledTime: freshPubDate,
-          createdAt: freshPubDate,
-          updatedAt: freshPubDate,
+          scheduledTime: freshVideoDate,
+          createdAt: freshVideoDate,
+          updatedAt: freshVideoDate,
+        },
+        {
+          userId: usUserId,
+          tenantId: usTenantId,
+          workspaceId: wsCreate.json.data.workspace.id,
+          platform: 'facebook',
+          postId: `purge-img-old-${runTag}`,
+          postType: 'Image',
+          topic: 'Old published social image (>7d)',
+          mediaPath: oldImagePath,
+          mediaUrl: `http://localhost:5000/uploads/images/${path.basename(oldImagePath)}`,
+          status: 'Published',
+          scheduledTime: oldImageDate,
+          createdAt: oldImageDate,
+          updatedAt: oldImageDate,
+        },
+        {
+          userId: usUserId,
+          tenantId: usTenantId,
+          workspaceId: wsCreate.json.data.workspace.id,
+          platform: 'facebook',
+          postId: `purge-img-fresh-${runTag}`,
+          postType: 'Image',
+          topic: 'Fresh published social image (<7d)',
+          mediaPath: freshImagePath,
+          mediaUrl: `http://localhost:5000/uploads/images/${path.basename(freshImagePath)}`,
+          status: 'Published',
+          scheduledTime: freshImageDate,
+          createdAt: freshImageDate,
+          updatedAt: freshImageDate,
         },
         {
           userId: usUserId,
@@ -967,7 +1016,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
           platform: 'facebook',
           postId: `purge-fail-old-${runTag}`,
           postType: 'Reel',
-          topic: 'Old failed reel',
+          topic: 'Old failed reel (>7d)',
           mediaPath: oldFailPath,
           mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(oldFailPath)}`,
           status: 'Failed',
@@ -981,8 +1030,8 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
           workspaceId: wsCreate.json.data.workspace.id,
           platform: 'facebook',
           postId: `purge-sched-old-${runTag}`,
-          postType: 'Reel',
-          topic: 'Scheduled reel must stay protected',
+          postType: 'Long_Video',
+          topic: 'Scheduled long video must stay protected',
           mediaPath: oldSchedPath,
           mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(oldSchedPath)}`,
           status: 'Scheduled',
@@ -990,22 +1039,48 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
           createdAt: oldSchedDate,
           updatedAt: oldSchedDate,
         },
+        {
+          userId: usUserId,
+          tenantId: usTenantId,
+          workspaceId: wsCreate.json.data.workspace.id,
+          platform: 'facebook',
+          postId: `purge-queued-${runTag}`,
+          postType: 'Reel',
+          topic: 'Queued reel must stay protected',
+          mediaPath: queuedVideoPath,
+          mediaUrl: `http://localhost:5000/uploads/videos/${path.basename(queuedVideoPath)}`,
+          status: 'QUEUED',
+          scheduledTime: new Date(Date.now() + 5 * dayMs),
+          createdAt: oldSchedDate,
+          updatedAt: oldSchedDate,
+        },
       ]);
-      assert.equal(createdPosts.insertedCount, 4);
+      assert.equal(createdPosts.insertedCount, 7);
 
       const summaryBefore = await apiRequest<{
         ok: boolean;
         data: {
           storage: {
-            policy: { publishedMediaRetentionDays: number; failedMediaRetentionDays: number };
-            posts: { eligiblePublishedCount: number; eligibleFailedCount: number };
+            policy: {
+              publishedVideoRetentionHours: number;
+              publishedMediaRetentionDays: number;
+              failedMediaRetentionDays: number;
+            };
+            posts: {
+              eligiblePublishedCount: number;
+              eligiblePublishedVideoCount: number;
+              eligiblePublishedImageCount: number;
+              eligibleFailedCount: number;
+            };
           };
         };
       }>('/api/v1/admin/storage/summary', { cookie: usCookie });
       assert.equal(summaryBefore.status, 200, summaryBefore.rawText);
-      assert.equal(summaryBefore.json.data.storage.policy.publishedMediaRetentionDays, 30);
+      assert.equal(summaryBefore.json.data.storage.policy.publishedVideoRetentionHours, 24);
+      assert.equal(summaryBefore.json.data.storage.policy.publishedMediaRetentionDays, 7);
       assert.equal(summaryBefore.json.data.storage.policy.failedMediaRetentionDays, 7);
-      assert.ok(summaryBefore.json.data.storage.posts.eligiblePublishedCount >= 1);
+      assert.ok(summaryBefore.json.data.storage.posts.eligiblePublishedVideoCount >= 1);
+      assert.ok(summaryBefore.json.data.storage.posts.eligiblePublishedImageCount >= 1);
       assert.ok(summaryBefore.json.data.storage.posts.eligibleFailedCount >= 1);
 
       const cleanPolicyRes = await apiRequest<{
@@ -1024,40 +1099,52 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         body: { ignoreAgeLimit: false, tenantId: usTenantId },
       });
       assert.equal(cleanPolicyRes.status, 200, cleanPolicyRes.rawText);
-      assert.equal(cleanPolicyRes.json.data.cleanup.purgedPublishedPosts, 1);
+      assert.equal(cleanPolicyRes.json.data.cleanup.purgedPublishedPosts, 2);
       assert.equal(cleanPolicyRes.json.data.cleanup.purgedFailedPosts, 1);
-      assert.equal(cleanPolicyRes.json.data.cleanup.deletedFilesCount, 2);
-      assert.ok(cleanPolicyRes.json.data.cleanup.freedBytes >= 4096);
+      assert.equal(cleanPolicyRes.json.data.cleanup.deletedFilesCount, 3);
+      assert.ok(cleanPolicyRes.json.data.cleanup.freedBytes >= 6144);
 
-      // Expired files are hard-deleted; fresh Published, Scheduled, and Brand Voice remain intact
-      await assert.rejects(() => fs.stat(oldPubPath));
+      // Expired video (>24h), expired image (>7d), and old failed (>7d) are hard-deleted;
+      // Fresh video (<24h), fresh image (<7d), Scheduled/Queued, Voice, and Profile Avatar remain intact
+      await assert.rejects(() => fs.stat(oldVideoPath));
+      await assert.rejects(() => fs.stat(oldImagePath));
       await assert.rejects(() => fs.stat(oldFailPath));
-      await fs.stat(freshPubPath);
+      await fs.stat(freshVideoPath);
+      await fs.stat(freshImagePath);
       await fs.stat(oldSchedPath);
+      await fs.stat(queuedVideoPath);
       await fs.stat(protectedVoicePath);
+      await fs.stat(protectedAvatarPath);
 
-      const purgedOldPubDoc = await PostLog.findOne({ postId: `purge-pub-old-${runTag}` }).lean();
-      assert.equal(purgedOldPubDoc?.mediaPath, '');
-      assert.equal(purgedOldPubDoc?.mediaUrl, '');
-      assert.ok(purgedOldPubDoc?.mediaPurgedAt);
+      const purgedOldVidDoc = await PostLog.findOne({ postId: `purge-vid-old-${runTag}` }).lean();
+      assert.equal(purgedOldVidDoc?.mediaPath, '');
+      assert.equal(purgedOldVidDoc?.mediaUrl, '');
+      assert.ok(purgedOldVidDoc?.mediaPurgedAt);
 
-      // Clean Now with ignoreAgeLimit=true also purges fresh Published while protecting Scheduled & Voice
+      // Clean Now with ignoreAgeLimit=true purges fresh Published while protecting Scheduled, Queued, Voice & Avatar
       const cleanAllRes = await apiRequest<{ ok: boolean }>('/api/v1/admin/storage/clean-now', {
         method: 'POST',
         cookie: usCookie,
         body: { ignoreAgeLimit: true, tenantId: usTenantId },
       });
       assert.equal(cleanAllRes.status, 200, cleanAllRes.rawText);
-      await assert.rejects(() => fs.stat(freshPubPath));
+      await assert.rejects(() => fs.stat(freshVideoPath));
+      await assert.rejects(() => fs.stat(freshImagePath));
       await fs.stat(oldSchedPath);
+      await fs.stat(queuedVideoPath);
       await fs.stat(protectedVoicePath);
+      await fs.stat(protectedAvatarPath);
     } finally {
       await Promise.all([
-        fs.rm(oldPubPath, { force: true }).catch(() => {}),
-        fs.rm(freshPubPath, { force: true }).catch(() => {}),
+        fs.rm(oldVideoPath, { force: true }).catch(() => {}),
+        fs.rm(freshVideoPath, { force: true }).catch(() => {}),
+        fs.rm(oldImagePath, { force: true }).catch(() => {}),
+        fs.rm(freshImagePath, { force: true }).catch(() => {}),
         fs.rm(oldFailPath, { force: true }).catch(() => {}),
         fs.rm(oldSchedPath, { force: true }).catch(() => {}),
+        fs.rm(queuedVideoPath, { force: true }).catch(() => {}),
         fs.rm(protectedVoicePath, { force: true }).catch(() => {}),
+        fs.rm(protectedAvatarPath, { force: true }).catch(() => {}),
       ]);
     }
 

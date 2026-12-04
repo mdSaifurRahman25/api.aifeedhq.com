@@ -111,7 +111,7 @@ export function startSchedulerCron(options: { force?: boolean } = {}): void {
     });
   }
   if (!cleanupCronTask) {
-    cleanupCronTask = cron.schedule('0 3 * * *', () => {
+    cleanupCronTask = cron.schedule('0 * * * *', () => {
       void runMediaRetentionCleanup({ ignoreAgeLimit: false })
         .then((res) => {
           if (res.deletedFilesCount > 0 || res.deletedOrphanFilesCount > 0 || res.deletedTempDirsCount > 0) {
@@ -128,7 +128,7 @@ export function startSchedulerCron(options: { force?: boolean } = {}): void {
     });
   }
   console.log(
-    `[worker:${WORKER_INSTANCE_ID}] Redis-coordinated scheduler active (sync: */10 * * * *, queue+stories: * * * * *, media-cleanup: 0 3 * * *)`,
+    `[worker:${WORKER_INSTANCE_ID}] Redis-coordinated scheduler active (sync: */10 * * * *, queue+stories: * * * * *, media-cleanup: 0 * * * *)`,
   );
 }
 
