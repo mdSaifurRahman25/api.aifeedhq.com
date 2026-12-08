@@ -545,60 +545,103 @@ export function formatAssLineWithLanguageFonts(
 interface HeadlineOverlayTheme {
   id: string;
   position: 'bottom' | 'top';
+  layout: 'full-band' | 'floating-card' | 'boxless';
   bandColor: string;
   accentColor: string;
   assPrimaryColor: string;
   assOutlineColor: string;
+  outlineWidth: number;
+  shadowDepth: number;
 }
 
 const HEADLINE_OVERLAY_THEMES: readonly HeadlineOverlayTheme[] = [
   {
-    id: 'bottom-indigo',
+    id: 'floating-white-indigo',
     position: 'bottom',
-    bandColor: '#0B1120@0.86',
-    accentColor: '#9810FA@1.0',
-    assPrimaryColor: '&H00FFFFFF',
-    assOutlineColor: '&H00120B1C',
+    layout: 'floating-card',
+    bandColor: '#FFFFFF@0.95',
+    accentColor: '#4F39F6@1.0',
+    assPrimaryColor: '&H002A170F',
+    assOutlineColor: '&H00FFFFFF',
+    outlineWidth: 1.0,
+    shadowDepth: 0,
   },
   {
-    id: 'top-editorial-light',
+    id: 'boxless-white-clean',
+    position: 'bottom',
+    layout: 'boxless',
+    bandColor: '',
+    accentColor: '',
+    assPrimaryColor: '&H00FFFFFF',
+    assOutlineColor: '&H00000000',
+    outlineWidth: 3.6,
+    shadowDepth: 2.4,
+  },
+  {
+    id: 'floating-gold-crimson',
+    position: 'bottom',
+    layout: 'floating-card',
+    bandColor: '#FACC15@0.95',
+    accentColor: '#DC2626@1.0',
+    assPrimaryColor: '&H000B0909',
+    assOutlineColor: '&H0015CCFA',
+    outlineWidth: 1.0,
+    shadowDepth: 0,
+  },
+  {
+    id: 'top-white-crimson',
     position: 'top',
-    bandColor: '#FFFFFF@0.94',
+    layout: 'full-band',
+    bandColor: '#FFFFFF@0.96',
     accentColor: '#DC2626@1.0',
     assPrimaryColor: '&H002A170F',
     assOutlineColor: '&H00FFFFFF',
+    outlineWidth: 1.0,
+    shadowDepth: 0,
   },
   {
-    id: 'bottom-emerald',
+    id: 'floating-crimson-news',
     position: 'bottom',
-    bandColor: '#06281E@0.88',
-    accentColor: '#10B981@1.0',
+    layout: 'floating-card',
+    bandColor: '#DC2626@0.94',
+    accentColor: '#FACC15@1.0',
     assPrimaryColor: '&H00FFFFFF',
-    assOutlineColor: '&H0006281E',
+    assOutlineColor: '&H001D1DE1',
+    outlineWidth: 1.4,
+    shadowDepth: 1.0,
   },
   {
-    id: 'top-editorial-navy',
-    position: 'top',
-    bandColor: '#0F172A@0.90',
+    id: 'boxless-gold-editorial',
+    position: 'bottom',
+    layout: 'boxless',
+    bandColor: '',
+    accentColor: '',
+    assPrimaryColor: '&H0015CCFA',
+    assOutlineColor: '&H00000000',
+    outlineWidth: 3.6,
+    shadowDepth: 2.4,
+  },
+  {
+    id: 'floating-emerald-card',
+    position: 'bottom',
+    layout: 'floating-card',
+    bandColor: '#064E3B@0.93',
+    accentColor: '#34D399@1.0',
+    assPrimaryColor: '&H00FFFFFF',
+    assOutlineColor: '&H003B4E06',
+    outlineWidth: 1.4,
+    shadowDepth: 1.0,
+  },
+  {
+    id: 'floating-slate-sky',
+    position: 'bottom',
+    layout: 'floating-card',
+    bandColor: '#0F172A@0.92',
     accentColor: '#38BDF8@1.0',
     assPrimaryColor: '&H00FFFFFF',
-    assOutlineColor: '&H000F172A',
-  },
-  {
-    id: 'bottom-crimson',
-    position: 'bottom',
-    bandColor: '#18080D@0.88',
-    accentColor: '#EF4444@1.0',
-    assPrimaryColor: '&H00FFFFFF',
-    assOutlineColor: '&H0018080D',
-  },
-  {
-    id: 'bottom-amber',
-    position: 'bottom',
-    bandColor: '#111827@0.88',
-    accentColor: '#F59E0B@1.0',
-    assPrimaryColor: '&H00FFFFFF',
-    assOutlineColor: '&H00111827',
+    assOutlineColor: '&H002A170F',
+    outlineWidth: 1.4,
+    shadowDepth: 1.0,
   },
 ];
 
@@ -617,7 +660,8 @@ function pickNextOverlayTheme(): HeadlineOverlayTheme {
 /**
  * Overlays a crisp HarfBuzz-shaped headline banner (Bengali in Hind Siliguri,
  * English/numbers in Calibri / Carlito) onto a generated image at zero extra API cost,
- * rotating placement (top/bottom) and accent palette so posts stay visually distinct.
+ * rotating across white floating cards, crimson/gold badges, slim top headers,
+ * and boxless outlined typography so consecutive posts never look uniform.
  */
 export async function renderImageWithHeadlineOverlay(params: {
   imagePath: string;
@@ -638,20 +682,44 @@ export async function renderImageWithHeadlineOverlay(params: {
   }
 
   const theme = pickNextOverlayTheme();
-  const bannerRatio = lines.length >= 3 ? 0.27 : 0.23;
   const accentH = Math.max(4, Math.round(height * 0.005));
-  const isTop = theme.position === 'top';
-  const bannerY = isTop ? 0 : Math.round(height * (1 - bannerRatio));
-  const bannerH = isTop ? Math.round(height * bannerRatio) : height - bannerY;
-  const accentY = isTop ? bannerH - accentH : bannerY;
   const textX = Math.round(width / 2);
-  const textY = isTop
-    ? Math.round((bannerH - accentH) / 2)
-    : bannerY + Math.round(bannerH / 2);
+  const filterParts: string[] = [];
+  let textY = Math.round(height * 0.86);
 
-  const baseFont = lines.length >= 3 ? 42 : lines.length === 2 ? 50 : 56;
-  const fontSize = Math.max(28, Math.round(baseFont * (width / 1024)));
-  const marginX = Math.max(36, Math.round(width * 0.055));
+  if (theme.layout === 'full-band') {
+    const bannerRatio = lines.length >= 3 ? 0.21 : 0.17;
+    const isTop = theme.position === 'top';
+    const bannerY = isTop ? 0 : Math.round(height * (1 - bannerRatio));
+    const bannerH = isTop ? Math.round(height * bannerRatio) : height - bannerY;
+    const accentY = isTop ? bannerH - accentH : bannerY;
+    textY = isTop
+      ? Math.round((bannerH - accentH) / 2)
+      : bannerY + Math.round(bannerH / 2);
+    filterParts.push(
+      `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=${theme.bandColor}:t=fill`,
+      `drawbox=x=0:y=${accentY}:w=iw:h=${accentH}:color=${theme.accentColor}:t=fill`,
+    );
+  } else if (theme.layout === 'floating-card') {
+    const cardMarginX = Math.max(24, Math.round(width * 0.055));
+    const cardGapBottom = Math.max(20, Math.round(height * 0.04));
+    const cardH = Math.round(height * (lines.length >= 3 ? 0.22 : 0.17));
+    const cardW = width - cardMarginX * 2;
+    const cardY = Math.max(0, height - cardGapBottom - cardH);
+    const leftStripeW = Math.max(6, Math.round(width * 0.01));
+    textY = cardY + Math.round(cardH / 2);
+    filterParts.push(
+      `drawbox=x=${cardMarginX}:y=${cardY}:w=${cardW}:h=${cardH}:color=${theme.bandColor}:t=fill`,
+      `drawbox=x=${cardMarginX}:y=${cardY}:w=${leftStripeW}:h=${cardH}:color=${theme.accentColor}:t=fill`,
+    );
+  }
+
+  const baseFont = lines.length >= 3 ? 40 : lines.length === 2 ? 48 : 54;
+  const fontSize = Math.max(26, Math.round(baseFont * (width / 1024)));
+  const marginX =
+    theme.layout === 'floating-card'
+      ? Math.max(48, Math.round(width * 0.09))
+      : Math.max(36, Math.round(width * 0.055));
 
   const overlayFonts = await getActiveOverlayFonts();
   const bengaliFont = overlayFonts.bengaliFont;
@@ -670,7 +738,7 @@ export async function renderImageWithHeadlineOverlay(params: {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Headline,${bengaliFont},${fontSize},${theme.assPrimaryColor},&H000000FF,${theme.assOutlineColor},&H80000000,-1,0,0,0,100,100,0,0,1,1.5,1.5,5,${marginX},${marginX},24,1`,
+    `Style: Headline,${bengaliFont},${fontSize},${theme.assPrimaryColor},&H000000FF,${theme.assOutlineColor},&H80000000,-1,0,0,0,100,100,0,0,1,${theme.outlineWidth},${theme.shadowDepth},5,${marginX},${marginX},24,1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -685,11 +753,7 @@ export async function renderImageWithHeadlineOverlay(params: {
 
   try {
     const assFilter = buildAssFilterExpr(assPath);
-    const vf = [
-      `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=${theme.bandColor}:t=fill`,
-      `drawbox=x=0:y=${accentY}:w=iw:h=${accentH}:color=${theme.accentColor}:t=fill`,
-      assFilter,
-    ].join(',');
+    const vf = [...filterParts, assFilter].join(',');
 
     await runFfmpeg([
       '-y',

@@ -376,6 +376,7 @@ export async function generatePostPlan(params: {
         'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (ASSISTIVE BASELINE ONLY):',
         '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
         '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions; use the assigned visual archetype below whenever the client did not specify an explicit visual layout.',
+        '- AUDIENCE FIT RULE: Whenever the scene includes people, currency, clothing, or everyday settings, naturally adapt them to the Client Workspace AI Brain target audience (unless client rules state otherwise).',
         `- VISUAL VARIETY MANDATE (Seed #${varietySeed}): Do NOT fall back to generic white/pastel 3D icon templates unless explicitly requested by the client or assigned below. Commit fully to the visual environment, lighting, camera angle, and textures of the assigned archetype.`,
         globalImageBrain,
       ].join('\n')
