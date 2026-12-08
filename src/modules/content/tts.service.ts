@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
@@ -176,6 +178,114 @@ function getZeoToolBaseUrl(): string {
   );
 }
 
+function formatNetworkError(err: unknown): string {
+  if (!(err instanceof Error)) return String(err);
+  const cause = (err as Error & { cause?: unknown }).cause;
+  if (cause && typeof cause === 'object') {
+    const c = cause as {
+      code?: string;
+      errno?: number | string;
+      message?: string;
+      hostname?: string;
+      address?: string;
+      port?: number;
+    };
+    const parts = [
+      err.message,
+      c.code ? `code=${c.code}` : '',
+      c.message && c.message !== err.message ? c.message : '',
+      c.hostname ? `host=${c.hostname}` : '',
+      c.address ? `addr=${c.address}${c.port ? `:${c.port}` : ''}` : '',
+    ].filter(Boolean);
+    return parts.join(' | ');
+  }
+  return err.message;
+}
+
+function requestViaNodeHttp(
+  targetUrl: string,
+  options: {
+    method?: string;
+    headers?: Record<string, string>;
+    body?: string;
+    timeoutMs?: number;
+  },
+  redirectCount = 0,
+): Promise<{ status: number; bodyBuffer: Buffer }> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(targetUrl);
+    const transport = parsed.protocol === 'http:' ? http : https;
+    const req = transport.request(
+      parsed,
+      {
+        method: options.method || 'GET',
+        headers: options.headers,
+        family: 4,
+        timeout: options.timeoutMs ?? 60_000,
+      },
+      (res) => {
+        const status = res.statusCode ?? 500;
+        if (
+          status >= 300 &&
+          status < 400 &&
+          res.headers.location &&
+          redirectCount < 3
+        ) {
+          res.resume();
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          resolve(requestViaNodeHttp(nextUrl, options, redirectCount + 1));
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on('data', (chunk: Buffer) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({ status, bodyBuffer: Buffer.concat(chunks) });
+        });
+      },
+    );
+    req.on('timeout', () => {
+      req.destroy(new Error(`HTTP timeout after ${options.timeoutMs ?? 60_000}ms`));
+    });
+    req.on('error', reject);
+    if (options.body) {
+      req.write(options.body);
+    }
+    req.end();
+  });
+}
+
+async function fetchWithNodeIpv4Fallback(
+  url: string,
+  init: RequestInit & { timeoutMs?: number },
+): Promise<{ status: number; bodyBuffer: Buffer }> {
+  try {
+    const res = await fetch(url, {
+      ...init,
+      signal: init.signal || AbortSignal.timeout(init.timeoutMs ?? 60_000),
+    });
+    const bodyBuffer = Buffer.from(await res.arrayBuffer());
+    return { status: res.status, bodyBuffer };
+  } catch (fetchErr) {
+    try {
+      return await requestViaNodeHttp(url, {
+        method: init.method || 'GET',
+        headers: {
+          'User-Agent': 'AIFeedHQ-Server/1.0',
+          ...((init.headers as Record<string, string> | undefined) || {}),
+        },
+        body: typeof init.body === 'string' ? init.body : undefined,
+        timeoutMs: init.timeoutMs ?? 60_000,
+      });
+    } catch (httpsErr) {
+      throw new AppError(
+        `Could not reach ZeoTool API: fetch(${formatNetworkError(fetchErr)}) | ipv4(${formatNetworkError(httpsErr)})`,
+        502,
+        'UPSTREAM_PROVIDER_ERROR',
+      );
+    }
+  }
+}
+
 async function zeoToolFetchJson<T>(
   endpointPath: string,
   init: RequestInit = {},
@@ -196,32 +306,24 @@ async function zeoToolFetchJson<T>(
   const headers: Record<string, string> = {
     Authorization: `Bearer ${apiKey}`,
     Accept: 'application/json',
+    'User-Agent': 'AIFeedHQ-Server/1.0',
     ...(init.body ? { 'Content-Type': 'application/json' } : {}),
     ...((init.headers as Record<string, string> | undefined) || {}),
   };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let res: Response;
-    try {
-      res = await fetch(url, {
-        ...init,
-        headers,
-        signal: init.signal || AbortSignal.timeout(60_000),
-      });
-    } catch (err) {
-      throw new AppError(
-        `Could not reach ZeoTool API: ${err instanceof Error ? err.message : String(err)}`,
-        502,
-        'UPSTREAM_PROVIDER_ERROR',
-      );
-    }
+    const res = await fetchWithNodeIpv4Fallback(url, {
+      ...init,
+      headers,
+      timeoutMs: 60_000,
+    });
 
     if (res.status === 429 && attempt === 0) {
       await new Promise((r) => setTimeout(r, 2500));
       continue;
     }
 
-    const rawText = await res.text();
+    const rawText = res.bodyBuffer.toString('utf8');
     let parsed: {
       success?: boolean;
       data?: T;
@@ -233,7 +335,8 @@ async function zeoToolFetchJson<T>(
       parsed = {};
     }
 
-    if (!res.ok || parsed.success === false || !parsed.data) {
+    const okStatus = res.status >= 200 && res.status < 300;
+    if (!okStatus || parsed.success === false || !parsed.data) {
       const code = parsed.error?.code ? `[${parsed.error.code}] ` : '';
       const msg = parsed.error?.message || rawText.slice(0, 300) || `HTTP ${res.status}`;
       const status = res.status >= 400 && res.status < 500 ? res.status : 502;
@@ -313,15 +416,15 @@ async function synthesizeZeoToolChunkBuffer(params: {
     );
   }
 
-  const audioRes = await fetch(audioUrl, { signal: AbortSignal.timeout(45_000) });
-  if (!audioRes.ok) {
+  const audioRes = await fetchWithNodeIpv4Fallback(audioUrl, { timeoutMs: 45_000 });
+  if (audioRes.status < 200 || audioRes.status >= 300) {
     throw new AppError(
       `Failed to download ZeoTool audio (${audioRes.status})`,
       502,
       'UPSTREAM_PROVIDER_ERROR',
     );
   }
-  return Buffer.from(await audioRes.arrayBuffer());
+  return audioRes.bodyBuffer;
 }
 
 async function synthesizeWithZeoTool(params: {
