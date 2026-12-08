@@ -46,8 +46,11 @@ export interface AiPlatformSettingsView {
   ttsFishAudioModel: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
+  ttsZeoToolVoiceId: string;
+  ttsZeoToolModelId: string;
   fishAudioApiKeyConfigured: boolean;
   elevenLabsApiKeyConfigured: boolean;
+  zeoToolApiKeyConfigured: boolean;
   ttsPresets: TtsVoicePreset[];
   publishedVideoRetentionHours: number;
   publishedMediaRetentionDays: number;
@@ -198,6 +201,14 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     gender: 'Custom',
     locale: 'bn / 70+',
     notes: 'Industry-popular voice cloning (use eleven_v3 for Bengali + ELEVENLABS_API_KEY).',
+  },
+  {
+    id: 'zeotool-custom',
+    provider: 'zeotool',
+    label: 'ZeoTool Studio (ElevenLabs V4 · Clone)',
+    gender: 'Custom',
+    locale: 'bn / 70+',
+    notes: 'Runs ElevenLabs V4/V3 voices & client voice clones via ZEOTOOL_API_KEY using your dashboard balance.',
   },
 ];
 
@@ -393,8 +404,11 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     ttsFishAudioModel: process.env.FISH_AUDIO_MODEL?.trim() || 's2.1-pro',
     ttsElevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID?.trim() || '',
     ttsElevenLabsModelId: process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_v3',
+    ttsZeoToolVoiceId: process.env.ZEOTOOL_VOICE_ID?.trim() || '',
+    ttsZeoToolModelId: process.env.ZEOTOOL_TTS_MODEL?.trim() || 'eleven_v4',
     fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
     elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
+    zeoToolApiKeyConfigured: Boolean(process.env.ZEOTOOL_API_KEY?.trim()),
     ttsPresets: [...TTS_VOICE_PRESETS],
     publishedVideoRetentionHours: resolveDefaultPublishedVideoRetentionHours(),
     publishedMediaRetentionDays: resolveDefaultPublishedRetentionDays(),
@@ -460,7 +474,9 @@ export async function getEffectiveAiPlatformSettings(options?: {
           ? doc.englishOverlayFont.trim()
           : process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
       ttsProvider:
-        doc.ttsProvider === 'elevenlabs' || doc.ttsProvider === 'fish-audio'
+        doc.ttsProvider === 'elevenlabs' ||
+        doc.ttsProvider === 'fish-audio' ||
+        doc.ttsProvider === 'zeotool'
           ? doc.ttsProvider
           : 'edge-tts',
       ttsEdgeVoice: doc.ttsEdgeVoice?.trim() || resolveDefaultEdgeVoice(),
@@ -480,8 +496,17 @@ export async function getEffectiveAiPlatformSettings(options?: {
         doc.ttsElevenLabsModelId?.trim() ||
         process.env.ELEVENLABS_MODEL_ID?.trim() ||
         'eleven_v3',
+      ttsZeoToolVoiceId:
+        typeof doc.ttsZeoToolVoiceId === 'string'
+          ? doc.ttsZeoToolVoiceId.trim()
+          : process.env.ZEOTOOL_VOICE_ID?.trim() || '',
+      ttsZeoToolModelId:
+        doc.ttsZeoToolModelId?.trim() ||
+        process.env.ZEOTOOL_TTS_MODEL?.trim() ||
+        'eleven_v4',
       fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
       elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
+      zeoToolApiKeyConfigured: Boolean(process.env.ZEOTOOL_API_KEY?.trim()),
       ttsPresets: [...TTS_VOICE_PRESETS],
       publishedVideoRetentionHours:
         typeof doc.publishedVideoRetentionHours === 'number'
@@ -544,6 +569,8 @@ export async function getActiveTtsConfig(): Promise<{
   ttsFishAudioModel: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
+  ttsZeoToolVoiceId: string;
+  ttsZeoToolModelId: string;
 }> {
   const settings = await getEffectiveAiPlatformSettings();
   return {
@@ -553,6 +580,8 @@ export async function getActiveTtsConfig(): Promise<{
     ttsFishAudioModel: settings.ttsFishAudioModel || 's2.1-pro',
     ttsElevenLabsVoiceId: settings.ttsElevenLabsVoiceId || '',
     ttsElevenLabsModelId: settings.ttsElevenLabsModelId || 'eleven_v3',
+    ttsZeoToolVoiceId: settings.ttsZeoToolVoiceId || '',
+    ttsZeoToolModelId: settings.ttsZeoToolModelId || 'eleven_v4',
   };
 }
 
@@ -597,6 +626,8 @@ export interface UpdateAiSettingsInput {
   ttsFishAudioModel?: string;
   ttsElevenLabsVoiceId?: string;
   ttsElevenLabsModelId?: string;
+  ttsZeoToolVoiceId?: string;
+  ttsZeoToolModelId?: string;
   publishedVideoRetentionHours?: number;
   publishedMediaRetentionDays?: number;
   failedMediaRetentionDays?: number;
@@ -746,10 +777,11 @@ export async function updateAiPlatformSettings(params: {
     if (
       params.input.ttsProvider !== 'edge-tts' &&
       params.input.ttsProvider !== 'fish-audio' &&
-      params.input.ttsProvider !== 'elevenlabs'
+      params.input.ttsProvider !== 'elevenlabs' &&
+      params.input.ttsProvider !== 'zeotool'
     ) {
       throw new AppError(
-        'Invalid ttsProvider; expected edge-tts, fish-audio, or elevenlabs.',
+        'Invalid ttsProvider; expected edge-tts, fish-audio, elevenlabs, or zeotool.',
         400,
         'VALIDATION_ERROR',
       );
@@ -777,6 +809,14 @@ export async function updateAiPlatformSettings(params: {
     typeof params.input.ttsElevenLabsModelId === 'string'
       ? params.input.ttsElevenLabsModelId.trim().slice(0, 100) || 'eleven_v3'
       : current.ttsElevenLabsModelId;
+  const ttsZeoToolVoiceId =
+    typeof params.input.ttsZeoToolVoiceId === 'string'
+      ? params.input.ttsZeoToolVoiceId.trim().slice(0, 120)
+      : current.ttsZeoToolVoiceId;
+  const ttsZeoToolModelId =
+    typeof params.input.ttsZeoToolModelId === 'string'
+      ? params.input.ttsZeoToolModelId.trim().slice(0, 100) || 'eleven_v4'
+      : current.ttsZeoToolModelId;
 
   let publishedVideoRetentionHours = current.publishedVideoRetentionHours;
   if (params.input.publishedVideoRetentionHours !== undefined) {
@@ -836,6 +876,8 @@ export async function updateAiPlatformSettings(params: {
         ttsFishAudioModel,
         ttsElevenLabsVoiceId,
         ttsElevenLabsModelId,
+        ttsZeoToolVoiceId,
+        ttsZeoToolModelId,
         publishedVideoRetentionHours,
         publishedMediaRetentionDays,
         failedMediaRetentionDays,

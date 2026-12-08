@@ -1,12 +1,19 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { AppError } from '../../core/errors.js';
 import { getActiveTtsConfig } from '../admin/platformSettings.service.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
+import { resolveFfmpegBinary } from './ffmpeg.service.js';
 
-export type TtsProvider = 'elevenlabs' | 'fish-audio' | 'edge-tts';
+const execFileAsync = promisify(execFile);
+const DEFAULT_ZEOTOOL_BASE_URL = 'https://zeotool.com/api/public/v1';
+
+export type TtsProvider = 'elevenlabs' | 'fish-audio' | 'zeotool' | 'edge-tts';
 
 export interface TtsResult {
   filePath: string;
@@ -22,9 +29,21 @@ export interface TtsOverrideConfig {
   ttsFishAudioModel?: string;
   ttsElevenLabsVoiceId?: string;
   ttsElevenLabsModelId?: string;
+  ttsZeoToolVoiceId?: string;
+  ttsZeoToolModelId?: string;
+}
+
+export interface ZeoToolVoiceItem {
+  voice_id: string;
+  name: string;
+  gender: string;
+  age: string;
+  accent: string;
+  languages: string[];
 }
 
 export function getAvailableTtsProvider(): TtsProvider {
+  if (process.env.ZEOTOOL_API_KEY?.trim()) return 'zeotool';
   if (process.env.FISH_AUDIO_API_KEY?.trim()) return 'fish-audio';
   if (process.env.ELEVENLABS_API_KEY?.trim()) return 'elevenlabs';
   return 'edge-tts';
@@ -140,6 +159,224 @@ async function synthesizeWithElevenLabs(params: {
   await fs.writeFile(params.outputPath, audioBuffer);
 }
 
+function getZeoToolBaseUrl(): string {
+  return (
+    process.env.ZEOTOOL_BASE_URL?.trim().replace(/\/+$/, '') ||
+    DEFAULT_ZEOTOOL_BASE_URL
+  );
+}
+
+async function zeoToolFetchJson<T>(
+  endpointPath: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const apiKey = process.env.ZEOTOOL_API_KEY?.trim();
+  if (!apiKey) {
+    throw new AppError(
+      'ZEOTOOL_API_KEY is not configured on the server.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const url = `${getZeoToolBaseUrl()}${endpointPath}`;
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${apiKey}`,
+    Accept: 'application/json',
+    ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+    ...((init.headers as Record<string, string> | undefined) || {}),
+  };
+
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const res = await fetch(url, {
+      ...init,
+      headers,
+      signal: init.signal || AbortSignal.timeout(60_000),
+    });
+
+    if (res.status === 429 && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 2500));
+      continue;
+    }
+
+    const rawText = await res.text();
+    let parsed: {
+      success?: boolean;
+      data?: T;
+      error?: { code?: string; message?: string };
+    } = {};
+    try {
+      parsed = JSON.parse(rawText) as typeof parsed;
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok || parsed.success === false || !parsed.data) {
+      const code = parsed.error?.code ? `[${parsed.error.code}] ` : '';
+      const msg = parsed.error?.message || rawText.slice(0, 300) || `HTTP ${res.status}`;
+      throw new Error(`ZeoTool API error (${res.status}): ${code}${msg}`);
+    }
+
+    return parsed.data;
+  }
+
+  throw new Error('ZeoTool API rate limit exceeded after retry.');
+}
+
+function splitTextForZeoTool(text: string, maxChars = 4500): string[] {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return [trimmed];
+
+  const sentences = trimmed.split(/(?<=[।.!?])\s+/);
+  const chunks: string[] = [];
+  let current = '';
+
+  for (const sentence of sentences) {
+    if (sentence.length > maxChars) {
+      if (current) {
+        chunks.push(current);
+        current = '';
+      }
+      for (let i = 0; i < sentence.length; i += maxChars) {
+        chunks.push(sentence.slice(i, i + maxChars));
+      }
+      continue;
+    }
+
+    const candidate = current ? `${current} ${sentence}` : sentence;
+    if (candidate.length > maxChars) {
+      if (current) chunks.push(current);
+      current = sentence;
+    } else {
+      current = candidate;
+    }
+  }
+  if (current) chunks.push(current);
+  return chunks.length > 0 ? chunks : [trimmed.slice(0, maxChars)];
+}
+
+async function synthesizeZeoToolChunkBuffer(params: {
+  text: string;
+  voiceId: string;
+  modelId: string;
+}): Promise<Buffer> {
+  const hasBengali = /[\u0980-\u09FF]/.test(params.text);
+  const payload: Record<string, unknown> = {
+    voice_id: params.voiceId,
+    text: params.text,
+    model: params.modelId,
+    ...(hasBengali ? { language_code: 'bn' } : {}),
+  };
+
+  const data = await zeoToolFetchJson<{ audio_url?: string }>('/text-to-speech', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+
+  const audioUrl = data.audio_url?.trim();
+  if (!audioUrl) {
+    throw new Error('ZeoTool text-to-speech did not return an audio_url');
+  }
+
+  const audioRes = await fetch(audioUrl, { signal: AbortSignal.timeout(45_000) });
+  if (!audioRes.ok) {
+    throw new Error(`Failed to download ZeoTool audio (${audioRes.status})`);
+  }
+  return Buffer.from(await audioRes.arrayBuffer());
+}
+
+async function synthesizeWithZeoTool(params: {
+  text: string;
+  outputPath: string;
+  voiceId: string;
+  modelId: string;
+}): Promise<void> {
+  const voiceId =
+    params.voiceId.trim() ||
+    process.env.ZEOTOOL_VOICE_ID?.trim() ||
+    '21m00Tcm4TlvDq8ikWAM';
+  const modelId =
+    params.modelId.trim() ||
+    process.env.ZEOTOOL_TTS_MODEL?.trim() ||
+    'eleven_v4';
+
+  const chunks = splitTextForZeoTool(params.text, 4500);
+  if (chunks.length === 1) {
+    const buf = await synthesizeZeoToolChunkBuffer({
+      text: chunks[0],
+      voiceId,
+      modelId,
+    });
+    await fs.writeFile(params.outputPath, buf);
+    return;
+  }
+
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-zt-tts-'));
+  try {
+    const partPaths: string[] = [];
+    for (let i = 0; i < chunks.length; i += 1) {
+      const partPath = path.join(tempDir, `part-${i}.mp3`);
+      const buf = await synthesizeZeoToolChunkBuffer({
+        text: chunks[i],
+        voiceId,
+        modelId,
+      });
+      await fs.writeFile(partPath, buf);
+      partPaths.push(partPath);
+    }
+
+    const listPath = path.join(tempDir, 'concat.txt');
+    const listContent = partPaths
+      .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+      .join('\n');
+    await fs.writeFile(listPath, listContent, 'utf8');
+
+    await execFileAsync(resolveFfmpegBinary(), [
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      listPath,
+      '-c',
+      'copy',
+      params.outputPath,
+    ]);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Lists available ElevenLabs voices from ZeoTool (free, zero credits used).
+ */
+export async function listZeoToolVoices(params?: {
+  language?: string;
+  search?: string;
+  limit?: number;
+}): Promise<{ total: number; count: number; voices: ZeoToolVoiceItem[] }> {
+  const qs = new URLSearchParams();
+  if (params?.language?.trim()) qs.set('language', params.language.trim());
+  if (params?.search?.trim()) qs.set('search', params.search.trim());
+  if (typeof params?.limit === 'number' && Number.isFinite(params.limit)) {
+    qs.set('limit', String(Math.min(1000, Math.max(1, Math.round(params.limit)))));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const data = await zeoToolFetchJson<{
+    total?: number;
+    count?: number;
+    voices?: ZeoToolVoiceItem[];
+  }>(`/voices${suffix}`, { method: 'GET' });
+
+  const voices = Array.isArray(data.voices) ? data.voices : [];
+  return {
+    total: typeof data.total === 'number' ? data.total : voices.length,
+    count: typeof data.count === 'number' ? data.count : voices.length,
+    voices,
+  };
+}
+
 async function synthesizeWithEdgeTts(
   text: string,
   outputPath: string,
@@ -183,7 +420,35 @@ export async function synthesizeSpeech(
       overrideConfig?.ttsElevenLabsVoiceId ?? storedConfig.ttsElevenLabsVoiceId,
     ttsElevenLabsModelId:
       overrideConfig?.ttsElevenLabsModelId || storedConfig.ttsElevenLabsModelId,
+    ttsZeoToolVoiceId:
+      overrideConfig?.ttsZeoToolVoiceId ?? storedConfig.ttsZeoToolVoiceId,
+    ttsZeoToolModelId:
+      overrideConfig?.ttsZeoToolModelId || storedConfig.ttsZeoToolModelId,
   };
+
+  if (effective.ttsProvider === 'zeotool') {
+    if (process.env.ZEOTOOL_API_KEY?.trim()) {
+      const voiceId =
+        effective.ttsZeoToolVoiceId ||
+        process.env.ZEOTOOL_VOICE_ID?.trim() ||
+        '21m00Tcm4TlvDq8ikWAM';
+      await synthesizeWithZeoTool({
+        text: cleanText,
+        outputPath,
+        voiceId,
+        modelId: effective.ttsZeoToolModelId,
+      });
+      return {
+        filePath: outputPath,
+        provider: 'zeotool',
+        voice: voiceId,
+        usedFallback: false,
+      };
+    }
+    console.warn(
+      '[tts] ZeoTool is selected, but ZEOTOOL_API_KEY is not configured; falling back to Bangladeshi Edge-TTS.',
+    );
+  }
 
   if (effective.ttsProvider === 'fish-audio') {
     if (process.env.FISH_AUDIO_API_KEY?.trim()) {
@@ -244,11 +509,14 @@ export async function synthesizeSpeech(
 
 function selectCloningProvider(
   preferredProvider: TtsProvider,
-): 'fish-audio' | 'elevenlabs' | null {
+): 'zeotool' | 'fish-audio' | 'elevenlabs' | null {
+  const hasZeo = Boolean(process.env.ZEOTOOL_API_KEY?.trim());
   const hasFish = Boolean(process.env.FISH_AUDIO_API_KEY?.trim());
   const hasEl = Boolean(process.env.ELEVENLABS_API_KEY?.trim());
+  if (preferredProvider === 'zeotool' && hasZeo) return 'zeotool';
   if (preferredProvider === 'fish-audio' && hasFish) return 'fish-audio';
   if (preferredProvider === 'elevenlabs' && hasEl) return 'elevenlabs';
+  if (hasZeo) return 'zeotool';
   if (hasFish) return 'fish-audio';
   if (hasEl) return 'elevenlabs';
   return null;
@@ -353,6 +621,110 @@ async function cloneOnElevenLabs(params: {
   return voiceId;
 }
 
+function isWavBuffer(buf: Buffer): boolean {
+  return (
+    buf.byteLength >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WAVE'
+  );
+}
+
+async function normalizeSampleToWavBase64(params: {
+  audioBuffer: Buffer;
+  fileName: string;
+}): Promise<string> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-zt-wav-'));
+  try {
+    const ext = path.extname(params.fileName || '') || '.audio';
+    const inPath = path.join(tempDir, `input${ext}`);
+    const outPath = path.join(tempDir, 'sample.wav');
+    await fs.writeFile(inPath, params.audioBuffer);
+
+    await execFileAsync(resolveFfmpegBinary(), [
+      '-y',
+      '-i',
+      inPath,
+      '-t',
+      '58',
+      '-ac',
+      '1',
+      '-ar',
+      '24000',
+      '-c:a',
+      'pcm_s16le',
+      '-f',
+      'wav',
+      outPath,
+    ]);
+
+    const wavBuf = await fs.readFile(outPath);
+    if (wavBuf.byteLength > 10 * 1024 * 1024) {
+      throw new AppError(
+        'Normalized WAV voice sample exceeds ZeoTool 10MB limit.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    return wavBuf.toString('base64');
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    if (isWavBuffer(params.audioBuffer) && params.audioBuffer.byteLength <= 10 * 1024 * 1024) {
+      return params.audioBuffer.toString('base64');
+    }
+    throw err;
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function cloneOnZeoTool(params: {
+  title: string;
+  audioBuffer: Buffer;
+  fileName: string;
+  mimeType: string;
+}): Promise<string> {
+  const audioBase64 = await normalizeSampleToWavBase64({
+    audioBuffer: params.audioBuffer,
+    fileName: params.fileName,
+  });
+
+  try {
+    const data = await zeoToolFetchJson<{ voice_id?: string; id?: string }>(
+      '/voice-clones',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          voice_name: params.title.slice(0, 80),
+          audio_base64: audioBase64,
+          language: 'bn',
+          description: 'AIFeedHQ Brand Voice',
+          remove_noise: true,
+        }),
+      },
+    );
+    const voiceId = (data.voice_id || data.id || '').trim();
+    if (!voiceId) {
+      throw new AppError(
+        'Voice training did not return a valid voice profile.',
+        502,
+        'UPSTREAM_PROVIDER_ERROR',
+      );
+    }
+    return voiceId;
+  } catch (err) {
+    if (err instanceof AppError) throw err;
+    console.warn(
+      '[tts:clone] ZeoTool clone failed:',
+      err instanceof Error ? err.message : err,
+    );
+    throw new AppError(
+      'Voice training could not be completed right now. Please ensure sample is 15-60s clear speech and try again.',
+      502,
+      'UPSTREAM_PROVIDER_ERROR',
+    );
+  }
+}
+
 /**
  * Clones a user-uploaded audio sample onto whichever backend voice engine is active/available
  * in Super Admin settings without exposing vendor names to tenants.
@@ -362,8 +734,8 @@ export async function cloneVoiceFromAudioBuffer(params: {
   audioBuffer: Buffer;
   fileName: string;
   mimeType: string;
-  targetProvider?: 'fish-audio' | 'elevenlabs';
-}): Promise<{ provider: 'fish-audio' | 'elevenlabs'; voiceId: string }> {
+  targetProvider?: 'zeotool' | 'fish-audio' | 'elevenlabs';
+}): Promise<{ provider: 'zeotool' | 'fish-audio' | 'elevenlabs'; voiceId: string }> {
   const active = await getActiveTtsConfig();
   const provider =
     params.targetProvider || selectCloningProvider(active.ttsProvider);
@@ -374,6 +746,11 @@ export async function cloneVoiceFromAudioBuffer(params: {
       503,
       'UPSTREAM_PROVIDER_ERROR',
     );
+  }
+
+  if (provider === 'zeotool') {
+    const voiceId = await cloneOnZeoTool(params);
+    return { provider: 'zeotool', voiceId };
   }
 
   if (provider === 'fish-audio') {
@@ -427,7 +804,7 @@ async function loadSampleAudioBuffer(
 
 async function syncWorkspaceVoiceToProvider(
   workspace: IWorkspaceConfig,
-  provider: 'fish-audio' | 'elevenlabs',
+  provider: 'zeotool' | 'fish-audio' | 'elevenlabs',
 ): Promise<string | null> {
   if (!workspace.voiceSampleUrl?.trim()) return null;
   try {
@@ -439,7 +816,12 @@ async function syncWorkspaceVoiceToProvider(
       mimeType,
       targetProvider: provider,
     });
-    const field = provider === 'fish-audio' ? 'voiceFishAudioId' : 'voiceElevenLabsId';
+    const field =
+      provider === 'zeotool'
+        ? 'voiceZeoToolId'
+        : provider === 'fish-audio'
+          ? 'voiceFishAudioId'
+          : 'voiceElevenLabsId';
     await WorkspaceConfig.findByIdAndUpdate(workspace._id, {
       $set: { [field]: cloned.voiceId, voiceStatus: 'ready', voiceError: '' },
     });
@@ -461,6 +843,18 @@ export async function resolveWorkspaceVoiceOverride(
   if (!workspace) return undefined;
 
   const active = await getActiveTtsConfig();
+
+  if (active.ttsProvider === 'zeotool' && process.env.ZEOTOOL_API_KEY?.trim()) {
+    const voiceId =
+      workspace.voiceZeoToolId?.trim() ||
+      (await syncWorkspaceVoiceToProvider(workspace, 'zeotool'));
+    if (voiceId) {
+      return {
+        ttsProvider: 'zeotool',
+        ttsZeoToolVoiceId: voiceId,
+      };
+    }
+  }
 
   if (active.ttsProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY?.trim()) {
     const voiceId =
@@ -488,6 +882,12 @@ export async function resolveWorkspaceVoiceOverride(
 
   // If platform default is Edge-TTS for standard workspaces, still honor an already-trained
   // workspace brand voice whenever its configured engine key is present on the server.
+  if (workspace.voiceZeoToolId?.trim() && process.env.ZEOTOOL_API_KEY?.trim()) {
+    return {
+      ttsProvider: 'zeotool',
+      ttsZeoToolVoiceId: workspace.voiceZeoToolId.trim(),
+    };
+  }
   if (workspace.voiceFishAudioId?.trim() && process.env.FISH_AUDIO_API_KEY?.trim()) {
     return {
       ttsProvider: 'fish-audio',

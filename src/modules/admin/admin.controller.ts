@@ -5,7 +5,11 @@ import path from 'node:path';
 import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
-import { synthesizeSpeech, TtsOverrideConfig } from '../content/tts.service.js';
+import {
+  listZeoToolVoices,
+  synthesizeSpeech,
+  TtsOverrideConfig,
+} from '../content/tts.service.js';
 import { PlanCode } from '../billing/billing.model.js';
 import { TenantStatus } from '../tenants/tenants.model.js';
 import {
@@ -269,6 +273,10 @@ export async function testTtsVoiceHandler(
       ...(body.ttsElevenLabsModelId
         ? { ttsElevenLabsModelId: body.ttsElevenLabsModelId }
         : {}),
+      ...(typeof body.ttsZeoToolVoiceId === 'string'
+        ? { ttsZeoToolVoiceId: body.ttsZeoToolVoiceId }
+        : {}),
+      ...(body.ttsZeoToolModelId ? { ttsZeoToolModelId: body.ttsZeoToolModelId } : {}),
     });
 
     const mp3Buffer = await fs.readFile(tempPath);
@@ -284,6 +292,25 @@ export async function testTtsVoiceHandler(
     sendControllerError(res, err, 'Failed to synthesize voice preview');
   } finally {
     await fs.rm(tempPath, { force: true }).catch(() => undefined);
+  }
+}
+
+export async function listZeoToolVoicesHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const language =
+      typeof req.query.language === 'string' ? req.query.language.trim() : undefined;
+    const search =
+      typeof req.query.search === 'string' ? req.query.search.trim() : undefined;
+    const rawLimit = Number(req.query.limit);
+    const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 200;
+
+    const result = await listZeoToolVoices({ language, search, limit });
+    sendApiSuccess(req, res, result);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to fetch ZeoTool voice catalog');
   }
 }
 

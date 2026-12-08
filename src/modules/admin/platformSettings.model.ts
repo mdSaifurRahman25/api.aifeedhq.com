@@ -15,7 +15,7 @@ export interface ITextModelConfig {
   enabled: boolean;
 }
 
-export type TtsProviderSetting = 'edge-tts' | 'fish-audio' | 'elevenlabs';
+export type TtsProviderSetting = 'edge-tts' | 'fish-audio' | 'elevenlabs' | 'zeotool';
 
 export interface IPlatformSettings extends Document {
   key: string;
@@ -29,6 +29,8 @@ export interface IPlatformSettings extends Document {
   ttsFishAudioModel: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
+  ttsZeoToolVoiceId: string;
+  ttsZeoToolModelId: string;
   publishedVideoRetentionHours: number;
   publishedMediaRetentionDays: number;
   failedMediaRetentionDays: number;
@@ -68,7 +70,7 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     englishOverlayFont: { type: String, default: '', trim: true },
     ttsProvider: {
       type: String,
-      enum: ['edge-tts', 'fish-audio', 'elevenlabs'],
+      enum: ['edge-tts', 'fish-audio', 'elevenlabs', 'zeotool'],
       default: 'edge-tts',
     },
     ttsEdgeVoice: { type: String, default: 'bn-BD-PradeepNeural', trim: true },
@@ -76,6 +78,8 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     ttsFishAudioModel: { type: String, default: 's2.1-pro', trim: true },
     ttsElevenLabsVoiceId: { type: String, default: '', trim: true },
     ttsElevenLabsModelId: { type: String, default: 'eleven_v3', trim: true },
+    ttsZeoToolVoiceId: { type: String, default: '', trim: true },
+    ttsZeoToolModelId: { type: String, default: 'eleven_v4', trim: true },
     publishedVideoRetentionHours: { type: Number, default: 24, min: 1, max: 8760 },
     publishedMediaRetentionDays: { type: Number, default: 7, min: 1, max: 365 },
     failedMediaRetentionDays: { type: Number, default: 7, min: 1, max: 365 },

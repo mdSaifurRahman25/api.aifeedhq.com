@@ -58,7 +58,10 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     autoCommentReplyEnabled: doc.autoCommentReplyEnabled,
     autoInboxReplyEnabled: doc.autoInboxReplyEnabled,
     hasCustomVoice: Boolean(
-      doc.voiceFishAudioId || doc.voiceElevenLabsId || doc.voiceSampleUrl,
+      doc.voiceFishAudioId ||
+        doc.voiceElevenLabsId ||
+        doc.voiceZeoToolId ||
+        doc.voiceSampleUrl,
     ),
     voiceName: doc.voiceName || '',
     voiceStatus: doc.voiceStatus || 'none',

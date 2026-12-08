@@ -11,6 +11,7 @@ import {
   listAuditLogsHandler,
   listPlatformUsersHandler,
   listRecentCreditGrantsHandler,
+  listZeoToolVoicesHandler,
   overrideTenantQuotaHandler,
   retryPostJobHandler,
   runStorageCleanNowHandler,
@@ -78,6 +79,11 @@ adminRouter.post(
   '/tts/test',
   requirePlatformRole(['SUPER_ADMIN']),
   testTtsVoiceHandler,
+);
+adminRouter.get(
+  '/tts/zeotool/voices',
+  requirePlatformRole(['SUPER_ADMIN']),
+  listZeoToolVoicesHandler,
 );
 adminRouter.get(
   '/storage/summary',

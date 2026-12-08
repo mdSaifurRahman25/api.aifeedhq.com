@@ -673,10 +673,15 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(getDefaults.json.data.settings.source, 'defaults');
     assert.ok(getDefaults.json.data.settings.imageModels.length >= 3);
     assert.equal(getDefaults.json.data.settings.imagePresets.length, 5);
-    assert.equal(getDefaults.json.data.settings.ttsPresets.length, 4);
+    assert.equal(getDefaults.json.data.settings.ttsPresets.length, 5);
     assert.ok(
       getDefaults.json.data.settings.ttsPresets.some(
         (p) => p.provider === 'fish-audio',
+      ),
+    );
+    assert.ok(
+      getDefaults.json.data.settings.ttsPresets.some(
+        (p) => p.provider === 'zeotool',
       ),
     );
     assert.equal(
@@ -1565,6 +1570,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
   const prevFetch = globalThis.fetch;
   const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
   const prevAiProvider = process.env.AI_TEXT_PROVIDER;
+  const prevZeoToolKey = process.env.ZEOTOOL_API_KEY;
   try {
     process.env.AI_TEXT_PROVIDER = 'openrouter';
     process.env.OPENROUTER_API_KEY = 'or-mock-key';
@@ -1844,6 +1850,7 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
   const prevFetch = globalThis.fetch;
   const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
   const prevAiProvider = process.env.AI_TEXT_PROVIDER;
+  const prevZeoToolKey = process.env.ZEOTOOL_API_KEY;
 
   try {
     const getAiRes = await apiRequest<{
@@ -1922,12 +1929,187 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
       'Client brain must precede global image brain',
     );
     assert.ok(!capturedSystems[1].includes(customGlobalBrain), 'Text posts must not receive global image brain');
+
+    // 6. ZeoTool Studio TTS, Voices Catalog, and JSON WAV Voice Cloning
+    process.env.ZEOTOOL_API_KEY = 'zt_live_test_key_123';
+    const {
+      cloneVoiceFromAudioBuffer,
+      synthesizeSpeech,
+    } = await import('../modules/content/tts.service.js');
+
+    const capturedZeo: {
+      clonePayload: Record<string, unknown> | null;
+      ttsPayload: Record<string, unknown> | null;
+    } = { clonePayload: null, ttsPayload: null };
+    let authHeaderSeen = '';
+
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith(baseUrl)) {
+        return prevFetch(input, init);
+      }
+      const headersObj = (init?.headers || {}) as Record<string, string>;
+      if (headersObj.Authorization) {
+        authHeaderSeen = headersObj.Authorization;
+      }
+
+      if (url.startsWith('https://zeotool.com/api/public/v1/voices')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            request_id: 'zt_req_voices',
+            data: {
+              total: 2,
+              count: 2,
+              voices: [
+                {
+                  voice_id: '21m00Tcm4TlvDq8ikWAM',
+                  name: 'Rachel',
+                  gender: 'female',
+                  age: 'adult',
+                  accent: 'American',
+                  languages: ['en', 'bn'],
+                },
+                {
+                  voice_id: 'bn_tanmoy_01',
+                  name: 'Tanmoy',
+                  gender: 'male',
+                  age: 'young',
+                  accent: 'Bengali',
+                  languages: ['bn'],
+                },
+              ],
+            },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === 'https://zeotool.com/api/public/v1/voice-clones') {
+        const reqBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        capturedZeo.clonePayload = reqBody;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            request_id: 'zt_req_clone',
+            data: {
+              id: 'uuid-clone-1',
+              voice_id: 'clone_bangla_brand_01',
+              voice_name: String(reqBody.voice_name || 'Brand Voice'),
+            },
+            usage: { credits_used: 0 },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === 'https://zeotool.com/api/public/v1/text-to-speech') {
+        const reqBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
+        capturedZeo.ttsPayload = reqBody;
+        return new Response(
+          JSON.stringify({
+            success: true,
+            request_id: 'zt_req_tts',
+            data: {
+              audio_url: 'https://cdn.zeotool.mock/tts/output.mp3',
+              voice_id: String(reqBody.voice_id || ''),
+              model: String(reqBody.model || 'eleven_v4'),
+              generation_id: 'gen_1',
+              format: 'mp3',
+            },
+            usage: { credits_used: 42, credit_type: 'voice_characters' },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url === 'https://cdn.zeotool.mock/tts/output.mp3') {
+        return new Response(Buffer.from('MOCK_ZEOTOOL_MP3_BYTES'), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      }
+
+      return prevFetch(input, init);
+    }) as typeof fetch;
+
+    const voicesRes = await apiRequest<{
+      ok: boolean;
+      data: { total: number; voices: Array<{ voice_id: string; name: string }> };
+    }>('/api/v1/admin/tts/zeotool/voices?language=bn', { cookie: saCookie });
+    assert.equal(voicesRes.status, 200, voicesRes.rawText);
+    assert.equal(voicesRes.json.data.voices.length, 2);
+    assert.equal(authHeaderSeen, 'Bearer zt_live_test_key_123');
+
+    // Construct a minimal valid PCM WAV header (44 bytes) + 1600 zero samples
+    const wavHeader = Buffer.alloc(44 + 3200);
+    wavHeader.write('RIFF', 0);
+    wavHeader.writeUInt32LE(36 + 3200, 4);
+    wavHeader.write('WAVE', 8);
+    wavHeader.write('fmt ', 12);
+    wavHeader.writeUInt32LE(16, 16);
+    wavHeader.writeUInt16LE(1, 20);
+    wavHeader.writeUInt16LE(1, 22);
+    wavHeader.writeUInt32LE(24000, 24);
+    wavHeader.writeUInt32LE(48000, 28);
+    wavHeader.writeUInt16LE(2, 32);
+    wavHeader.writeUInt16LE(16, 34);
+    wavHeader.write('data', 36);
+    wavHeader.writeUInt32LE(3200, 40);
+
+    const clonedZeo = await cloneVoiceFromAudioBuffer({
+      title: 'The Wealth Blueprint Host',
+      audioBuffer: wavHeader,
+      fileName: 'host.wav',
+      mimeType: 'audio/wav',
+      targetProvider: 'zeotool',
+    });
+    assert.equal(clonedZeo.provider, 'zeotool');
+    assert.equal(clonedZeo.voiceId, 'clone_bangla_brand_01');
+    assert.ok(capturedZeo.clonePayload);
+    assert.equal(capturedZeo.clonePayload.voice_name, 'The Wealth Blueprint Host');
+    assert.equal(capturedZeo.clonePayload.language, 'bn');
+    assert.equal(capturedZeo.clonePayload.remove_noise, true);
+    assert.ok(
+      typeof capturedZeo.clonePayload.audio_base64 === 'string' &&
+        !String(capturedZeo.clonePayload.audio_base64).startsWith('data:'),
+      'audio_base64 must omit data: prefix',
+    );
+
+    const osMod = await import('node:os');
+    const pathMod = await import('node:path');
+    const fsMod = await import('node:fs/promises');
+    const tmpMp3 = pathMod.default.join(osMod.default.tmpdir(), `zt-tts-${Date.now()}.mp3`);
+    try {
+      const ttsOut = await synthesizeSpeech(
+        'বাংলাদেশি তরুণদের জন্য আজকের বিনিয়োগ টিপস।',
+        tmpMp3,
+        {
+          ttsProvider: 'zeotool',
+          ttsZeoToolVoiceId: clonedZeo.voiceId,
+          ttsZeoToolModelId: 'eleven_v4',
+        },
+      );
+      assert.equal(ttsOut.provider, 'zeotool');
+      assert.equal(ttsOut.voice, 'clone_bangla_brand_01');
+      assert.equal(ttsOut.usedFallback, false);
+      assert.ok(capturedZeo.ttsPayload);
+      assert.equal(capturedZeo.ttsPayload.voice_id, 'clone_bangla_brand_01');
+      assert.equal(capturedZeo.ttsPayload.model, 'eleven_v4');
+      assert.equal(capturedZeo.ttsPayload.language_code, 'bn');
+      const writtenMp3 = await fsMod.default.readFile(tmpMp3, 'utf8');
+      assert.equal(writtenMp3, 'MOCK_ZEOTOOL_MP3_BYTES');
+    } finally {
+      await fsMod.default.rm(tmpMp3, { force: true }).catch(() => undefined);
+    }
   } finally {
     globalThis.fetch = prevFetch;
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
     else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
     if (prevAiProvider === undefined) delete process.env.AI_TEXT_PROVIDER;
     else process.env.AI_TEXT_PROVIDER = prevAiProvider;
+    if (prevZeoToolKey === undefined) delete process.env.ZEOTOOL_API_KEY;
+    else process.env.ZEOTOOL_API_KEY = prevZeoToolKey;
 
     if (prevSettingsDoc) {
       const { _id: _omit, ...rest } = prevSettingsDoc;
