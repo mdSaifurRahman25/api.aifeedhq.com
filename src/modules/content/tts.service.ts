@@ -178,6 +178,24 @@ function getZeoToolBaseUrl(): string {
   );
 }
 
+function resolveZeoToolAssetUrl(rawUrl: string): string {
+  const customBase = process.env.ZEOTOOL_BASE_URL?.trim();
+  if (!customBase) return rawUrl;
+  try {
+    const parsedAsset = new URL(rawUrl);
+    if (
+      parsedAsset.hostname === 'zeotool.com' ||
+      parsedAsset.hostname === 'www.zeotool.com'
+    ) {
+      const proxyOrigin = new URL(customBase).origin;
+      return `${proxyOrigin}${parsedAsset.pathname}${parsedAsset.search}${parsedAsset.hash}`;
+    }
+  } catch {
+    // Keep original URL if parsing fails
+  }
+  return rawUrl;
+}
+
 function formatNetworkError(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
   const cause = (err as Error & { cause?: unknown }).cause;
@@ -416,7 +434,10 @@ async function synthesizeZeoToolChunkBuffer(params: {
     );
   }
 
-  const audioRes = await fetchWithNodeIpv4Fallback(audioUrl, { timeoutMs: 45_000 });
+  const audioRes = await fetchWithNodeIpv4Fallback(
+    resolveZeoToolAssetUrl(audioUrl),
+    { timeoutMs: 45_000 },
+  );
   if (audioRes.status < 200 || audioRes.status >= 300) {
     throw new AppError(
       `Failed to download ZeoTool audio (${audioRes.status})`,

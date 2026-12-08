@@ -101,6 +101,7 @@ async function publishTextPost(params: {
   const res = await fetch(`${graphBaseUrl()}/${params.pageId}/feed`, {
     method: 'POST',
     body,
+    signal: AbortSignal.timeout(45_000),
   });
   const data = await parseGraphResponse<{ id: string }>(res, 'publishTextPost');
   return {
@@ -136,6 +137,7 @@ async function publishImagePost(params: {
   const res = await fetch(`${graphBaseUrl()}/${params.pageId}/photos`, {
     method: 'POST',
     body: form,
+    signal: AbortSignal.timeout(45_000),
   });
   const data = await parseGraphResponse<{ id: string; post_id?: string }>(
     res,
@@ -165,6 +167,7 @@ async function publishReelPost(params: {
   const initRes = await fetch(`${graphBaseUrl()}/${params.pageId}/video_reels`, {
     method: 'POST',
     body: initBody,
+    signal: AbortSignal.timeout(45_000),
   });
   const initData = await parseGraphResponse<{ video_id: string; upload_url: string }>(
     initRes,
@@ -181,6 +184,7 @@ async function publishReelPost(params: {
       'Content-Type': 'application/octet-stream',
     },
     body: videoBuffer,
+    signal: AbortSignal.timeout(120_000),
   });
   await parseGraphResponse<{ success?: boolean }>(uploadRes, 'reelUploadBinary');
 
@@ -199,6 +203,7 @@ async function publishReelPost(params: {
   const finishRes = await fetch(`${graphBaseUrl()}/${params.pageId}/video_reels`, {
     method: 'POST',
     body: finishBody,
+    signal: AbortSignal.timeout(60_000),
   });
   await parseGraphResponse<{ success?: boolean }>(finishRes, 'reelUploadFinish');
 
@@ -232,6 +237,7 @@ async function publishLongVideoPost(params: {
   const res = await fetch(`${graphVideoBaseUrl()}/${params.pageId}/videos`, {
     method: 'POST',
     body: form,
+    signal: AbortSignal.timeout(120_000),
   });
   const data = await parseGraphResponse<{ id: string }>(res, 'publishLongVideo');
   return {
@@ -260,6 +266,7 @@ export async function publishStoryLive(params: {
     const photoRes = await fetch(`${graphBaseUrl()}/${params.pageId}/photos`, {
       method: 'POST',
       body: form,
+      signal: AbortSignal.timeout(45_000),
     });
     const photoData = await parseGraphResponse<{ id: string }>(
       photoRes,
@@ -272,6 +279,7 @@ export async function publishStoryLive(params: {
         photo_id: photoData.id,
         access_token: params.accessToken,
       }),
+      signal: AbortSignal.timeout(45_000),
     });
     const storyData = await parseGraphResponse<{ post_id?: string; id?: string }>(
       storyRes,
@@ -290,6 +298,7 @@ export async function publishStoryLive(params: {
       upload_phase: 'start',
       access_token: params.accessToken,
     }),
+    signal: AbortSignal.timeout(45_000),
   });
   const initData = await parseGraphResponse<{ video_id: string; upload_url: string }>(
     initRes,
@@ -305,6 +314,7 @@ export async function publishStoryLive(params: {
       'Content-Type': 'application/octet-stream',
     },
     body: videoBuffer,
+    signal: AbortSignal.timeout(120_000),
   });
   await parseGraphResponse<{ success?: boolean }>(uploadRes, 'storyVideoBinary');
 
@@ -315,6 +325,7 @@ export async function publishStoryLive(params: {
       video_id: initData.video_id,
       access_token: params.accessToken,
     }),
+    signal: AbortSignal.timeout(60_000),
   });
   const finishData = await parseGraphResponse<{ post_id?: string }>(
     finishRes,

@@ -72,6 +72,7 @@ async function callOpenAiCompatible(
       messages,
       temperature: 0.7,
     }),
+    signal: AbortSignal.timeout(45_000),
   });
 
   if (!res.ok) {
@@ -116,6 +117,7 @@ async function callGemini(messages: ChatMessage[]): Promise<string> {
       contents,
       generationConfig: { temperature: 0.7 },
     }),
+    signal: AbortSignal.timeout(45_000),
   });
 
   if (!res.ok) {

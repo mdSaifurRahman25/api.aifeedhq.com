@@ -1851,6 +1851,7 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
   const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
   const prevAiProvider = process.env.AI_TEXT_PROVIDER;
   const prevZeoToolKey = process.env.ZEOTOOL_API_KEY;
+  const prevZeoToolBaseUrl = process.env.ZEOTOOL_BASE_URL;
 
   try {
     const getAiRes = await apiRequest<{
@@ -1932,6 +1933,7 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
 
     // 6. ZeoTool Studio TTS, Voices Catalog, and JSON WAV Voice Cloning
     process.env.ZEOTOOL_API_KEY = 'zt_live_test_key_123';
+    delete process.env.ZEOTOOL_BASE_URL;
     const {
       cloneVoiceFromAudioBuffer,
       synthesizeSpeech,
@@ -2167,6 +2169,8 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
     else process.env.AI_TEXT_PROVIDER = prevAiProvider;
     if (prevZeoToolKey === undefined) delete process.env.ZEOTOOL_API_KEY;
     else process.env.ZEOTOOL_API_KEY = prevZeoToolKey;
+    if (prevZeoToolBaseUrl === undefined) delete process.env.ZEOTOOL_BASE_URL;
+    else process.env.ZEOTOOL_BASE_URL = prevZeoToolBaseUrl;
 
     if (prevSettingsDoc) {
       const { _id: _omit, ...rest } = prevSettingsDoc;
