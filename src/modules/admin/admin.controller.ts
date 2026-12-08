@@ -6,6 +6,7 @@ import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
 import {
+  listZeoToolClonedVoices,
   listZeoToolVoices,
   synthesizeSpeech,
   TtsOverrideConfig,
@@ -307,8 +308,34 @@ export async function listZeoToolVoicesHandler(
     const rawLimit = Number(req.query.limit);
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 200;
 
-    const result = await listZeoToolVoices({ language, search, limit });
-    sendApiSuccess(req, res, result);
+    const [catalogRes, clonesRes] = await Promise.allSettled([
+      listZeoToolVoices({ language, search, limit }),
+      listZeoToolClonedVoices(),
+    ]);
+
+    if (catalogRes.status === 'rejected' && clonesRes.status === 'rejected') {
+      throw catalogRes.reason;
+    }
+
+    const catalog =
+      catalogRes.status === 'fulfilled'
+        ? catalogRes.value
+        : { total: 0, count: 0, voices: [] };
+    const allClones = clonesRes.status === 'fulfilled' ? clonesRes.value : [];
+    const q = search?.toLowerCase() || '';
+    const clones = q
+      ? allClones.filter(
+          (c) =>
+            c.voice_name.toLowerCase().includes(q) ||
+            c.voice_id.toLowerCase().includes(q) ||
+            c.language.toLowerCase().includes(q),
+        )
+      : allClones;
+
+    sendApiSuccess(req, res, {
+      ...catalog,
+      clones,
+    });
   } catch (err) {
     sendControllerError(res, err, 'Failed to fetch ZeoTool voice catalog');
   }

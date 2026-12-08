@@ -42,6 +42,16 @@ export interface ZeoToolVoiceItem {
   languages: string[];
 }
 
+export interface ZeoToolClonedVoiceItem {
+  id: string;
+  voice_id: string;
+  voice_name: string;
+  description: string;
+  language: string;
+  restricted: boolean;
+  created_at: string;
+}
+
 export function getAvailableTtsProvider(): TtsProvider {
   if (process.env.ZEOTOOL_API_KEY?.trim()) return 'zeotool';
   if (process.env.FISH_AUDIO_API_KEY?.trim()) return 'fish-audio';
@@ -375,6 +385,17 @@ export async function listZeoToolVoices(params?: {
     count: typeof data.count === 'number' ? data.count : voices.length,
     voices,
   };
+}
+
+/**
+ * Lists account-owned cloned voices from ZeoTool (`GET /v1/voice-clones`).
+ */
+export async function listZeoToolClonedVoices(): Promise<ZeoToolClonedVoiceItem[]> {
+  const data = await zeoToolFetchJson<{ voices?: ZeoToolClonedVoiceItem[] }>(
+    '/voice-clones',
+    { method: 'GET' },
+  );
+  return Array.isArray(data.voices) ? data.voices : [];
 }
 
 async function synthesizeWithEdgeTts(

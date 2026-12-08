@@ -1986,6 +1986,29 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
       }
 
       if (url === 'https://zeotool.com/api/public/v1/voice-clones') {
+        const method = (init?.method || 'GET').toUpperCase();
+        if (method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              success: true,
+              request_id: 'zt_req_list_clones',
+              data: {
+                voices: [
+                  {
+                    id: '5cc1fc47-6d87-4143-95a8-698538740f44',
+                    voice_id: 'clone_2761976',
+                    voice_name: 'Jahidul Alam',
+                    description: 'Bangla finance presenter',
+                    language: 'Bangla',
+                    restricted: false,
+                    created_at: '2026-12-08T09:04:02.243824+00:00',
+                  },
+                ],
+              },
+            }),
+            { status: 200 },
+          );
+        }
         const reqBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
         capturedZeo.clonePayload = reqBody;
         return new Response(
@@ -2035,10 +2058,17 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
 
     const voicesRes = await apiRequest<{
       ok: boolean;
-      data: { total: number; voices: Array<{ voice_id: string; name: string }> };
+      data: {
+        total: number;
+        voices: Array<{ voice_id: string; name: string }>;
+        clones: Array<{ voice_id: string; voice_name: string }>;
+      };
     }>('/api/v1/admin/tts/zeotool/voices?language=bn', { cookie: saCookie });
     assert.equal(voicesRes.status, 200, voicesRes.rawText);
     assert.equal(voicesRes.json.data.voices.length, 2);
+    assert.equal(voicesRes.json.data.clones.length, 1);
+    assert.equal(voicesRes.json.data.clones[0].voice_id, 'clone_2761976');
+    assert.equal(voicesRes.json.data.clones[0].voice_name, 'Jahidul Alam');
     assert.equal(authHeaderSeen, 'Bearer zt_live_test_key_123');
 
     // Construct a minimal valid PCM WAV header (44 bytes) + 1600 zero samples
