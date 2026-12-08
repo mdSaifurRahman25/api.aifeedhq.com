@@ -1,4 +1,8 @@
-import { getActiveTextModels } from '../admin/platformSettings.service.js';
+import crypto from 'node:crypto';
+import {
+  getActiveGlobalImageBrain,
+  getActiveTextModels,
+} from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
 
 export type TextProvider = 'openrouter' | 'deepseek' | 'gemini';
@@ -287,7 +291,22 @@ export async function generatePostPlan(params: {
   postType: PostType;
   topic: string;
 }): Promise<GeneratedPostPlan> {
-  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const baseBrainPrompt = buildSystemPrompt(params.brainContent);
+  const globalImageBrain =
+    params.postType !== 'Text' ? await getActiveGlobalImageBrain() : '';
+  const varietySeed = crypto.randomInt(1, 1000);
+  const systemPrompt = globalImageBrain
+    ? [
+        baseBrainPrompt,
+        '',
+        '---',
+        'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (ASSISTIVE BASELINE ONLY):',
+        '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
+        '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions; use these global guidelines only as helpful defaults or to enrich details not explicitly specified by the client.',
+        `- ANTI-REPETITION ROTATION RULE (Seed #${varietySeed}): Actively rotate across DIFFERENT visual archetypes, lighting moods, and compositions from the library below so every post and every multi-scene video looks visually distinct rather than repeating the first archetype.`,
+        globalImageBrain,
+      ].join('\n')
+    : baseBrainPrompt;
 
   const schemaHintByType: Record<PostType, string> = {
     Text: '{"caption": "..."}',

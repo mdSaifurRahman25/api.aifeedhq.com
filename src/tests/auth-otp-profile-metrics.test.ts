@@ -25,6 +25,7 @@ import {
 } from '../core/timezone.js';
 import { AuditLog } from '../modules/admin/auditLog.model.js';
 import {
+  DEFAULT_GLOBAL_IMAGE_BRAIN,
   getActiveOverlayFonts,
   getActiveRunwareModels,
   getActiveTextModels,
@@ -32,6 +33,7 @@ import {
   invalidateAiPlatformSettingsCache,
 } from '../modules/admin/platformSettings.service.js';
 import { PlatformSettings } from '../modules/admin/platformSettings.model.js';
+import { generatePostPlan } from '../modules/content/textGenerator.service.js';
 import {
   PaymentTransaction,
   Subscription,
@@ -1824,4 +1826,109 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
   assert.equal(diagRes.json.data.billing?.plan.code, 'growth');
   assert.equal(diagRes.json.data.billing?.subscription.provider, 'promo');
   assert.equal(diagRes.json.data.billing?.usage.postLimit, 400);
+
+  // 5. SUPER_ADMIN can read/update Global Image AI Brain, and generatePostPlan injects it without overwriting client rules
+  assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('84. GLASS BELL-JAR CONTAINMENT'));
+  const prevSettingsDoc = await PlatformSettings.findOne({ key: 'ai_models' }).lean();
+  const prevFetch = globalThis.fetch;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const prevAiProvider = process.env.AI_TEXT_PROVIDER;
+
+  try {
+    const getAiRes = await apiRequest<{
+      ok: boolean;
+      data: { settings: { globalImageBrain: string } };
+    }>('/api/v1/admin/settings/ai', { cookie: saCookie });
+    assert.equal(getAiRes.status, 200, getAiRes.rawText);
+    assert.equal(typeof getAiRes.json.data.settings.globalImageBrain, 'string');
+
+    // PLATFORM_OPERATOR cannot mutate AI platform settings (403)
+    const opAiDeny = await apiRequest('/api/v1/admin/settings/ai', {
+      method: 'PUT',
+      cookie: opCookie,
+      body: { globalImageBrain: 'unauthorized update' },
+    });
+    assert.equal(opAiDeny.status, 403);
+
+    const customGlobalBrain = 'GLOBAL_VISUAL_TEST_GUIDELINE: Always keep clean studio lighting.';
+    const putAiRes = await apiRequest<{
+      ok: boolean;
+      data: { settings: { globalImageBrain: string } };
+    }>('/api/v1/admin/settings/ai', {
+      method: 'PUT',
+      cookie: saCookie,
+      body: { globalImageBrain: customGlobalBrain },
+    });
+    assert.equal(putAiRes.status, 200, putAiRes.rawText);
+    assert.equal(putAiRes.json.data.settings.globalImageBrain, customGlobalBrain);
+
+    // Mock OpenRouter to inspect system prompts passed for Image vs Text
+    process.env.OPENROUTER_API_KEY = 'sk-or-test-global-brain';
+    process.env.AI_TEXT_PROVIDER = 'openrouter';
+    const capturedSystems: string[] = [];
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body || '{}')) as {
+        messages?: Array<{ role: string; content: string }>;
+      };
+      const sys = parsed.messages?.find((m) => m.role === 'system')?.content || '';
+      capturedSystems.push(sys);
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  caption: 'Test Caption',
+                  headline: 'Test Headline',
+                  imagePrompt: 'Minimalist golden coin over matte studio',
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+
+    await generatePostPlan({
+      brainContent: 'CLIENT_RULE_FIRST: Use dark emerald corporate identity.',
+      postType: 'Image',
+      topic: 'Emergency Fund',
+    });
+    await generatePostPlan({
+      brainContent: 'CLIENT_RULE_FIRST: Use dark emerald corporate identity.',
+      postType: 'Text',
+      topic: 'Emergency Fund',
+    });
+
+    assert.equal(capturedSystems.length, 2);
+    assert.ok(capturedSystems[0].includes('CLIENT_RULE_FIRST'));
+    assert.ok(capturedSystems[0].includes(customGlobalBrain));
+    assert.ok(capturedSystems[0].includes('NEVER override any client-specific colors'));
+    assert.ok(
+      capturedSystems[0].indexOf('CLIENT_RULE_FIRST') <
+        capturedSystems[0].indexOf(customGlobalBrain),
+      'Client brain must precede global image brain',
+    );
+    assert.ok(!capturedSystems[1].includes(customGlobalBrain), 'Text posts must not receive global image brain');
+  } finally {
+    globalThis.fetch = prevFetch;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+    if (prevAiProvider === undefined) delete process.env.AI_TEXT_PROVIDER;
+    else process.env.AI_TEXT_PROVIDER = prevAiProvider;
+
+    if (prevSettingsDoc) {
+      const { _id: _omit, ...rest } = prevSettingsDoc;
+      void _omit;
+      await PlatformSettings.findOneAndUpdate(
+        { key: 'ai_models' },
+        { $set: rest },
+        { upsert: true },
+      );
+    } else {
+      await PlatformSettings.deleteOne({ key: 'ai_models' });
+    }
+    invalidateAiPlatformSettingsCache();
+  }
 });
