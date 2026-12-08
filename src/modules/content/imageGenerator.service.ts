@@ -31,15 +31,17 @@ interface RunwareModelConfig {
 }
 
 /**
- * Balanced low-cost + high-quality Runware AIR model chain:
- * 1) runware:100@1 — FLUX.1 [schnell] (ultra-low cost, 4 steps, crisp social visuals)
- * 2) runware:101@1 — FLUX.1 [dev] (low cost, high fidelity & typography)
- * 3) runware:97@2  — HiDream-I1 Dev (independent 17B fallback architecture)
+ * Ordered 4-model Runware AIR generation chain (from primary default to high-realism flagship):
+ * 1) bytedance:seedream@5.5 — Seedream 5.5 (Active #1 · Balanced Quality, ~$0.02/img)
+ * 2) meta:muse@image        — Meta Muse Image (Sharp Scene & Composition, ~$0.01/img)
+ * 3) openai:gpt-image@2     — OpenAI GPT Image 2 (Rich Context & Story, ~$0.04/img)
+ * 4) google:4@3             — Google Gemini 3.1 Flash Image (Flagship Photoreal, ~$0.067/img)
  */
 export const DEFAULT_RUNWARE_MODELS: readonly RunwareModelConfig[] = [
-  { id: 'runware:100@1', label: 'FLUX.1 Schnell', steps: 4, CFGScale: 1 },
-  { id: 'runware:101@1', label: 'FLUX.1 Dev', steps: 20, CFGScale: 3.5 },
-  { id: 'runware:97@2', label: 'HiDream-I1 Dev', steps: 20, CFGScale: 5 },
+  { id: 'bytedance:seedream@5.5', label: 'Seedream 5.5' },
+  { id: 'meta:muse@image', label: 'Meta Muse Image' },
+  { id: 'openai:gpt-image@2', label: 'OpenAI GPT Image 2' },
+  { id: 'google:4@3', label: 'Google Gemini 3.1 Flash Image' },
 ] as const;
 
 const MODEL_DEFAULTS_BY_ID = new Map<string, RunwareModelConfig>(
@@ -70,10 +72,39 @@ export function getAvailableImageProvider(): ImageProvider | null {
   return null;
 }
 
-function dimensionsForAspect(aspectRatio: ImageAspectRatio): {
+function isProprietaryRunwareModel(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  return (
+    lower.startsWith('bytedance:') ||
+    lower.startsWith('meta:') ||
+    lower.startsWith('openai:') ||
+    lower.startsWith('google:')
+  );
+}
+
+function dimensionsForAspect(
+  aspectRatio: ImageAspectRatio,
+  modelId?: string,
+): {
   width: number;
   height: number;
 } {
+  const lower = (modelId || '').trim().toLowerCase();
+  if (lower.startsWith('meta:muse')) {
+    if (aspectRatio === '9:16') return { width: 1152, height: 2048 };
+    if (aspectRatio === '16:9') return { width: 2048, height: 1152 };
+    return { width: 1600, height: 1600 };
+  }
+  if (lower.startsWith('openai:')) {
+    if (aspectRatio === '9:16') return { width: 1024, height: 1536 };
+    if (aspectRatio === '16:9') return { width: 1536, height: 1024 };
+    return { width: 1024, height: 1024 };
+  }
+  if (lower.startsWith('google:4@3')) {
+    if (aspectRatio === '9:16') return { width: 768, height: 1376 };
+    if (aspectRatio === '16:9') return { width: 1376, height: 768 };
+    return { width: 1024, height: 1024 };
+  }
   if (aspectRatio === '9:16') return { width: 768, height: 1344 };
   if (aspectRatio === '16:9') return { width: 1344, height: 768 };
   return { width: 1024, height: 1024 };
@@ -128,14 +159,17 @@ async function callSingleRunwareModel(params: {
     includeCost: true,
   };
 
-  if (typeof effectiveSteps === 'number') {
-    taskPayload.steps = effectiveSteps;
-  }
-  if (typeof effectiveCfgScale === 'number') {
-    taskPayload.CFGScale = effectiveCfgScale;
-    if (effectiveCfgScale > 1) {
-      taskPayload.negativePrompt =
-        'text, words, letters, typography, numbers, table, chart, infographic labels, watermark, logo, garbled script';
+  const proprietary = isProprietaryRunwareModel(params.model);
+  if (!proprietary) {
+    if (typeof effectiveSteps === 'number') {
+      taskPayload.steps = effectiveSteps;
+    }
+    if (typeof effectiveCfgScale === 'number') {
+      taskPayload.CFGScale = effectiveCfgScale;
+      if (effectiveCfgScale > 1) {
+        taskPayload.negativePrompt =
+          'text, words, letters, typography, numbers, table, chart, infographic labels, watermark, logo, garbled script';
+      }
     }
   }
 
@@ -206,12 +240,12 @@ async function generateWithRunware(
   costIsEstimated: boolean;
 }> {
   const apiKey = process.env.RUNWARE_API_KEY!.trim();
-  const { width, height } = dimensionsForAspect(aspectRatio);
   const configuredModels = await getActiveRunwareModels();
   const failures: string[] = [];
 
   for (const modelCfg of configuredModels) {
     try {
+      const { width, height } = dimensionsForAspect(aspectRatio, modelCfg.id);
       const res = await callSingleRunwareModel({
         apiKey,
         model: modelCfg.id,

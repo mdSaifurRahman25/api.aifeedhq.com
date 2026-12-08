@@ -574,21 +574,27 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
     expectedChain,
     DEFAULT_RUNWARE_MODELS.map((m) => m.id),
   );
-  assert.equal(expectedChain.length, 3);
+  assert.deepEqual(expectedChain, [
+    'bytedance:seedream@5.5',
+    'meta:muse@image',
+    'openai:gpt-image@2',
+    'google:4@3',
+  ]);
+  assert.equal(expectedChain.length, 4);
 
   const triedModels: string[] = [];
   const capturedPrompts: string[] = [];
+  const capturedPayloads: Array<Record<string, unknown>> = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = typeof input === 'string' ? input : input.toString();
     if (url === 'https://api.runware.ai/v1') {
-      const payload = JSON.parse(String(init?.body || '[]')) as Array<{
-        model?: string;
-        positivePrompt?: string;
-      }>;
-      const model = payload[0]?.model || '';
+      const payload = JSON.parse(String(init?.body || '[]')) as Array<Record<string, unknown>>;
+      const first = payload[0] || {};
+      const model = typeof first.model === 'string' ? first.model : '';
       triedModels.push(model);
-      if (payload[0]?.positivePrompt) {
-        capturedPrompts.push(payload[0].positivePrompt);
+      capturedPayloads.push(first);
+      if (typeof first.positivePrompt === 'string') {
+        capturedPrompts.push(first.positivePrompt);
       }
 
       if (model === expectedChain[0]) {
@@ -601,6 +607,9 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
         );
       }
       if (model === expectedChain[2]) {
+        return new Response('Rate limited on tertiary model', { status: 429 });
+      }
+      if (model === expectedChain[3]) {
         return new Response(
           JSON.stringify({ data: [{ imageURL: 'https://cdn.runware.mock/generated.png' }] }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -631,8 +640,21 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
       capturedPrompts.every((p) => !/[\u0980-\u09FF]/.test(p) && /no text/i.test(p)),
       true,
     );
+    assert.equal(
+      capturedPayloads.every(
+        (p) =>
+          p.steps === undefined &&
+          p.CFGScale === undefined &&
+          p.negativePrompt === undefined,
+      ),
+      true,
+      'Proprietary Runware models must not receive FLUX steps/CFGScale/negativePrompt params',
+    );
+    const metaMusePayload = capturedPayloads.find((p) => p.model === 'meta:muse@image');
+    assert.equal(metaMusePayload?.width, 1600);
+    assert.equal(metaMusePayload?.height, 1600);
     assert.equal(imgResult.provider, 'runware');
-    assert.equal(imgResult.model, expectedChain[2]);
+    assert.equal(imgResult.model, expectedChain[3]);
     const written = await fs.readFile(tempOut, 'utf8');
     assert.equal(written, 'mock-runware-png-bytes');
 

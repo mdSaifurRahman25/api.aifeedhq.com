@@ -1,5 +1,5 @@
-import crypto from 'node:crypto';
 import {
+  DEFAULT_GLOBAL_IMAGE_BRAIN,
   getActiveGlobalImageBrain,
   getActiveTextModels,
 } from '../admin/platformSettings.service.js';
@@ -273,74 +273,19 @@ function recoverPostPlanFromRaw(
   return { caption: extractedCaption };
 }
 
-const RECENT_PRIMARY_ARCHETYPES: string[] = [];
-const MAX_RECENT_ARCHETYPES = 16;
-
-function shuffleWithCrypto<T>(items: T[]): T[] {
-  const copy = [...items];
-  for (let i = copy.length - 1; i > 0; i -= 1) {
-    const j = crypto.randomInt(0, i + 1);
-    const tmp = copy[i];
-    copy[i] = copy[j];
-    copy[j] = tmp;
-  }
-  return copy;
-}
-
 /**
- * Selects a non-repeating rotated subset of Visual Archetypes from the Global Image AI Brain
- * so LLMs cannot default to item #1 ("SOFT-GRADIENT 3D HERO") on consecutive posts.
- * Passes short or non-numbered custom admin prompts through unchanged.
+ * Returns the active Global Image Brain guideline cleanly without forcing unrelated random scenes.
+ * Automatically upgrades the retired 84-archetype preset string if still passed in from legacy config.
  */
 export function selectRotatedGlobalImageBrainSlice(
   fullBrain: string,
-  postType: PostType,
+  _postType: PostType,
 ): string {
-  const lines = fullBrain.split(/\r?\n/);
-  const archetypeLines = lines.filter((line) => /^\d+\.\s+/.test(line.trim()));
-
-  if (archetypeLines.length < 6) {
-    return fullBrain;
+  const trimmed = fullBrain.trim();
+  if (!trimmed || trimmed.includes('=== BATCH 1: VISUAL ARCHETYPE LIBRARY')) {
+    return DEFAULT_GLOBAL_IMAGE_BRAIN;
   }
-
-  const rulesIndex = lines.findIndex((line) =>
-    /^===\s*GLOBAL FORMAT\s*&\s*QUALITY RULES\s*===/i.test(line.trim()),
-  );
-  const rulesSection =
-    rulesIndex >= 0 ? lines.slice(rulesIndex).join('\n').trim() : '';
-
-  const recentSet = new Set(RECENT_PRIMARY_ARCHETYPES);
-  const freshPool = archetypeLines.filter((line) => !recentSet.has(line.trim()));
-  const primaryPool = freshPool.length > 0 ? freshPool : archetypeLines;
-
-  const primaryLine =
-    primaryPool[crypto.randomInt(0, primaryPool.length)].trim();
-  RECENT_PRIMARY_ARCHETYPES.push(primaryLine);
-  if (RECENT_PRIMARY_ARCHETYPES.length > MAX_RECENT_ARCHETYPES) {
-    RECENT_PRIMARY_ARCHETYPES.shift();
-  }
-
-  const altDesired =
-    postType === 'Carousel' || postType === 'Reel' || postType === 'Long_Video'
-      ? 4
-      : 3;
-  const remaining = shuffleWithCrypto(
-    archetypeLines
-      .map((l) => l.trim())
-      .filter((l) => l !== primaryLine),
-  );
-  const selectedAlts = remaining.slice(0, altDesired);
-
-  return [
-    'ASSIGNED PRIMARY VISUAL ARCHETYPE FOR THIS POST (use this exact lighting, camera, color palette & composition unless Client Workspace AI Brain explicitly specifies another visual style):',
-    `>> ${primaryLine}`,
-    '',
-    postType === 'Carousel' || postType === 'Reel' || postType === 'Long_Video'
-      ? 'ROTATED SCENE VARIATION ARCHETYPES (vary scenes across these distinct looks):'
-      : 'ALTERNATIVE ROTATED ARCHETYPES (only if topic strictly fits better than primary):',
-    ...selectedAlts,
-    ...(rulesSection ? ['', rulesSection] : []),
-  ].join('\n');
+  return trimmed;
 }
 
 function buildSystemPrompt(brainContent: string): string {
@@ -369,17 +314,16 @@ export async function generatePostPlan(params: {
   const globalImageBrain = rawGlobalImageBrain
     ? selectRotatedGlobalImageBrainSlice(rawGlobalImageBrain, params.postType)
     : '';
-  const varietySeed = crypto.randomInt(100, 999);
   const systemPrompt = globalImageBrain
     ? [
         baseBrainPrompt,
         '',
         '---',
-        'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (ASSISTIVE BASELINE ONLY):',
+        'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (ASSISTIVE TOPIC-FIRST BASELINE):',
         '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
-        '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions; use the assigned visual archetype below whenever the client did not specify an explicit visual layout.',
+        '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions.',
+        '- TOPIC-FIRST RULE: Ground every single visual scene directly in the exact Post_Topic. Choose props, people, emotion, lighting, and setting that genuinely match that topic rather than inventing unrelated objects.',
         '- AUDIENCE FIT RULE: Whenever the scene includes people, currency, clothing, or everyday settings, naturally adapt them to the Client Workspace AI Brain target audience (unless client rules state otherwise).',
-        `- VISUAL VARIETY MANDATE (Seed #${varietySeed}): Do NOT fall back to generic white/pastel 3D icon templates unless explicitly requested by the client or assigned below. Commit fully to the visual environment, lighting, camera angle, and textures of the assigned archetype.`,
         globalImageBrain,
       ].join('\n')
     : baseBrainPrompt;

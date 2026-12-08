@@ -672,7 +672,16 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(getDefaults.status, 200, getDefaults.rawText);
     assert.equal(getDefaults.json.data.settings.source, 'defaults');
     assert.ok(getDefaults.json.data.settings.imageModels.length >= 3);
-    assert.equal(getDefaults.json.data.settings.imagePresets.length, 5);
+    assert.equal(getDefaults.json.data.settings.imagePresets.length, 4);
+    assert.deepEqual(
+      getDefaults.json.data.settings.imagePresets.map((p) => p.id),
+      [
+        'bytedance:seedream@5.5',
+        'meta:muse@image',
+        'openai:gpt-image@2',
+        'google:4@3',
+      ],
+    );
     assert.equal(getDefaults.json.data.settings.ttsPresets.length, 5);
     assert.ok(
       getDefaults.json.data.settings.ttsPresets.some(
@@ -1839,19 +1848,20 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
   assert.equal(diagRes.json.data.billing?.subscription.provider, 'promo');
   assert.equal(diagRes.json.data.billing?.usage.postLimit, 400);
 
-  // 5. SUPER_ADMIN can read/update Global Image AI Brain, rotation picks varied archetypes, and generatePostPlan injects it without overwriting client rules
-  assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('84. GLASS BELL-JAR CONTAINMENT'));
+  // 5. SUPER_ADMIN can read/update Global Image AI Brain (Topic-First, no retired 84 forced scenes), legacy strings auto-upgrade, and generatePostPlan injects it without overwriting client rules
+  assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('TOPIC ACCURACY FIRST'));
+  assert.ok(!DEFAULT_GLOBAL_IMAGE_BRAIN.includes('84. GLASS BELL-JAR CONTAINMENT'));
   const { selectRotatedGlobalImageBrainSlice } = await import(
     '../modules/content/textGenerator.service.js'
   );
-  const rotatedPrimaryLines = new Set<string>();
-  for (let i = 0; i < 6; i += 1) {
-    const slice = selectRotatedGlobalImageBrainSlice(DEFAULT_GLOBAL_IMAGE_BRAIN, 'Image');
-    const primaryMatch = slice.match(/^>>\s+(.+)$/m);
-    assert.ok(primaryMatch?.[1], 'Rotated slice must designate a primary archetype');
-    rotatedPrimaryLines.add(primaryMatch[1]);
-  }
-  assert.equal(rotatedPrimaryLines.size, 6, 'Consecutive image plans must rotate across 6 distinct primary archetypes');
+  const directSlice = selectRotatedGlobalImageBrainSlice(DEFAULT_GLOBAL_IMAGE_BRAIN, 'Image');
+  assert.equal(directSlice, DEFAULT_GLOBAL_IMAGE_BRAIN);
+  assert.equal(/^>>\s+/m.test(directSlice), false);
+  const upgradedLegacy = selectRotatedGlobalImageBrainSlice(
+    '=== BATCH 1: VISUAL ARCHETYPE LIBRARY (IMAGES #1-#15) ===\n1. OLD',
+    'Image',
+  );
+  assert.equal(upgradedLegacy, DEFAULT_GLOBAL_IMAGE_BRAIN);
   const prevSettingsDoc = await PlatformSettings.findOne({ key: 'ai_models' }).lean();
   const prevFetch = globalThis.fetch;
   const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
