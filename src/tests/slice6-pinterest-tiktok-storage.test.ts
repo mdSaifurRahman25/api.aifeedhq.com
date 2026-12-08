@@ -439,7 +439,8 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
   assert.equal(badPin.status, 400);
 
   // 5. Schedule Pinterest Image Pin, Pinterest Long_Video Pin, TikTok Reel (R2 URL), TikTok Image (R2 URL)
-  const pastIso = new Date(Date.now() - 4000).toISOString();
+  // Schedule +90s ahead and drain with +120s cutoff so external cron workers on shared DB cannot steal test jobs
+  const pastIso = new Date(Date.now() + 90_000).toISOString();
   const jobsToQueue = [
     {
       workspaceId,
@@ -494,9 +495,12 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
     scheduledIds.push(res.json.data.job._id);
   }
 
-  const drainRes = await drainDuePostJobs('worker-slice6', 25, new Date(), {
-    tenantId,
-  });
+  const drainRes = await drainDuePostJobs(
+    'worker-slice6',
+    25,
+    new Date(Date.now() + 120_000),
+    { tenantId },
+  );
   assert.equal(drainRes.claimed, 4);
   assert.equal(drainRes.published, 4);
   assert.equal(drainRes.failed, 0);

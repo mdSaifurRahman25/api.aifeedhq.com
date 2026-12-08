@@ -180,7 +180,10 @@ async function zeoToolFetchJson<T>(
   endpointPath: string,
   init: RequestInit = {},
 ): Promise<T> {
-  const apiKey = process.env.ZEOTOOL_API_KEY?.trim();
+  const apiKey = (process.env.ZEOTOOL_API_KEY || '')
+    .trim()
+    .replace(/^['"]|['"]$/g, '')
+    .trim();
   if (!apiKey) {
     throw new AppError(
       'ZEOTOOL_API_KEY is not configured on the server.',
@@ -198,11 +201,20 @@ async function zeoToolFetchJson<T>(
   };
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const res = await fetch(url, {
-      ...init,
-      headers,
-      signal: init.signal || AbortSignal.timeout(60_000),
-    });
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        ...init,
+        headers,
+        signal: init.signal || AbortSignal.timeout(60_000),
+      });
+    } catch (err) {
+      throw new AppError(
+        `Could not reach ZeoTool API: ${err instanceof Error ? err.message : String(err)}`,
+        502,
+        'UPSTREAM_PROVIDER_ERROR',
+      );
+    }
 
     if (res.status === 429 && attempt === 0) {
       await new Promise((r) => setTimeout(r, 2500));
@@ -224,13 +236,22 @@ async function zeoToolFetchJson<T>(
     if (!res.ok || parsed.success === false || !parsed.data) {
       const code = parsed.error?.code ? `[${parsed.error.code}] ` : '';
       const msg = parsed.error?.message || rawText.slice(0, 300) || `HTTP ${res.status}`;
-      throw new Error(`ZeoTool API error (${res.status}): ${code}${msg}`);
+      const status = res.status >= 400 && res.status < 500 ? res.status : 502;
+      throw new AppError(
+        `ZeoTool API error (${res.status}): ${code}${msg}`,
+        status,
+        res.status === 429 ? 'RATE_LIMITED' : 'UPSTREAM_PROVIDER_ERROR',
+      );
     }
 
     return parsed.data;
   }
 
-  throw new Error('ZeoTool API rate limit exceeded after retry.');
+  throw new AppError(
+    'ZeoTool API rate limit exceeded after retry.',
+    429,
+    'RATE_LIMITED',
+  );
 }
 
 function splitTextForZeoTool(text: string, maxChars = 4500): string[] {
@@ -285,12 +306,20 @@ async function synthesizeZeoToolChunkBuffer(params: {
 
   const audioUrl = data.audio_url?.trim();
   if (!audioUrl) {
-    throw new Error('ZeoTool text-to-speech did not return an audio_url');
+    throw new AppError(
+      'ZeoTool text-to-speech did not return an audio_url',
+      502,
+      'UPSTREAM_PROVIDER_ERROR',
+    );
   }
 
   const audioRes = await fetch(audioUrl, { signal: AbortSignal.timeout(45_000) });
   if (!audioRes.ok) {
-    throw new Error(`Failed to download ZeoTool audio (${audioRes.status})`);
+    throw new AppError(
+      `Failed to download ZeoTool audio (${audioRes.status})`,
+      502,
+      'UPSTREAM_PROVIDER_ERROR',
+    );
   }
   return Buffer.from(await audioRes.arrayBuffer());
 }

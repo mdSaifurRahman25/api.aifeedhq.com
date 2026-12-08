@@ -159,7 +159,11 @@ async function writeConcatFile(
 
 async function runFfmpeg(args: string[]): Promise<void> {
   const ffmpeg = resolveFfmpegBinary();
-  await execFileAsync(ffmpeg, args, { maxBuffer: 10 * 1024 * 1024 });
+  await execFileAsync(ffmpeg, args, {
+    maxBuffer: 10 * 1024 * 1024,
+    timeout: 240_000,
+    killSignal: 'SIGKILL',
+  });
 }
 
 function formatAssTimestamp(totalSeconds: number): string {

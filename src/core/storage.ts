@@ -94,8 +94,9 @@ export function buildLocalPublicUploadUrl(filePath: string): string {
   const uploadsRoot = path.resolve(process.cwd(), 'uploads');
   const relative = path.relative(uploadsRoot, filePath).split(path.sep).join('/');
   const baseUrl = (
-    process.env.PUBLIC_BASE_URL ||
-    process.env.BACKEND_URL ||
+    process.env.PUBLIC_BASE_URL?.trim() ||
+    process.env.BACKEND_URL?.trim() ||
+    process.env.BETTER_AUTH_URL?.trim() ||
     `http://localhost:${Number(process.env.PORT) || 5000}`
   ).replace(/\/+$/, '');
   return `${baseUrl}/uploads/${relative}`;

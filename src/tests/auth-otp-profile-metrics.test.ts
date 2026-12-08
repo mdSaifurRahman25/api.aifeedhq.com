@@ -2132,6 +2132,33 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
     } finally {
       await fsMod.default.rm(tmpMp3, { force: true }).catch(() => undefined);
     }
+
+    // 7. Verify stale 'Processing' recovery claims crashed jobs cleanly after workerLockUntil expires
+    const { PostLog } = await import('../modules/posts/posts.model.js');
+    const { claimNextDuePostJob } = await import('../modules/posts/posts.service.js');
+    const stuckJob = await PostLog.create({
+      tenantId: 'stale-proc-tenant',
+      userId: 'stale-proc-user',
+      workspaceId: 'stale-proc-ws',
+      postId: `stuck-${Date.now()}`,
+      sheetRowIndex: 0,
+      postType: 'Reel',
+      topic: 'Interrupted Reel recovery check',
+      scheduledTime: new Date(Date.now() - 120_000),
+      status: 'Processing',
+      workerLockOwner: 'dead-worker-1',
+      workerLockUntil: new Date(Date.now() - 10_000),
+      attemptCount: 1,
+    });
+    try {
+      const recovered = await claimNextDuePostJob('recovery-worker-2');
+      assert.ok(recovered, 'Expired Processing job must be claimed automatically');
+      assert.equal(recovered._id.toString(), stuckJob._id.toString());
+      assert.equal(recovered.attemptCount, 2);
+      assert.equal(recovered.workerLockOwner, 'recovery-worker-2');
+    } finally {
+      await PostLog.deleteOne({ _id: stuckJob._id });
+    }
   } finally {
     globalThis.fetch = prevFetch;
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;

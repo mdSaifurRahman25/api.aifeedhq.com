@@ -337,7 +337,8 @@ export async function cancelQueuedInAppPost(params: {
 }
 
 /**
- * Atomically claims the next due `QUEUED` `PostLog` across concurrent worker instances.
+ * Atomically claims the next due `QUEUED` `PostLog` (or stale crashed `Processing` job whose
+ * 5-minute lease expired) across concurrent worker instances.
  */
 export async function claimNextDuePostJob(
   workerId: string,
@@ -346,10 +347,37 @@ export async function claimNextDuePostJob(
 ): Promise<IPostLog | null> {
   const now = new Date();
   const lockUntil = new Date(now.getTime() + 5 * 60 * 1000);
+
+  await PostLog.updateMany(
+    {
+      ...(options?.tenantId ? { tenantId: options.tenantId } : {}),
+      status: 'Processing',
+      workerLockUntil: { $lt: now },
+      attemptCount: { $gte: 4 },
+    },
+    {
+      $set: {
+        status: 'Failed',
+        errorLogs: 'Worker interrupted repeatedly while processing. Please retry this post.',
+        workerLockOwner: '',
+        workerLockUntil: null,
+      },
+    },
+  );
+
   const query: Record<string, unknown> = {
-    status: 'QUEUED',
-    scheduledTime: { $lte: cutoff },
-    $or: [{ workerLockUntil: null }, { workerLockUntil: { $lt: now } }],
+    $or: [
+      {
+        status: 'QUEUED',
+        scheduledTime: { $lte: cutoff },
+        $or: [{ workerLockUntil: null }, { workerLockUntil: { $lt: now } }],
+      },
+      {
+        status: 'Processing',
+        workerLockUntil: { $lt: now },
+        attemptCount: { $lt: 4 },
+      },
+    ],
   };
   if (options?.tenantId) {
     query.tenantId = options.tenantId;
