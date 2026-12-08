@@ -15,7 +15,7 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
       timezone: '',
       googleSheetId: defaultSheetId,
       googleDocBrainId: defaultDocBrainId,
-      aiBrainSource: 'google_doc' as const,
+      aiBrainSource: 'in_app' as const,
       aiBrainText: '',
       fbPageId: '',
       hasFbPageAccessToken: false,
@@ -45,7 +45,10 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     timezone: doc.timezone || '',
     googleSheetId: doc.googleSheetId || defaultSheetId,
     googleDocBrainId: doc.googleDocBrainId || defaultDocBrainId,
-    aiBrainSource: doc.aiBrainSource === 'in_app' ? ('in_app' as const) : ('google_doc' as const),
+    aiBrainSource:
+      doc.aiBrainText?.trim() || doc.aiBrainSource === 'in_app' || !doc.googleDocBrainId?.trim()
+        ? ('in_app' as const)
+        : ('google_doc' as const),
     aiBrainText: doc.aiBrainText || '',
     fbPageId: doc.fbPageId,
     hasFbPageAccessToken: Boolean(decryptedToken),

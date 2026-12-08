@@ -167,7 +167,7 @@ async function handleNormalizedCommentEvent(params: {
   if (!accessToken || !hasBrain) {
     const reason = !accessToken
       ? 'Missing decrypted channel access token'
-      : 'Configure an In-App AI Brain or Google Doc AI Brain ID in Channels & Settings';
+      : 'Write your AI Brain instructions in Channels & Settings';
     console.warn(`[webhook:${channel.platform}] Comment skipped for channel=${channel.externalAccountId}: ${reason}`);
     await recordInteraction({
       channel,
@@ -291,7 +291,7 @@ async function handleNormalizedMessagingEvent(params: {
   if (!accessToken || !hasBrain) {
     const reason = !accessToken
       ? 'Missing decrypted channel access token'
-      : 'Configure an In-App AI Brain or Google Doc AI Brain ID in Channels & Settings';
+      : 'Write your AI Brain instructions in Channels & Settings';
     console.warn(`[webhook:${channel.platform}] DM skipped for channel=${channel.externalAccountId}: ${reason}`);
     await recordInteraction({
       channel,

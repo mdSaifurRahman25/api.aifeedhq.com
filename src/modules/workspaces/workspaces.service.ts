@@ -146,25 +146,22 @@ export async function resolveWorkspaceGoogleIds(
 }
 
 /**
- * Returns whether a workspace has either an In-App AI Brain text or a Google Doc Brain ID configured.
+ * Returns whether a workspace has In-App AI Brain text (or legacy Google Doc Brain ID) configured.
  */
 export function hasConfiguredWorkspaceAiBrain(
   workspace: IWorkspaceConfig | null | undefined,
 ): boolean {
   if (!workspace) return false;
-  if (workspace.aiBrainSource === 'in_app') {
-    return Boolean(workspace.aiBrainText?.trim());
-  }
   return Boolean(
-    workspace.googleDocBrainId?.trim() ||
-      process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim() ||
-      workspace.aiBrainText?.trim(),
+    workspace.aiBrainText?.trim() ||
+      workspace.googleDocBrainId?.trim() ||
+      process.env.DEFAULT_GOOGLE_DOC_BRAIN_ID?.trim(),
   );
 }
 
 /**
- * Resolves the active AI Brain instructions for a workspace — supporting both
- * In-App AI Brain text and live Google Doc AI Brain seamlessly.
+ * Resolves the active AI Brain instructions for a workspace — prioritizing the
+ * built-in In-App AI Brain box, with backward-compatible fallback for legacy Google Docs.
  */
 export async function resolveWorkspaceBrainContent(
   workspace: IWorkspaceConfig | null | undefined,
@@ -185,12 +182,12 @@ export async function resolveWorkspaceBrainContent(
     '';
 
   const useInApp =
-    workspace?.aiBrainSource === 'in_app' || (!docId && Boolean(inAppText));
+    Boolean(inAppText) || workspace?.aiBrainSource === 'in_app' || !docId;
 
   if (useInApp) {
     if (!inAppText) {
       throw new AppError(
-        'In-App AI Brain content is empty. Write or generate your AI Brain in Channels & Settings.',
+        'AI Brain is empty. Open Channels & Settings and write your brand instructions in the AI Brain box.',
         400,
         'VALIDATION_ERROR',
       );
@@ -205,14 +202,6 @@ export async function resolveWorkspaceBrainContent(
       expiresAt: nowIso,
       cached: false,
     };
-  }
-
-  if (!docId) {
-    throw new AppError(
-      'AI Brain is not configured. Write your In-App AI Brain or connect a Google Doc ID in Channels & Settings.',
-      400,
-      'VALIDATION_ERROR',
-    );
   }
 
   const brain = await getAiBrain(docId, {
@@ -287,7 +276,7 @@ export async function createWorkspace(
     googleDocBrainId: fields.googleDocBrainId ?? '',
     aiBrainSource:
       fields.aiBrainSource ??
-      (fields.aiBrainText && !fields.googleDocBrainId ? 'in_app' : 'google_doc'),
+      (fields.googleDocBrainId && !fields.aiBrainText ? 'google_doc' : 'in_app'),
     aiBrainText: fields.aiBrainText ?? '',
     fbPageId,
     fbPageAccessToken: fields.fbPageAccessToken ?? '',
@@ -369,7 +358,7 @@ export async function upsertLegacyWorkspace(
       googleDocBrainId: fields.googleDocBrainId ?? '',
       aiBrainSource:
         fields.aiBrainSource ??
-        (fields.aiBrainText && !fields.googleDocBrainId ? 'in_app' : 'google_doc'),
+        (fields.googleDocBrainId && !fields.aiBrainText ? 'google_doc' : 'in_app'),
       aiBrainText: fields.aiBrainText ?? '',
       fbPageId: fields.fbPageId ?? '',
       fbPageAccessToken: fields.fbPageAccessToken ?? '',

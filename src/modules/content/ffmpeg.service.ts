@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -541,9 +542,82 @@ export function formatAssLineWithLanguageFonts(
   return out;
 }
 
+interface HeadlineOverlayTheme {
+  id: string;
+  position: 'bottom' | 'top';
+  bandColor: string;
+  accentColor: string;
+  assPrimaryColor: string;
+  assOutlineColor: string;
+}
+
+const HEADLINE_OVERLAY_THEMES: readonly HeadlineOverlayTheme[] = [
+  {
+    id: 'bottom-indigo',
+    position: 'bottom',
+    bandColor: '#0B1120@0.86',
+    accentColor: '#9810FA@1.0',
+    assPrimaryColor: '&H00FFFFFF',
+    assOutlineColor: '&H00120B1C',
+  },
+  {
+    id: 'top-editorial-light',
+    position: 'top',
+    bandColor: '#FFFFFF@0.94',
+    accentColor: '#DC2626@1.0',
+    assPrimaryColor: '&H002A170F',
+    assOutlineColor: '&H00FFFFFF',
+  },
+  {
+    id: 'bottom-emerald',
+    position: 'bottom',
+    bandColor: '#06281E@0.88',
+    accentColor: '#10B981@1.0',
+    assPrimaryColor: '&H00FFFFFF',
+    assOutlineColor: '&H0006281E',
+  },
+  {
+    id: 'top-editorial-navy',
+    position: 'top',
+    bandColor: '#0F172A@0.90',
+    accentColor: '#38BDF8@1.0',
+    assPrimaryColor: '&H00FFFFFF',
+    assOutlineColor: '&H000F172A',
+  },
+  {
+    id: 'bottom-crimson',
+    position: 'bottom',
+    bandColor: '#18080D@0.88',
+    accentColor: '#EF4444@1.0',
+    assPrimaryColor: '&H00FFFFFF',
+    assOutlineColor: '&H0018080D',
+  },
+  {
+    id: 'bottom-amber',
+    position: 'bottom',
+    bandColor: '#111827@0.88',
+    accentColor: '#F59E0B@1.0',
+    assPrimaryColor: '&H00FFFFFF',
+    assOutlineColor: '&H00111827',
+  },
+];
+
+let lastOverlayThemeIndex = -1;
+
+function pickNextOverlayTheme(): HeadlineOverlayTheme {
+  const candidates = HEADLINE_OVERLAY_THEMES.map((_, idx) => idx).filter(
+    (idx) => idx !== lastOverlayThemeIndex,
+  );
+  const chosen =
+    candidates[crypto.randomInt(0, candidates.length)] ?? 0;
+  lastOverlayThemeIndex = chosen;
+  return HEADLINE_OVERLAY_THEMES[chosen];
+}
+
 /**
  * Overlays a crisp HarfBuzz-shaped headline banner (Bengali in Hind Siliguri,
- * English/numbers in Calibri / Carlito) onto a generated image at zero extra API cost.
+ * English/numbers in Calibri / Carlito) onto a generated image at zero extra API cost,
+ * rotating placement (top/bottom) and accent palette so posts stay visually distinct.
  */
 export async function renderImageWithHeadlineOverlay(params: {
   imagePath: string;
@@ -563,12 +637,17 @@ export async function renderImageWithHeadlineOverlay(params: {
     return false;
   }
 
+  const theme = pickNextOverlayTheme();
   const bannerRatio = lines.length >= 3 ? 0.27 : 0.23;
-  const bannerY = Math.round(height * (1 - bannerRatio));
-  const bannerH = height - bannerY;
   const accentH = Math.max(4, Math.round(height * 0.005));
+  const isTop = theme.position === 'top';
+  const bannerY = isTop ? 0 : Math.round(height * (1 - bannerRatio));
+  const bannerH = isTop ? Math.round(height * bannerRatio) : height - bannerY;
+  const accentY = isTop ? bannerH - accentH : bannerY;
   const textX = Math.round(width / 2);
-  const textY = bannerY + Math.round(bannerH / 2);
+  const textY = isTop
+    ? Math.round((bannerH - accentH) / 2)
+    : bannerY + Math.round(bannerH / 2);
 
   const baseFont = lines.length >= 3 ? 42 : lines.length === 2 ? 50 : 56;
   const fontSize = Math.max(28, Math.round(baseFont * (width / 1024)));
@@ -591,7 +670,7 @@ export async function renderImageWithHeadlineOverlay(params: {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: Headline,${bengaliFont},${fontSize},&H00FFFFFF,&H000000FF,&H00120B1C,&H80000000,-1,0,0,0,100,100,0,0,1,1.5,1.5,5,${marginX},${marginX},24,1`,
+    `Style: Headline,${bengaliFont},${fontSize},${theme.assPrimaryColor},&H000000FF,${theme.assOutlineColor},&H80000000,-1,0,0,0,100,100,0,0,1,1.5,1.5,5,${marginX},${marginX},24,1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -607,8 +686,8 @@ export async function renderImageWithHeadlineOverlay(params: {
   try {
     const assFilter = buildAssFilterExpr(assPath);
     const vf = [
-      `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=#0B1120@0.86:t=fill`,
-      `drawbox=x=0:y=${bannerY}:w=iw:h=${accentH}:color=#9810FA@1.0:t=fill`,
+      `drawbox=x=0:y=${bannerY}:w=iw:h=${bannerH}:color=${theme.bandColor}:t=fill`,
+      `drawbox=x=0:y=${accentY}:w=iw:h=${accentH}:color=${theme.accentColor}:t=fill`,
       assFilter,
     ].join(',');
 

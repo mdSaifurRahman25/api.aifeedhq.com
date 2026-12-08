@@ -271,11 +271,81 @@ function recoverPostPlanFromRaw(
   return { caption: extractedCaption };
 }
 
+const RECENT_PRIMARY_ARCHETYPES: string[] = [];
+const MAX_RECENT_ARCHETYPES = 16;
+
+function shuffleWithCrypto<T>(items: T[]): T[] {
+  const copy = [...items];
+  for (let i = copy.length - 1; i > 0; i -= 1) {
+    const j = crypto.randomInt(0, i + 1);
+    const tmp = copy[i];
+    copy[i] = copy[j];
+    copy[j] = tmp;
+  }
+  return copy;
+}
+
+/**
+ * Selects a non-repeating rotated subset of Visual Archetypes from the Global Image AI Brain
+ * so LLMs cannot default to item #1 ("SOFT-GRADIENT 3D HERO") on consecutive posts.
+ * Passes short or non-numbered custom admin prompts through unchanged.
+ */
+export function selectRotatedGlobalImageBrainSlice(
+  fullBrain: string,
+  postType: PostType,
+): string {
+  const lines = fullBrain.split(/\r?\n/);
+  const archetypeLines = lines.filter((line) => /^\d+\.\s+/.test(line.trim()));
+
+  if (archetypeLines.length < 6) {
+    return fullBrain;
+  }
+
+  const rulesIndex = lines.findIndex((line) =>
+    /^===\s*GLOBAL FORMAT\s*&\s*QUALITY RULES\s*===/i.test(line.trim()),
+  );
+  const rulesSection =
+    rulesIndex >= 0 ? lines.slice(rulesIndex).join('\n').trim() : '';
+
+  const recentSet = new Set(RECENT_PRIMARY_ARCHETYPES);
+  const freshPool = archetypeLines.filter((line) => !recentSet.has(line.trim()));
+  const primaryPool = freshPool.length > 0 ? freshPool : archetypeLines;
+
+  const primaryLine =
+    primaryPool[crypto.randomInt(0, primaryPool.length)].trim();
+  RECENT_PRIMARY_ARCHETYPES.push(primaryLine);
+  if (RECENT_PRIMARY_ARCHETYPES.length > MAX_RECENT_ARCHETYPES) {
+    RECENT_PRIMARY_ARCHETYPES.shift();
+  }
+
+  const altDesired =
+    postType === 'Carousel' || postType === 'Reel' || postType === 'Long_Video'
+      ? 4
+      : 3;
+  const remaining = shuffleWithCrypto(
+    archetypeLines
+      .map((l) => l.trim())
+      .filter((l) => l !== primaryLine),
+  );
+  const selectedAlts = remaining.slice(0, altDesired);
+
+  return [
+    'ASSIGNED PRIMARY VISUAL ARCHETYPE FOR THIS POST (use this exact lighting, camera, color palette & composition unless Client Workspace AI Brain explicitly specifies another visual style):',
+    `>> ${primaryLine}`,
+    '',
+    postType === 'Carousel' || postType === 'Reel' || postType === 'Long_Video'
+      ? 'ROTATED SCENE VARIATION ARCHETYPES (vary scenes across these distinct looks):'
+      : 'ALTERNATIVE ROTATED ARCHETYPES (only if topic strictly fits better than primary):',
+    ...selectedAlts,
+    ...(rulesSection ? ['', rulesSection] : []),
+  ].join('\n');
+}
+
 function buildSystemPrompt(brainContent: string): string {
   const trimmed = brainContent.trim();
   if (!trimmed) {
     throw new AiConfigError(
-      'Google Doc AI Brain content is empty. Populate your connected Google Doc before generating content.',
+      'Workspace AI Brain content is empty. Write your AI Brain in Channels & Settings before generating content.',
       400,
     );
   }
@@ -284,7 +354,7 @@ function buildSystemPrompt(brainContent: string): string {
 
 /**
  * Generates structured Facebook post content (caption, image prompt, and/or video scenes)
- * strictly governed by the live Google Doc AI Brain.
+ * strictly governed by the live Workspace AI Brain.
  */
 export async function generatePostPlan(params: {
   brainContent: string;
@@ -292,9 +362,12 @@ export async function generatePostPlan(params: {
   topic: string;
 }): Promise<GeneratedPostPlan> {
   const baseBrainPrompt = buildSystemPrompt(params.brainContent);
-  const globalImageBrain =
+  const rawGlobalImageBrain =
     params.postType !== 'Text' ? await getActiveGlobalImageBrain() : '';
-  const varietySeed = crypto.randomInt(1, 1000);
+  const globalImageBrain = rawGlobalImageBrain
+    ? selectRotatedGlobalImageBrainSlice(rawGlobalImageBrain, params.postType)
+    : '';
+  const varietySeed = crypto.randomInt(100, 999);
   const systemPrompt = globalImageBrain
     ? [
         baseBrainPrompt,
@@ -302,8 +375,8 @@ export async function generatePostPlan(params: {
         '---',
         'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (ASSISTIVE BASELINE ONLY):',
         '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
-        '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions; use these global guidelines only as helpful defaults or to enrich details not explicitly specified by the client.',
-        `- ANTI-REPETITION ROTATION RULE (Seed #${varietySeed}): Actively rotate across DIFFERENT visual archetypes, lighting moods, and compositions from the library below so every post and every multi-scene video looks visually distinct rather than repeating the first archetype.`,
+        '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions; use the assigned visual archetype below whenever the client did not specify an explicit visual layout.',
+        `- VISUAL VARIETY MANDATE (Seed #${varietySeed}): Do NOT fall back to generic white/pastel 3D icon templates unless explicitly requested by the client or assigned below. Commit fully to the visual environment, lighting, camera angle, and textures of the assigned archetype.`,
         globalImageBrain,
       ].join('\n')
     : baseBrainPrompt;

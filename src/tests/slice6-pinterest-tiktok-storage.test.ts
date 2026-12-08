@@ -29,6 +29,8 @@ import {
   getRunwareModelChain,
   sanitizeImagePromptForDiffusion,
 } from '../modules/content/imageGenerator.service.js';
+import { PlatformSettings } from '../modules/admin/platformSettings.model.js';
+import { invalidateAiPlatformSettingsCache } from '../modules/admin/platformSettings.service.js';
 import {
   ensureTenantBillingState,
   getCurrentPeriodKey,
@@ -555,6 +557,9 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
   const prevRunwareModel = process.env.RUNWARE_MODEL;
   const prevRunwareFallbacks = process.env.RUNWARE_FALLBACK_MODELS;
   const prevFetch = globalThis.fetch;
+  const prevSettingsDoc = await PlatformSettings.findOne({ key: 'ai_models' }).lean();
+  await PlatformSettings.deleteOne({ key: 'ai_models' });
+  invalidateAiPlatformSettingsCache();
 
   process.env.RUNWARE_API_KEY = 'rw-test-key';
   delete process.env.RUNWARE_MODEL;
@@ -675,5 +680,17 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
     else process.env.RUNWARE_MODEL = prevRunwareModel;
     if (prevRunwareFallbacks === undefined) delete process.env.RUNWARE_FALLBACK_MODELS;
     else process.env.RUNWARE_FALLBACK_MODELS = prevRunwareFallbacks;
+    if (prevSettingsDoc) {
+      const { _id: _omitId, ...rest } = prevSettingsDoc;
+      void _omitId;
+      await PlatformSettings.findOneAndUpdate(
+        { key: 'ai_models' },
+        { $set: rest },
+        { upsert: true },
+      );
+    } else {
+      await PlatformSettings.deleteOne({ key: 'ai_models' });
+    }
+    invalidateAiPlatformSettingsCache();
   }
 });

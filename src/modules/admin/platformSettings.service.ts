@@ -501,9 +501,7 @@ export async function getEffectiveAiPlatformSettings(options?: {
       globalImageBrain:
         typeof doc.globalImageBrain === 'string' && doc.globalImageBrain.trim().length > 0
           ? doc.globalImageBrain.trim()
-          : doc.globalImageBrain === ''
-            ? ''
-            : resolveDefaultGlobalImageBrain(),
+          : resolveDefaultGlobalImageBrain(),
       updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null,
       updatedByUserId: doc.updatedByUserId || '',
     };

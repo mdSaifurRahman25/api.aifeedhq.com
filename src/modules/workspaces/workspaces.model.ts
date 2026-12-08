@@ -39,7 +39,7 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     aiBrainSource: {
       type: String,
       enum: ['google_doc', 'in_app'],
-      default: 'google_doc',
+      default: 'in_app',
     },
     aiBrainText: { type: String, default: '' },
     fbPageId: { type: String, default: '', index: true },
