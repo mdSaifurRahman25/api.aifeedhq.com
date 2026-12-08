@@ -222,7 +222,7 @@ export function buildReelAssContent(params: {
   const dialogues = chunks.map((chunk, idx) => {
     const start = idx * sliceSec;
     const end = idx === chunks.length - 1 ? params.durationSec : (idx + 1) * sliceSec;
-    const wrapped = wrapHeadlineLines(chunk, 24, Number.POSITIVE_INFINITY)
+    const wrapped = wrapHeadlineLines(chunk, 20, Number.POSITIVE_INFINITY)
       .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
       .join('\\N');
     return `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},ReelCaption,,0,0,0,,${wrapped}`;
@@ -238,7 +238,7 @@ export function buildReelAssContent(params: {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: ReelCaption,${params.bengaliFont},54,&H00FFFFFF,&H000000FF,&H000B1120,&HA00B1120,-1,0,0,0,100,100,0,0,1,3.5,1.5,2,72,72,220,1`,
+    `Style: ReelCaption,${params.bengaliFont},70,&H00FFFFFF,&H000000FF,&H000B1120,&HA00B1120,-1,0,0,0,100,100,0,0,1,4.2,1.8,2,72,72,220,1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -578,8 +578,8 @@ const HEADLINE_OVERLAY_THEMES: readonly HeadlineOverlayTheme[] = [
     accentColor: '',
     assPrimaryColor: '&H00FFFFFF',
     assOutlineColor: '&H00000000',
-    outlineWidth: 3.6,
-    shadowDepth: 2.4,
+    outlineWidth: 4.4,
+    shadowDepth: 2.8,
   },
   {
     id: 'floating-gold-crimson',
@@ -622,8 +622,8 @@ const HEADLINE_OVERLAY_THEMES: readonly HeadlineOverlayTheme[] = [
     accentColor: '',
     assPrimaryColor: '&H0015CCFA',
     assOutlineColor: '&H00000000',
-    outlineWidth: 3.6,
-    shadowDepth: 2.4,
+    outlineWidth: 4.4,
+    shadowDepth: 2.8,
   },
   {
     id: 'floating-emerald-card',
@@ -679,7 +679,7 @@ export async function renderImageWithHeadlineOverlay(params: {
   }
 
   const { width, height } = await getImageDimensions(params.imagePath);
-  const maxChars = width >= 1200 ? 34 : width <= 800 ? 22 : 28;
+  const maxChars = width >= 1200 ? 28 : width <= 800 ? 18 : 22;
   const lines = wrapHeadlineLines(cleanHeadline, maxChars);
   if (lines.length === 0) {
     return false;
@@ -718,12 +718,21 @@ export async function renderImageWithHeadlineOverlay(params: {
     );
   }
 
-  const baseFont = lines.length >= 3 ? 40 : lines.length === 2 ? 48 : 54;
-  const fontSize = Math.max(26, Math.round(baseFont * (width / 1024)));
+  const baseFont = lines.length >= 3 ? 58 : lines.length === 2 ? 72 : 86;
   const marginX =
     theme.layout === 'floating-card'
-      ? Math.max(48, Math.round(width * 0.09))
-      : Math.max(36, Math.round(width * 0.055));
+      ? Math.max(48, Math.round(width * 0.075))
+      : Math.max(36, Math.round(width * 0.05));
+  const longestLineChars = Math.max(...lines.map((line) => line.length));
+  const availableTextWidth = Math.max(240, width - marginX * 2);
+  const maxFontByWidth = Math.max(
+    38,
+    Math.floor(availableTextWidth / Math.max(10, longestLineChars * 0.49)),
+  );
+  const fontSize = Math.max(
+    38,
+    Math.min(Math.round(baseFont * (width / 1024)), maxFontByWidth),
+  );
 
   const overlayFonts = await getActiveOverlayFonts();
   const bengaliFont = overlayFonts.bengaliFont;
