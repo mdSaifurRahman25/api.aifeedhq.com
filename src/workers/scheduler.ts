@@ -106,7 +106,7 @@ export function startSchedulerCron(options: { force?: boolean } = {}): void {
     });
   }
   if (!storyCronTask) {
-    storyCronTask = cron.schedule('* * * * *', () => {
+    storyCronTask = cron.schedule('*/30 * * * * *', () => {
       void runQueueAndStoryTick();
     });
   }
@@ -128,7 +128,7 @@ export function startSchedulerCron(options: { force?: boolean } = {}): void {
     });
   }
   console.log(
-    `[worker:${WORKER_INSTANCE_ID}] Redis-coordinated scheduler active (sync: */10 * * * *, queue+stories: * * * * *, media-cleanup: 0 * * * *)`,
+    `[worker:${WORKER_INSTANCE_ID}] Redis-coordinated scheduler active (sync: */10 * * * *, queue+stories: */30 * * * * *, media-cleanup: 0 * * * *)`,
   );
 }
 

@@ -212,22 +212,19 @@ export async function generateContentForPost(params: {
         ? plan.scenes.slice(0, 4).map((s) => s.visualPrompt || params.topic)
         : [params.topic, `${params.topic} — key takeaway`];
 
-    const mediaUrls: string[] = [];
-    let firstPath = '';
-    let usedImgModel = '';
-    let totalImgCost = 0;
-    let anyEstimated = false;
-    for (let i = 0; i < prompts.length; i += 1) {
-      const img = await generateVisualWithHeadline({
-        prompt: prompts[i],
-        headline: i === 0 ? plan.headline || params.topic : undefined,
-      });
-      if (!firstPath) firstPath = img.filePath;
-      if (!usedImgModel && img.model) usedImgModel = img.model;
-      totalImgCost += img.costUsd;
-      if (img.costIsEstimated) anyEstimated = true;
-      mediaUrls.push(img.publicUrl);
-    }
+    const images = await Promise.all(
+      prompts.map((prompt, i) =>
+        generateVisualWithHeadline({
+          prompt,
+          headline: i === 0 ? plan.headline || params.topic : undefined,
+        }),
+      ),
+    );
+    const mediaUrls = images.map((img) => img.publicUrl);
+    const firstPath = images[0]?.filePath || '';
+    const usedImgModel = images.find((img) => Boolean(img.model))?.model || '';
+    const totalImgCost = images.reduce((acc, img) => acc + img.costUsd, 0);
+    const anyEstimated = images.some((img) => img.costIsEstimated);
 
     return {
       postType: params.postType,
@@ -247,20 +244,79 @@ export async function generateContentForPost(params: {
   const jobId = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
 
+  async function generateVideoFramesAndSpeech(options: {
+    prefix: 'reel' | 'long';
+    aspectRatio: '9:16' | '16:9';
+    defaultDurationSec: number;
+  }) {
+    const scenes =
+      plan.scenes && plan.scenes.length > 0
+        ? plan.scenes
+        : [
+            {
+              visualPrompt: params.topic,
+              narration: plan.caption,
+              durationSec: options.defaultDurationSec,
+            },
+          ];
+
+    const narration =
+      plan.voiceoverScript?.trim() ||
+      scenes.map((s) => s.narration).filter(Boolean).join(' ') ||
+      plan.caption;
+    const audioPath = path.join(tempDir, `${options.prefix}-voice.mp3`);
+
+    const [frameResults] = await Promise.all([
+      Promise.all(
+        scenes.map(async (scene, i) => {
+          const framePath = path.join(tempDir, `${options.prefix}-scene-${i}.png`);
+          const genImg = await generateImage({
+            prompt: scene.visualPrompt || params.topic,
+            aspectRatio: options.aspectRatio,
+            outputFilePath: framePath,
+          });
+          return {
+            imagePath: framePath,
+            durationSec: scene.durationSec || options.defaultDurationSec,
+            model: genImg.model || '',
+            costUsd: genImg.costUsd ?? 0,
+            costIsEstimated: genImg.costIsEstimated !== false,
+          };
+        }),
+      ),
+      synthesizeSpeech(narration, audioPath, params.voiceOverride),
+    ]);
+
+    return {
+      renderedScenes: frameResults.map((r) => ({
+        imagePath: r.imagePath,
+        durationSec: r.durationSec,
+      })),
+      imagePaths: frameResults.map((r) => r.imagePath),
+      audioPath,
+      narration,
+      usedImgModel: frameResults.find((r) => Boolean(r.model))?.model || '',
+      totalImgCost: frameResults.reduce((sum, r) => sum + r.costUsd, 0),
+      anyEstimated: frameResults.some((r) => r.costIsEstimated),
+    };
+  }
+
   try {
     if (params.postType === 'Story') {
       const prompt = plan.imagePrompt || params.topic;
       const rawImgPath = path.join(tempDir, 'story-raw.png');
-      const genImg = await generateImage({
-        prompt,
-        aspectRatio: '9:16',
-        outputFilePath: rawImgPath,
-      });
-
       const voiceText = plan.voiceoverScript?.trim();
+
       if (voiceText) {
         const audioPath = path.join(tempDir, 'story-voice.mp3');
-        await synthesizeSpeech(voiceText, audioPath, params.voiceOverride);
+        const [genImg] = await Promise.all([
+          generateImage({
+            prompt,
+            aspectRatio: '9:16',
+            outputFilePath: rawImgPath,
+          }),
+          synthesizeSpeech(voiceText, audioPath, params.voiceOverride),
+        ]);
         const filename = `story-${jobId}.mp4`;
         const outputPath = path.join(UPLOADS_STORIES_DIR, filename);
         await renderStoryMedia({ imagePath: rawImgPath, audioPath, outputPath });
@@ -283,6 +339,11 @@ export async function generateContentForPost(params: {
         };
       }
 
+      const genImg = await generateImage({
+        prompt,
+        aspectRatio: '9:16',
+        outputFilePath: rawImgPath,
+      });
       const filename = `story-${jobId}.jpg`;
       const outputPath = path.join(UPLOADS_STORIES_DIR, filename);
       await renderStoryMedia({ imagePath: rawImgPath, outputPath });
@@ -306,42 +367,18 @@ export async function generateContentForPost(params: {
     }
 
     if (params.postType === 'Reel') {
-      const scenes =
-        plan.scenes && plan.scenes.length > 0
-          ? plan.scenes
-          : [{ visualPrompt: params.topic, narration: plan.caption, durationSec: 8 }];
-
-      const imagePaths: string[] = [];
-      let usedImgModel = '';
-      let totalImgCost = 0;
-      let anyEstimated = false;
-      for (let i = 0; i < scenes.length; i += 1) {
-        const framePath = path.join(tempDir, `reel-scene-${i}.png`);
-        const genImg = await generateImage({
-          prompt: scenes[i].visualPrompt || params.topic,
-          aspectRatio: '9:16',
-          outputFilePath: framePath,
-        });
-        if (!usedImgModel && genImg.model) usedImgModel = genImg.model;
-        totalImgCost += genImg.costUsd ?? 0;
-        if (genImg.costIsEstimated !== false) anyEstimated = true;
-        imagePaths.push(framePath);
-      }
-
-      const narration =
-        plan.voiceoverScript?.trim() ||
-        scenes.map((s) => s.narration).filter(Boolean).join(' ') ||
-        plan.caption;
-
-      const audioPath = path.join(tempDir, 'reel-voice.mp3');
-      await synthesizeSpeech(narration, audioPath, params.voiceOverride);
+      const assets = await generateVideoFramesAndSpeech({
+        prefix: 'reel',
+        aspectRatio: '9:16',
+        defaultDurationSec: 8,
+      });
 
       const filename = `reel-${jobId}.mp4`;
       const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
       await renderReelVideo({
-        imagePaths,
-        audioPath,
-        subtitlesText: narration,
+        imagePaths: assets.imagePaths,
+        audioPath: assets.audioPath,
+        subtitlesText: assets.narration,
         outputPath,
         tempDir,
       });
@@ -359,52 +396,25 @@ export async function generateContentForPost(params: {
         mediaPath: stored.filePath,
         mediaUrl: stored.url,
         usedTextModel: plan.model || '',
-        usedImageModel: usedImgModel,
-        generationCostUsd: totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
-        costIsEstimated: anyEstimated,
+        usedImageModel: assets.usedImgModel,
+        generationCostUsd: assets.totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
+        costIsEstimated: assets.anyEstimated,
         plan,
       };
     }
 
     // Long_Video (16:9)
-    const scenes =
-      plan.scenes && plan.scenes.length > 0
-        ? plan.scenes
-        : [{ visualPrompt: params.topic, narration: plan.caption, durationSec: 10 }];
-
-    const renderedScenes: Array<{ imagePath: string; durationSec: number }> = [];
-    let usedImgModel = '';
-    let totalImgCost = 0;
-    let anyEstimated = false;
-    for (let i = 0; i < scenes.length; i += 1) {
-      const framePath = path.join(tempDir, `long-scene-${i}.png`);
-      const genImg = await generateImage({
-        prompt: scenes[i].visualPrompt || params.topic,
-        aspectRatio: '16:9',
-        outputFilePath: framePath,
-      });
-      if (!usedImgModel && genImg.model) usedImgModel = genImg.model;
-      totalImgCost += genImg.costUsd ?? 0;
-      if (genImg.costIsEstimated !== false) anyEstimated = true;
-      renderedScenes.push({
-        imagePath: framePath,
-        durationSec: scenes[i].durationSec || 8,
-      });
-    }
-
-    const narration =
-      plan.voiceoverScript?.trim() ||
-      scenes.map((s) => s.narration).filter(Boolean).join(' ') ||
-      plan.caption;
-
-    const audioPath = path.join(tempDir, 'long-voice.mp3');
-    await synthesizeSpeech(narration, audioPath, params.voiceOverride);
+    const assets = await generateVideoFramesAndSpeech({
+      prefix: 'long',
+      aspectRatio: '16:9',
+      defaultDurationSec: 10,
+    });
 
     const filename = `video-${jobId}.mp4`;
     const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
     await renderLongVideo({
-      scenes: renderedScenes,
-      audioPath,
+      scenes: assets.renderedScenes,
+      audioPath: assets.audioPath,
       outputPath,
       tempDir,
     });
@@ -422,9 +432,9 @@ export async function generateContentForPost(params: {
       mediaPath: stored.filePath,
       mediaUrl: stored.url,
       usedTextModel: plan.model || '',
-      usedImageModel: usedImgModel,
-      generationCostUsd: totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
-      costIsEstimated: anyEstimated,
+      usedImageModel: assets.usedImgModel,
+      generationCostUsd: assets.totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
+      costIsEstimated: assets.anyEstimated,
       plan,
     };
   } finally {

@@ -9,7 +9,10 @@ import { isValidIanaTimeZone } from '../../core/timezone.js';
 import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
 import { syncLegacyFacebookChannelFromWorkspace } from '../channels/channels.service.js';
-import { cloneVoiceFromAudioBuffer } from '../content/tts.service.js';
+import {
+  clearWorkspaceVoiceSyncCooldown,
+  cloneVoiceFromAudioBuffer,
+} from '../content/tts.service.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { UserProfile } from '../profile/profile.model.js';
 import { AiBrainSource, IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
@@ -532,6 +535,7 @@ export async function uploadWorkspaceBrandVoice(
       },
       { returnDocument: 'after' },
     );
+    clearWorkspaceVoiceSyncCooldown(id);
     if (!updated) {
       throw new AppError('Workspace not found', 404, 'NOT_FOUND');
     }
@@ -552,9 +556,11 @@ export async function uploadWorkspaceBrandVoice(
           voiceSampleUrl: stored.url,
           voiceFishAudioId: '',
           voiceElevenLabsId: '',
+          voiceZeoToolId: '',
         },
       },
     );
+    clearWorkspaceVoiceSyncCooldown(id);
 
     if (err instanceof AppError) {
       throw err;
@@ -593,6 +599,7 @@ export async function clearWorkspaceBrandVoice(
     },
     { returnDocument: 'after' },
   );
+  clearWorkspaceVoiceSyncCooldown(id);
   if (!updated) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }

@@ -429,6 +429,10 @@ export async function executeClaimedPostJob(
 ): Promise<'published' | 'failed'> {
   const jobId = job._id.toString();
   const lockKey = `lock:postjob:${jobId}`;
+  const jobStartedMs = Date.now();
+  let voiceMs = 0;
+  let genMs = 0;
+  let publishMs = 0;
 
   try {
     if (!(await isTenantActive(job.tenantId))) {
@@ -484,13 +488,19 @@ export async function executeClaimedPostJob(
       const brain = await resolveWorkspaceBrainContent(workspace, {
         tenantId: job.tenantId,
       });
-      const voiceOverride = await resolveWorkspaceVoiceOverride(workspace);
+      const voiceStartMs = Date.now();
+      const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, job.postType);
+      voiceMs = Date.now() - voiceStartMs;
+
+      const genStartMs = Date.now();
       const generated = await generateContentForPost({
         postType: job.postType,
         topic: job.topic,
         brainContent: brain.content,
         voiceOverride,
       });
+      genMs = Date.now() - genStartMs;
+
       if (!caption) {
         caption = generated.caption;
       }
@@ -505,6 +515,7 @@ export async function executeClaimedPostJob(
       costIsEstimated = generated.costIsEstimated ?? costIsEstimated;
     }
 
+    const publishStartMs = Date.now();
     const published = await adapter.publishPost(
       {
         id: channel._id.toString(),
@@ -523,6 +534,7 @@ export async function executeClaimedPostJob(
         scheduledTime: job.scheduledTime,
       },
     );
+    publishMs = Date.now() - publishStartMs;
 
     job.generatedContent = caption;
     job.mediaPath = mediaPath;
@@ -547,6 +559,9 @@ export async function executeClaimedPostJob(
       });
     }
 
+    console.log(
+      `[worker:${workerId}] Job ${job.postId} (${job.postType}) -> ${published.finalStatus} in ${Date.now() - jobStartedMs}ms (voice=${voiceMs}ms, gen=${genMs}ms, publish=${publishMs}ms)`,
+    );
     return 'published';
   } catch (err) {
     if (job.channelId) {
@@ -563,6 +578,9 @@ export async function executeClaimedPostJob(
         workerLockUntil: null,
       },
     });
+    console.warn(
+      `[worker:${workerId}] Job ${job.postId} (${job.postType}) failed in ${Date.now() - jobStartedMs}ms: ${rawErr}`,
+    );
     return 'failed';
   } finally {
     await releaseDistributedLock(lockKey, workerId);
@@ -570,8 +588,8 @@ export async function executeClaimedPostJob(
 }
 
 /**
- * Drains up to `maxBatch` due `QUEUED` jobs for a worker instance.
- * Safe to invoke concurrently across multiple worker containers/processes.
+ * Drains up to `maxBatch` due `QUEUED` jobs for a worker instance with bounded concurrency
+ * (`2` concurrent slots) so fast Text/Image posts are not blocked behind heavy Video/Reel jobs.
  */
 export async function drainDuePostJobs(
   workerId: string,
@@ -587,20 +605,28 @@ export async function drainDuePostJobs(
     jobIds: [],
   };
 
-  for (let i = 0; i < maxBatch; i += 1) {
-    const job = await claimNextDuePostJob(workerId, cutoff, options);
-    if (!job) break;
+  let remainingBudget = maxBatch;
+  const concurrency = Math.min(2, maxBatch);
 
-    summary.claimed += 1;
-    summary.jobIds.push(job._id.toString());
-    const outcome = await executeClaimedPostJob(job, workerId);
-    if (outcome === 'published') {
-      summary.published += 1;
-    } else {
-      summary.failed += 1;
+  async function runWorkerSlot(): Promise<void> {
+    while (remainingBudget > 0) {
+      remainingBudget -= 1;
+      const job = await claimNextDuePostJob(workerId, cutoff, options);
+      if (!job) {
+        return;
+      }
+      summary.claimed += 1;
+      summary.jobIds.push(job._id.toString());
+      const outcome = await executeClaimedPostJob(job, workerId);
+      if (outcome === 'published') {
+        summary.published += 1;
+      } else {
+        summary.failed += 1;
+      }
     }
   }
 
+  await Promise.all(Array.from({ length: concurrency }, () => runWorkerSlot()));
   return summary;
 }
 
@@ -833,7 +859,10 @@ export async function syncWorkspacePosts(
           }
 
           if (!generated) {
-            const voiceOverride = await resolveWorkspaceVoiceOverride(workspace);
+            const voiceOverride = await resolveWorkspaceVoiceOverride(
+              workspace,
+              row.postType,
+            );
             generated = await generateContentForPost({
               postType: row.postType,
               topic: row.postTopic,

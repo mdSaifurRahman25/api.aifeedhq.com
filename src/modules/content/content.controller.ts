@@ -74,7 +74,7 @@ export async function generateContentHandler(req: Request, res: Response): Promi
         workspaceId: resolvedWorkspaceId,
         brainText: body.brainText,
       });
-      const voiceOverride = await resolveWorkspaceVoiceOverride(workspace);
+      const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, postType);
 
       const result = await generateContentForPost({
         postType,

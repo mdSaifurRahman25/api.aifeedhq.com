@@ -1419,15 +1419,18 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
       uploadedFilePath = path.resolve(process.cwd(), 'uploads', 'voices', fname);
     }
 
-    // Verify resolveWorkspaceVoiceOverride picks Fish Audio voice first
+    // Verify resolveWorkspaceVoiceOverride skips non-audio post types ('Image', 'Text') immediately
     const wsDocAfterFish = await WorkspaceConfig.findById(wsAId);
-    const fishOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish);
+    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Image'), undefined);
+    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Text'), undefined);
+
+    const fishOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Reel');
     assert.deepEqual(fishOverride, {
       ttsProvider: 'fish-audio',
       ttsFishAudioVoiceId: 'fish-ws-clone-101',
     });
 
-    // Now simulate Super Admin switching TTS provider to ElevenLabs; lazy cross-engine sync runs!
+    // Now simulate Super Admin switching TTS provider to ElevenLabs; non-audio 'Image' must NOT trigger clone!
     await PlatformSettings.findOneAndUpdate(
       { key: 'ai_models' },
       { $set: { ttsProvider: 'elevenlabs' } },
@@ -1435,8 +1438,11 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     );
     invalidateAiPlatformSettingsCache();
 
-    const elOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish);
-    assert.equal(elCloneCalled, true, 'Switching admin provider must lazily clone stored sample');
+    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Image'), undefined);
+    assert.equal(elCloneCalled, false, 'Image posts must never trigger voice cloning');
+
+    const elOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Reel');
+    assert.equal(elCloneCalled, true, 'Switching admin provider must lazily clone stored sample for Reel');
     assert.deepEqual(elOverride, {
       ttsProvider: 'elevenlabs',
       ttsElevenLabsVoiceId: 'el-ws-clone-202',

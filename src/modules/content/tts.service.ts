@@ -9,6 +9,7 @@ import { promisify } from 'node:util';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { AppError } from '../../core/errors.js';
 import { getActiveTtsConfig } from '../admin/platformSettings.service.js';
+import { PostType } from '../posts/posts.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import { resolveFfmpegBinary } from './ffmpeg.service.js';
 
@@ -976,11 +977,29 @@ async function loadSampleAudioBuffer(
   };
 }
 
+const VOICE_SYNC_FAILURE_COOLDOWN_MS = 30 * 60 * 1000;
+const failedVoiceSyncCooldowns = new Map<string, number>();
+
+export function clearWorkspaceVoiceSyncCooldown(workspaceId: string): void {
+  const prefix = `${workspaceId}:`;
+  for (const key of failedVoiceSyncCooldowns.keys()) {
+    if (key.startsWith(prefix)) {
+      failedVoiceSyncCooldowns.delete(key);
+    }
+  }
+}
+
 async function syncWorkspaceVoiceToProvider(
   workspace: IWorkspaceConfig,
   provider: 'zeotool' | 'fish-audio' | 'elevenlabs',
 ): Promise<string | null> {
   if (!workspace.voiceSampleUrl?.trim()) return null;
+  const cooldownKey = `${workspace._id.toString()}:${provider}`;
+  const retryAfter = failedVoiceSyncCooldowns.get(cooldownKey);
+  if (retryAfter && Date.now() < retryAfter) {
+    return null;
+  }
+
   try {
     const { buffer, mimeType } = await loadSampleAudioBuffer(workspace.voiceSampleUrl);
     const cloned = await cloneVoiceFromAudioBuffer({
@@ -999,22 +1018,31 @@ async function syncWorkspaceVoiceToProvider(
     await WorkspaceConfig.findByIdAndUpdate(workspace._id, {
       $set: { [field]: cloned.voiceId, voiceStatus: 'ready', voiceError: '' },
     });
+    failedVoiceSyncCooldowns.delete(cooldownKey);
     return cloned.voiceId;
   } catch (err) {
-    console.warn('[tts:workspace] Cross-engine sync skipped:', err instanceof Error ? err.message : err);
+    failedVoiceSyncCooldowns.set(
+      cooldownKey,
+      Date.now() + VOICE_SYNC_FAILURE_COOLDOWN_MS,
+    );
+    console.warn('[tts:workspace] Cross-engine sync skipped (cooldown 30m):', err instanceof Error ? err.message : err);
     return null;
   }
 }
 
+const VOICEOVER_POST_TYPES = new Set<PostType>(['Reel', 'Story', 'Long_Video']);
+
 /**
  * Resolves a workspace's white-label trained brand voice for whichever TTS engine Super Admin
- * has currently activated. If Super Admin switched engines since upload, lazily clones from the
- * stored `voiceSampleUrl` once and caches the new ID automatically.
+ * has currently activated. Immediately returns `undefined` for non-audio post types (`Text`,
+ * `Image`, `Carousel`) so image/text posts never trigger audio sync work.
  */
 export async function resolveWorkspaceVoiceOverride(
   workspace: IWorkspaceConfig | null | undefined,
+  postType?: PostType,
 ): Promise<TtsOverrideConfig | undefined> {
   if (!workspace) return undefined;
+  if (postType && !VOICEOVER_POST_TYPES.has(postType)) return undefined;
 
   const active = await getActiveTtsConfig();
 
