@@ -692,6 +692,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         ],
         audioPath: silentAudio,
         sceneDurationsSec: [2, 2],
+        fixedCardDurationSec: 5,
         outputPath: motionMp4,
         tempDir: tmpDir,
         backdropTheme: 'indigo_aurora',

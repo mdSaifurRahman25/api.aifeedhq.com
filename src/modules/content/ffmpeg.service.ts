@@ -369,6 +369,7 @@ function buildAudioMixFilterGraph(params: {
   audioInputIdx: number;
   musicInputIdx: number;
   totalAudioDur: number;
+  targetDurationSec?: number;
   customMusicPath: string;
   hasMusic: boolean;
   audioMix?: ReelAudioMixOptions;
@@ -376,22 +377,28 @@ function buildAudioMixFilterGraph(params: {
 }): string {
   const voiceVol = Math.min(1.5, Math.max(0.5, params.audioMix?.voiceVolume ?? 1));
   const musicVol = Math.min(0.6, Math.max(0.04, params.audioMix?.musicVolume ?? 0.16));
+  const finalDur = Math.max(params.totalAudioDur, params.targetDurationSec ?? params.totalAudioDur);
+  const needsPad = finalDur > params.totalAudioDur + 0.05;
+  const padExpr = needsPad ? `,apad=whole_dur=${finalDur.toFixed(2)}` : '';
+
   if (params.hasMusic && params.musicInputIdx >= 0) {
-    const fadeOutStart = Math.max(0, params.totalAudioDur - 0.8).toFixed(2);
+    const fadeOutStart = Math.max(0, finalDur - 0.8).toFixed(2);
     const lowpassExpr = params.customMusicPath ? '' : 'lowpass=f=650,';
     params.filterParts.push(
-      `[${params.audioInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,volume=${voiceVol.toFixed(2)}[avoice]`,
+      `[${params.audioInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,volume=${voiceVol.toFixed(2)}${padExpr}[avoice]`,
     );
     params.filterParts.push(
-      `[${params.musicInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,${lowpassExpr}atrim=duration=${params.totalAudioDur.toFixed(2)},afade=t=in:st=0:d=0.6,afade=t=out:st=${fadeOutStart}:d=0.8,volume=${musicVol.toFixed(2)}[amusic]`,
+      `[${params.musicInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,${lowpassExpr}atrim=duration=${finalDur.toFixed(2)},afade=t=in:st=0:d=0.6,afade=t=out:st=${fadeOutStart}:d=0.8,volume=${musicVol.toFixed(2)}[amusic]`,
     );
     params.filterParts.push(
       '[avoice][amusic]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]',
     );
     return '[aout]';
   }
-  if (Math.abs(voiceVol - 1) >= 0.02) {
-    params.filterParts.push(`[${params.audioInputIdx}:a]volume=${voiceVol.toFixed(2)}[aout]`);
+  if (Math.abs(voiceVol - 1) >= 0.02 || needsPad) {
+    params.filterParts.push(
+      `[${params.audioInputIdx}:a]volume=${voiceVol.toFixed(2)}${padExpr}[aout]`,
+    );
     return '[aout]';
   }
   return `${params.audioInputIdx}:a`;
@@ -715,6 +722,7 @@ export async function renderMotionGraphicsReel(params: {
   scenes: MotionGraphicRenderScene[];
   audioPath: string;
   sceneDurationsSec: number[];
+  fixedCardDurationSec?: number;
   outputPath: string;
   tempDir: string;
   backdropTheme?: ReelMotionBackdropTheme;
@@ -730,32 +738,65 @@ export async function renderMotionGraphicsReel(params: {
   }
 
   const totalAudioDur = await getAudioDurationSec(params.audioPath);
-  const rawDurations = params.sceneDurationsSec.length === params.scenes.length
-    ? params.sceneDurationsSec
-    : params.scenes.map((s) => s.durationSec || 5);
-  const sumDur = rawDurations.reduce((acc, d) => acc + Math.max(0.5, d), 0) || totalAudioDur;
-  const scaledDurations = rawDurations.map((d) => (totalAudioDur * Math.max(0.5, d)) / sumDur);
+  const fixedSec =
+    typeof params.fixedCardDurationSec === 'number' &&
+    Number.isFinite(params.fixedCardDurationSec) &&
+    params.fixedCardDurationSec > 0
+      ? Math.min(12, Math.max(2, params.fixedCardDurationSec))
+      : 0;
 
-  let cursor = 0;
-  const timelineScenes = params.scenes.map((sc, idx) => {
-    const startSec = cursor;
-    const endSec = idx === params.scenes.length - 1 ? totalAudioDur : cursor + scaledDurations[idx];
-    cursor = endSec;
-    return {
-      badge: sc.badge,
-      headline: sc.headline,
-      subtext: sc.subtext,
-      metricValue: sc.metricValue,
-      narration: sc.narration,
-      startSec,
-      endSec,
-    };
-  });
+  let totalVideoDur = totalAudioDur;
+  let timelineScenes: Array<MotionGraphicRenderScene & { startSec: number; endSec: number }>;
+
+  if (fixedSec > 0) {
+    totalVideoDur = Math.max(totalAudioDur, fixedSec * params.scenes.length);
+    timelineScenes = params.scenes.map((sc, idx) => {
+      const startSec = idx * fixedSec;
+      const endSec =
+        idx === params.scenes.length - 1
+          ? totalVideoDur
+          : Math.min(totalVideoDur, (idx + 1) * fixedSec);
+      return {
+        badge: sc.badge,
+        headline: sc.headline,
+        subtext: sc.subtext,
+        metricValue: sc.metricValue,
+        narration: sc.narration,
+        durationSec: Math.max(1, endSec - startSec),
+        startSec,
+        endSec,
+      };
+    });
+  } else {
+    const rawDurations =
+      params.sceneDurationsSec.length === params.scenes.length
+        ? params.sceneDurationsSec
+        : params.scenes.map((s) => s.durationSec || 5);
+    const sumDur = rawDurations.reduce((acc, d) => acc + Math.max(0.5, d), 0) || totalAudioDur;
+    const scaledDurations = rawDurations.map((d) => (totalAudioDur * Math.max(0.5, d)) / sumDur);
+
+    let cursor = 0;
+    timelineScenes = params.scenes.map((sc, idx) => {
+      const startSec = cursor;
+      const endSec = idx === params.scenes.length - 1 ? totalAudioDur : cursor + scaledDurations[idx];
+      cursor = endSec;
+      return {
+        badge: sc.badge,
+        headline: sc.headline,
+        subtext: sc.subtext,
+        metricValue: sc.metricValue,
+        narration: sc.narration,
+        durationSec: Math.max(1, endSec - startSec),
+        startSec,
+        endSec,
+      };
+    });
+  }
 
   const overlayFonts = await getActiveOverlayFonts();
   const assContent = buildMotionGraphicsAssContent({
     scenes: timelineScenes,
-    totalDurationSec: totalAudioDur,
+    totalDurationSec: totalVideoDur,
     bengaliFont: overlayFonts.bengaliFont,
     latinFont: overlayFonts.englishFont,
     backdropTheme: params.backdropTheme,
@@ -770,7 +811,7 @@ export async function renderMotionGraphicsReel(params: {
     MOTION_BACKDROP_PALETTES[params.backdropTheme || 'indigo_aurora'] ||
     MOTION_BACKDROP_PALETTES.indigo_aurora;
   const fps = 30;
-  const durStr = totalAudioDur.toFixed(2);
+  const durStr = totalVideoDur.toFixed(2);
 
   // Inputs: [0]=grid base canvas, [1]=aurora orb 1, [2]=aurora orb 2, [3]=voice audio, +optional watermark/music
   const inputArgs: string[] = [
@@ -800,7 +841,7 @@ export async function renderMotionGraphicsReel(params: {
     appendAudioInputsForRender({
       inputArgs,
       nextInputIdx: 5,
-      totalAudioDur,
+      totalAudioDur: totalVideoDur,
       watermark: params.watermark,
       audioMix: params.audioMix,
     });
@@ -837,6 +878,7 @@ export async function renderMotionGraphicsReel(params: {
     audioInputIdx,
     musicInputIdx,
     totalAudioDur,
+    targetDurationSec: totalVideoDur,
     customMusicPath,
     hasMusic,
     audioMix: params.audioMix,
@@ -864,7 +906,8 @@ export async function renderMotionGraphicsReel(params: {
       '128k',
       '-movflags',
       '+faststart',
-      '-shortest',
+      '-t',
+      durStr,
       params.outputPath,
     ]);
   } finally {

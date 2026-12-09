@@ -545,6 +545,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
   workspaceId: string;
   voiceoverScript: string;
   voiceSpeed?: number;
+  fixedCardDurationSec?: number;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
@@ -581,6 +582,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
     voiceoverScript: params.voiceoverScript,
     voiceOverride,
     voiceSpeed: params.voiceSpeed,
+    fixedCardDurationSec: params.fixedCardDurationSec,
     backdropTheme: params.backdropTheme,
     subtitleOptions: params.subtitleOptions,
     hookOverlay: params.hookOverlay,

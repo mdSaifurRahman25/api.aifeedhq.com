@@ -921,7 +921,7 @@ function normalizeMotionGraphicScenes(
       durationSec:
         typeof sc.durationSec === 'number' && Number.isFinite(sc.durationSec)
           ? Math.min(20, Math.max(3, Math.round(sc.durationSec)))
-          : 6,
+          : 5,
     }))
     .filter((s) => Boolean(s.headline || s.narration));
 
@@ -932,11 +932,11 @@ function normalizeMotionGraphicScenes(
         headline: sanitizeSocialPlainText(topic),
         subtext: '',
         narration: sanitizeSocialPlainText(fallbackNarration),
-        durationSec: 8,
+        durationSec: 5,
       },
     ];
   }
-  return valid.slice(0, 8);
+  return valid.slice(0, 20);
 }
 
 /**
@@ -950,9 +950,12 @@ export async function generateMotionGraphicsScript(params: {
   sceneCount?: number;
 }): Promise<ReelMotionScriptDraft> {
   const systemPrompt = buildSystemPrompt(params.brainContent);
-  const count = Math.min(8, Math.max(2, Math.round(params.sceneCount || 4)));
+  const count =
+    typeof params.sceneCount === 'number' && params.sceneCount > 0
+      ? Math.min(20, Math.max(2, Math.round(params.sceneCount)))
+      : 8;
   const userPrompt = [
-    `Task: Design a ${count}-scene animated Motion Graphics explainer Reel (25-40s spoken): spoken voiceover script, clean social caption, and ordered kinetic typography cards.`,
+    `Task: Design a ${count}-card rapid-paced animated Motion Graphics explainer Reel (~5 seconds per card): spoken voiceover script, clean social caption, and ordered kinetic typography cards.`,
     `Post_Topic: ${params.topic.trim()}`,
     `Target Scene Count: ${count}`,
     params.instructions?.trim()
@@ -960,15 +963,15 @@ export async function generateMotionGraphicsScript(params: {
       : '',
     '- VOICEOVER RULES: Write `voiceoverScript` in natural spoken language matching Client Workspace AI Brain (no hashtags, emojis, bullet stars, or markdown).',
     '- CAPTION RULES: Write clean plain-text `caption` with 4-6 hashtags at bottom.',
-    `- MOTION CARD RULES: Split \`voiceoverScript\` across ${count} ordered cards. For each card provide:`,
+    `- MOTION CARD RULES: Split \`voiceoverScript\` into ${count} crisp micro-cards (~8-13 spoken words / ~5s per card). For each card provide:`,
     '  * `badge`: crisp 1-3 word kicker (e.g. "ধাপ ০১", "মূল সূত্র", "সতর্কতা")',
     '  * `metricValue`: optional short eye-catching number/stat/figure (e.g. "50%", "৳৫,০০০", "3x", or "" when not applicable)',
     '  * `headline`: punchy 3-6 word animated card title (same language as voiceover, no hashtags/emojis)',
     '  * `subtext`: crisp 4-10 word takeaway line below the headline',
-    '  * `narration`: the exact spoken sentences heard while this card animates on screen',
+    '  * `narration`: the exact short spoken sentence (~5s) heard while this card animates on screen',
     '',
     'Return ONLY valid JSON:',
-    '{"caption": "...", "voiceoverScript": "...", "scenes": [{"badge": "...", "metricValue": "50%", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 7}]}',
+    '{"caption": "...", "voiceoverScript": "...", "scenes": [{"badge": "...", "metricValue": "50%", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5}]}',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1017,16 +1020,21 @@ export async function syncMotionGraphicsFromVoice(params: {
   instructions?: string;
 }): Promise<MotionGraphicScenePlanItem[]> {
   const systemPrompt = buildSystemPrompt(params.brainContent);
-  const count = Math.min(8, Math.max(2, Math.round(params.sceneCount || 4)));
+  const wordCount = params.voiceoverScript.trim().split(/\s+/).filter(Boolean).length;
+  const autoCount = Math.min(20, Math.max(4, Math.round(wordCount / 11)));
+  const count =
+    typeof params.sceneCount === 'number' && params.sceneCount > 0
+      ? Math.min(20, Math.max(2, Math.round(params.sceneCount)))
+      : autoCount;
   const userPrompt = [
     `Post_Topic: ${params.topic.trim()}`,
     `Target Scene Count: ${count}`,
     params.instructions?.trim() ? `Additional Direction: ${params.instructions.trim()}` : '',
     `Voiceover_Script:\n${params.voiceoverScript.trim()}`,
-    'Split the exact Voiceover_Script in order across kinetic motion cards (`badge`, `metricValue`, `headline`, `subtext`, `narration`, `durationSec`).',
+    `Split the exact Voiceover_Script in order across ${count} crisp kinetic motion cards (~5s spoken per card) (\`badge\`, \`metricValue\`, \`headline\`, \`subtext\`, \`narration\`, \`durationSec\`).`,
     '',
     'Return ONLY valid JSON:',
-    '{"scenes": [{"badge": "...", "metricValue": "", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 6}]}',
+    '{"scenes": [{"badge": "...", "metricValue": "", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5}]}',
   ]
     .filter(Boolean)
     .join('\n');

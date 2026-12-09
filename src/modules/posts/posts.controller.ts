@@ -441,6 +441,7 @@ export async function renderMotionReelPreviewHandler(
       workspaceId?: string;
       voiceoverScript?: string;
       voiceSpeed?: number;
+      fixedCardDurationSec?: number;
       backdropTheme?: ReelMotionBackdropTheme;
       subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
       hookOverlay?: ReelHookOverlayOptions;
@@ -474,6 +475,7 @@ export async function renderMotionReelPreviewHandler(
       workspaceId: body.workspaceId,
       voiceoverScript: body.voiceoverScript,
       voiceSpeed: body.voiceSpeed,
+      fixedCardDurationSec: body.fixedCardDurationSec,
       backdropTheme: body.backdropTheme,
       subtitleOptions: body.subtitleOptions,
       hookOverlay: body.hookOverlay,

@@ -745,6 +745,7 @@ export async function renderMotionGraphicsReelAsset(params: {
   voiceoverScript: string;
   voiceOverride?: TtsOverrideConfig;
   voiceSpeed?: number;
+  fixedCardDurationSec?: number;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
@@ -770,9 +771,14 @@ export async function renderMotionGraphicsReelAsset(params: {
   if (!cleanScript) {
     throw new AppError('voiceoverScript is required to render Motion Graphics Reel', 400, 'VALIDATION_ERROR');
   }
-  if (!Array.isArray(params.scenes) || params.scenes.length === 0 || params.scenes.length > 8) {
-    throw new AppError('Provide between 1 and 8 motion scenes to render', 400, 'VALIDATION_ERROR');
+  if (!Array.isArray(params.scenes) || params.scenes.length === 0 || params.scenes.length > 20) {
+    throw new AppError('Provide between 1 and 20 motion scenes to render', 400, 'VALIDATION_ERROR');
   }
+
+  const fixedCardDurationSec =
+    typeof params.fixedCardDurationSec === 'number' && Number.isFinite(params.fixedCardDurationSec)
+      ? params.fixedCardDurationSec
+      : 5;
 
   const jobId = `studio-motion-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
@@ -819,6 +825,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       scenes: params.scenes,
       audioPath,
       sceneDurationsSec: audioTimeline.sceneDurationsSec,
+      fixedCardDurationSec,
       outputPath,
       tempDir,
       backdropTheme: params.backdropTheme || 'indigo_aurora',
