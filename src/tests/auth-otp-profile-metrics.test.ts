@@ -891,8 +891,8 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       const circleStat = await fs.stat(circleMp4);
       assert.ok(circleStat.size > 5000);
 
-      // Verify all 30 built-in Personal Finance scenes exist + match Bengali voice lines + render animated scene + FX
-      assert.equal(BUILT_IN_FINANCE_SCENES.length, 30);
+      // Verify all 80 built-in Personal Finance & General scenes exist + match Bengali voice lines + render animated scene + FX
+      assert.equal(BUILT_IN_FINANCE_SCENES.length, 80);
       for (const fv of BUILT_IN_FINANCE_SCENES) {
         assert.ok(resolveFinanceSceneAssetPath(fv.id), `Missing asset file for ${fv.id}`);
       }
@@ -901,6 +901,12 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       assert.equal(rainMatch.visualEffect, 'rain');
       const bankMatch = matchFinanceSceneForText('ব্যাংকে গিয়ে এফডিআর করলে টাকা সুরক্ষিত থাকে', 1);
       assert.ok(['fin-01', 'fin-03'].includes(bankMatch.sceneVisualId));
+      const scamMatch = matchFinanceSceneForText('ভুয়া স্ক্যাম ও অনলাইন প্রতারণা থেকে সাবধান', 2);
+      assert.equal(scamMatch.sceneVisualId, 'fin-37');
+      const aiMatch = matchFinanceSceneForText('এআই ও আধুনিক প্রযুক্তি দিয়ে গ্রোথ', 3);
+      assert.equal(aiMatch.sceneVisualId, 'fin-64');
+      const salaryMatch = matchFinanceSceneForText('মাসিক বেতন ও স্যালারি আসার সাথে সাথে পরিকল্পনা', 4);
+      assert.equal(salaryMatch.sceneVisualId, 'fin-31');
 
       const comboFxMp4 = path.join(tmpDir, 'test-finance-fx.mp4');
       await renderMotionGraphicsReel({
