@@ -16,6 +16,7 @@ import {
   syncPostsHandler,
   updateQueuedPostHandler,
   uploadPostMediaHandler,
+  uploadReelAudioHandler,
 } from './posts.controller.js';
 
 export const postsRouter = Router();
@@ -45,6 +46,11 @@ postsRouter.post(
   '/reel/slide-image',
   rateLimitByTenant({ keyPrefix: 'posts-reel-slide-image', limit: 60, windowSeconds: 60 }),
   generateReelSlideImageHandler,
+);
+postsRouter.post(
+  '/reel/audio/upload',
+  rateLimitByTenant({ keyPrefix: 'posts-reel-audio-upload', limit: 20, windowSeconds: 60 }),
+  uploadReelAudioHandler,
 );
 postsRouter.post(
   '/reel/render-preview',

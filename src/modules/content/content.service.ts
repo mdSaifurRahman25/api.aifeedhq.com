@@ -23,12 +23,17 @@ import {
   checkFfmpegAvailable,
   concatAudioClips,
   getAudioDurationSec,
+  ReelAudioMixOptions,
+  ReelColorLook,
   ReelFitMode,
+  ReelHookOverlayOptions,
   ReelMotionEffect,
+  ReelMusicPreset,
   ReelSlideRenderSpec,
   ReelSubtitleOptions,
   ReelSubtitleSegment,
   ReelTransitionType,
+  ReelWatermarkOptions,
   renderImageWithHeadlineOverlay,
   renderLongVideo,
   renderReelVideo,
@@ -69,6 +74,7 @@ const DEFAULT_TEXT_PLAN_EST_USD = 0.0002;
 const UPLOADS_IMAGES_DIR = path.resolve(process.cwd(), 'uploads', 'images');
 const UPLOADS_VIDEOS_DIR = path.resolve(process.cwd(), 'uploads', 'videos');
 const UPLOADS_STORIES_DIR = path.resolve(process.cwd(), 'uploads', 'stories');
+const UPLOADS_AUDIOS_DIR = path.resolve(process.cwd(), 'uploads', 'audios');
 
 async function generateVisualWithHeadline(params: {
   prompt: string;
@@ -305,6 +311,103 @@ export async function saveUploadedStudioMedia(params: {
   };
 }
 
+/**
+ * Validates and saves user-uploaded Reel background music audio (`data:audio/...;base64,...`)
+ * to managed `/uploads/audios` (or object storage).
+ */
+export async function saveUploadedStudioAudio(params: {
+  dataUrl: string;
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  const match = params.dataUrl
+    .trim()
+    .match(/^data:audio\/(mpeg|mp3|wav|x-wav|mp4|m4a|x-m4a|aac|ogg);base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) {
+    throw new AppError(
+      'Invalid audio payload. Expected MP3, WAV, M4A, AAC, or OGG base64 data URL.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+  const rawSubtype = match[1].toLowerCase();
+  const ext =
+    rawSubtype === 'mpeg' || rawSubtype === 'mp3'
+      ? 'mp3'
+      : rawSubtype === 'wav' || rawSubtype === 'x-wav'
+        ? 'wav'
+        : rawSubtype === 'ogg'
+          ? 'ogg'
+          : 'm4a';
+  const contentType = `audio/${rawSubtype === 'mp3' ? 'mpeg' : rawSubtype === 'm4a' || rawSubtype === 'x-m4a' ? 'mp4' : rawSubtype}`;
+  const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+
+  if (buffer.byteLength === 0 || buffer.byteLength > 12 * 1024 * 1024) {
+    throw new AppError(
+      'Uploaded background audio must be between 1 byte and 12 MB.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const filename = `bg-audio-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
+  const filePath = path.join(UPLOADS_AUDIOS_DIR, filename);
+
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, buffer);
+
+  const stored = await uploadMediaToObjectStorage({
+    filePath,
+    key: `audios/${filename}`,
+    contentType,
+  });
+
+  return {
+    mediaUrl: stored.url,
+    mediaPath: stored.filePath,
+  };
+}
+
+async function resolveManagedOrRemoteAsset(params: {
+  localOrStoredPath?: string;
+  url?: string;
+  imageDataUrl?: string;
+  fallbackExt: string;
+  prefix: string;
+  tempDir: string;
+}): Promise<string | null> {
+  const localPath = resolveManagedMediaLocalPath(params.localOrStoredPath, params.url);
+  if (localPath) {
+    try {
+      const stat = await fs.stat(localPath);
+      if (stat.isFile() && stat.size > 0) {
+        return localPath;
+      }
+    } catch {
+      // Fallback to remote URL or inline data URL
+    }
+  }
+
+  if (params.url?.trim() && isAllowedManagedSlideUrl(params.url.trim())) {
+    const res = await fetch(params.url.trim(), { signal: AbortSignal.timeout(20_000) });
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (buf.byteLength > 0) {
+        const destPath = path.join(params.tempDir, `${params.prefix}.${params.fallbackExt}`);
+        await fs.writeFile(destPath, buf);
+        return destPath;
+      }
+    }
+  }
+
+  if (params.imageDataUrl?.trim()) {
+    const { ext, buffer } = decodeImageDataUrl(params.imageDataUrl);
+    const destPath = path.join(params.tempDir, `${params.prefix}.${ext}`);
+    await fs.writeFile(destPath, buffer);
+    return destPath;
+  }
+
+  return null;
+}
+
 function isAllowedManagedSlideUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
@@ -386,6 +489,23 @@ export async function renderReelPreviewAsset(params: {
   transition?: ReelTransitionType;
   defaultMotion?: ReelMotionEffect;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
+  hookOverlay?: ReelHookOverlayOptions;
+  colorLook?: ReelColorLook;
+  watermark?: {
+    imagePath?: string;
+    imageUrl?: string;
+    imageDataUrl?: string;
+    position?: ReelWatermarkOptions['position'];
+    opacity?: number;
+    size?: ReelWatermarkOptions['size'];
+  };
+  audioMix?: {
+    voiceVolume?: number;
+    musicVolume?: number;
+    musicPreset?: ReelMusicPreset;
+    musicPath?: string;
+    musicUrl?: string;
+  };
   slides: Array<{
     imagePath?: string;
     imageUrl?: string;
@@ -427,38 +547,19 @@ export async function renderReelPreviewAsset(params: {
             ? slide.durationSec
             : 5;
 
-      const localPath = resolveManagedMediaLocalPath(slide.imagePath, slide.imageUrl);
-      if (localPath) {
-        try {
-          const stat = await fs.stat(localPath);
-          if (stat.isFile() && stat.size > 0) {
-            return { imagePath: localPath, weight };
-          }
-        } catch {
-          // Fallback to URL fetch or dataUrl decode below
-        }
-      }
+      const resolvedPath = await resolveManagedOrRemoteAsset({
+        localOrStoredPath: slide.imagePath,
+        url: slide.imageUrl,
+        imageDataUrl: slide.imageDataUrl,
+        fallbackExt: 'jpg',
+        prefix: `slide-${index}`,
+        tempDir,
+      });
 
-      if (slide.imageUrl?.trim() && isAllowedManagedSlideUrl(slide.imageUrl.trim())) {
-        const res = await fetch(slide.imageUrl.trim(), { signal: AbortSignal.timeout(20_000) });
-        if (res.ok) {
-          const buf = Buffer.from(await res.arrayBuffer());
-          if (buf.byteLength > 0) {
-            const framePath = path.join(tempDir, `slide-${index}.jpg`);
-            await fs.writeFile(framePath, buf);
-            return { imagePath: framePath, weight };
-          }
-        }
+      if (!resolvedPath) {
+        throw new AppError(`Slide ${index + 1} image could not be resolved`, 400, 'VALIDATION_ERROR');
       }
-
-      if (slide.imageDataUrl?.trim()) {
-        const { ext, buffer } = decodeImageDataUrl(slide.imageDataUrl);
-        const framePath = path.join(tempDir, `slide-${index}.${ext}`);
-        await fs.writeFile(framePath, buffer);
-        return { imagePath: framePath, weight };
-      }
-
-      throw new AppError(`Slide ${index + 1} image could not be resolved`, 400, 'VALIDATION_ERROR');
+      return { imagePath: resolvedPath, weight };
     };
 
     const allSlidesHaveNarration = params.slides.every((s) => Boolean(s.narration?.trim()));
@@ -526,9 +627,34 @@ export async function renderReelPreviewAsset(params: {
       return { sceneDurationsSec };
     };
 
-    const [resolvedFrames, audioTimeline] = await Promise.all([
+    const resolveWatermarkPath = async (): Promise<string | null> => {
+      if (!params.watermark) return null;
+      return resolveManagedOrRemoteAsset({
+        localOrStoredPath: params.watermark.imagePath,
+        url: params.watermark.imageUrl,
+        imageDataUrl: params.watermark.imageDataUrl,
+        fallbackExt: 'png',
+        prefix: 'watermark-logo',
+        tempDir,
+      });
+    };
+
+    const resolveMusicPath = async (): Promise<string | null> => {
+      if (!params.audioMix?.musicPath && !params.audioMix?.musicUrl) return null;
+      return resolveManagedOrRemoteAsset({
+        localOrStoredPath: params.audioMix.musicPath,
+        url: params.audioMix.musicUrl,
+        fallbackExt: 'mp3',
+        prefix: 'bg-music',
+        tempDir,
+      });
+    };
+
+    const [resolvedFrames, audioTimeline, watermarkPath, customMusicPath] = await Promise.all([
       Promise.all(params.slides.map((slide, idx) => resolveSlideFrame(slide, idx))),
       buildMergedAudio(),
+      resolveWatermarkPath(),
+      resolveMusicPath(),
     ]);
 
     const slideSpecs: ReelSlideRenderSpec[] = resolvedFrames.map((frame, idx) => ({
@@ -553,6 +679,22 @@ export async function renderReelPreviewAsset(params: {
       subtitleOptions: {
         ...params.subtitleOptions,
         segments: audioTimeline.subtitleSegments,
+      },
+      hookOverlay: params.hookOverlay,
+      colorLook: params.colorLook,
+      watermark: watermarkPath
+        ? {
+            imagePath: watermarkPath,
+            position: params.watermark?.position,
+            opacity: params.watermark?.opacity,
+            size: params.watermark?.size,
+          }
+        : undefined,
+      audioMix: {
+        voiceVolume: params.audioMix?.voiceVolume,
+        musicVolume: params.audioMix?.musicVolume,
+        musicPreset: params.audioMix?.musicPreset,
+        musicPath: customMusicPath || undefined,
       },
       fastPreset: true,
     });

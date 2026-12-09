@@ -646,6 +646,10 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         outputPath: reelMp4,
         tempDir: tmpDir,
         transition: 'fade',
+        colorLook: 'warm',
+        hookOverlay: { text: 'জরুরি সতর্কতা: 0% EMI', style: 'banner', durationMode: 'intro' },
+        watermark: { imagePath: samplePng, position: 'top-right', opacity: 0.65, size: 'small' },
+        audioMix: { voiceVolume: 1.0, musicVolume: 0.15, musicPreset: 'ambient_warm' },
         fastPreset: true,
         slideSpecs: [
           { imagePath: samplePng, durationSec: 2, motion: 'zoom_in', fitMode: 'cover' },
@@ -2001,6 +2005,24 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.ok(slideImageRes.json.data.imageDataUrl?.startsWith('data:image/jpeg;base64,'));
     if (slideImageRes.json.data.imagePath && !slideImageRes.json.data.imagePath.startsWith('r2:')) {
       await fs.rm(slideImageRes.json.data.imagePath, { force: true }).catch(() => undefined);
+    }
+
+    const audioUploadRes = await apiRequest<{
+      ok: boolean;
+      data: { mediaUrl: string; mediaPath: string };
+    }>('/api/v1/posts/reel/audio/upload', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        dataUrl: `data:audio/mpeg;base64,${Buffer.from('ID3mockmp3').toString('base64')}`,
+      },
+    });
+    assert.equal(audioUploadRes.status, 201, audioUploadRes.rawText);
+    assert.ok(audioUploadRes.json.data.mediaUrl.includes('/uploads/audios/'));
+    if (audioUploadRes.json.data.mediaPath && !audioUploadRes.json.data.mediaPath.startsWith('r2:')) {
+      await fs.rm(audioUploadRes.json.data.mediaPath, { force: true }).catch(() => undefined);
     }
   } finally {
     globalThis.fetch = prevFetch;

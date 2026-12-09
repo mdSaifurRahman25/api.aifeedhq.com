@@ -24,13 +24,18 @@ import {
   generateImageDraftAsset,
   generateReelSlideImageAsset,
   renderReelPreviewAsset,
+  saveUploadedStudioAudio,
   saveUploadedStudioMedia,
 } from '../content/content.service.js';
 import {
+  ReelColorLook,
   ReelFitMode,
+  ReelHookOverlayOptions,
   ReelMotionEffect,
+  ReelMusicPreset,
   ReelSubtitleOptions,
   ReelTransitionType,
+  ReelWatermarkOptions,
 } from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import {
@@ -412,6 +417,23 @@ export async function renderReelStudioVideoInApp(params: {
   transition?: ReelTransitionType;
   defaultMotion?: ReelMotionEffect;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
+  hookOverlay?: ReelHookOverlayOptions;
+  colorLook?: ReelColorLook;
+  watermark?: {
+    imagePath?: string;
+    imageUrl?: string;
+    imageDataUrl?: string;
+    position?: ReelWatermarkOptions['position'];
+    opacity?: number;
+    size?: ReelWatermarkOptions['size'];
+  };
+  audioMix?: {
+    voiceVolume?: number;
+    musicVolume?: number;
+    musicPreset?: ReelMusicPreset;
+    musicPath?: string;
+    musicUrl?: string;
+  };
   slides: Array<{
     imagePath?: string;
     imageUrl?: string;
@@ -440,8 +462,32 @@ export async function renderReelStudioVideoInApp(params: {
     transition: params.transition,
     defaultMotion: params.defaultMotion,
     subtitleOptions: params.subtitleOptions,
+    hookOverlay: params.hookOverlay,
+    colorLook: params.colorLook,
+    watermark: params.watermark,
+    audioMix: params.audioMix,
     slides: params.slides,
   });
+}
+
+export async function uploadStudioAudioAsset(params: {
+  tenantId: string;
+  workspaceId?: string;
+  dataUrl: string;
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  if (params.workspaceId) {
+    if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+      throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+    }
+    const ws = await WorkspaceConfig.findOne({
+      _id: params.workspaceId,
+      tenantId: params.tenantId,
+    }).select('_id');
+    if (!ws) {
+      throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+    }
+  }
+  return saveUploadedStudioAudio({ dataUrl: params.dataUrl });
 }
 
 export async function uploadStudioMediaAsset(params: {

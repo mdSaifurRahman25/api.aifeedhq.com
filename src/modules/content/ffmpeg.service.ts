@@ -201,6 +201,29 @@ export type ReelSubtitleSize = 'medium' | 'large';
 export type ReelSubtitlePosition = 'bottom' | 'center';
 export type ReelSubtitleStyle = 'pill' | 'outline' | 'yellow';
 
+export type ReelColorLook = 'original' | 'warm' | 'crisp' | 'cinematic' | 'vibrant';
+export type ReelMusicPreset = 'none' | 'ambient_warm' | 'ambient_calm' | 'custom';
+
+export interface ReelHookOverlayOptions {
+  text?: string;
+  style?: 'banner' | 'pill' | 'bold';
+  durationMode?: 'intro' | 'full';
+}
+
+export interface ReelWatermarkOptions {
+  imagePath?: string;
+  position?: 'top-right' | 'top-left' | 'bottom-right' | 'bottom-left';
+  opacity?: number;
+  size?: 'small' | 'medium';
+}
+
+export interface ReelAudioMixOptions {
+  voiceVolume?: number;
+  musicVolume?: number;
+  musicPath?: string;
+  musicPreset?: ReelMusicPreset;
+}
+
 export interface ReelSubtitleSegment {
   text: string;
   startSec: number;
@@ -328,10 +351,24 @@ function splitCaptionPhrasesWeighted(rawText: string): Array<{ text: string; wei
   });
 }
 
+function buildColorLookFilter(look?: ReelColorLook): string | null {
+  switch (look) {
+    case 'warm':
+      return 'colorbalance=rs=0.05:gs=0.02:bs=-0.05,eq=saturation=1.10:contrast=1.03';
+    case 'crisp':
+      return 'eq=contrast=1.10:saturation=1.08:brightness=0.02';
+    case 'cinematic':
+      return 'colorbalance=rs=-0.02:gs=0.0:bs=0.05:rh=0.04:bh=-0.03,eq=contrast=1.12:saturation=0.92';
+    case 'vibrant':
+      return 'eq=saturation=1.24:contrast=1.06:brightness=0.01';
+    default:
+      return null;
+  }
+}
+
 /**
- * Builds an ASS subtitle file tuned for 1080x1920 vertical Reels using HarfBuzz-shaped
- * Bengali font and Latin/numeric font, weighted by character density & punctuation pauses
- * within each per-slide audio boundary.
+ * Builds an ASS file for 1080x1920 Reels containing synced voice captions (`ReelCaption`)
+ * and optional persistent/intro top hook headline (`TopHook`) with HarfBuzz Bengali shaping.
  */
 export function buildReelAssContent(params: {
   scriptText: string;
@@ -339,42 +376,78 @@ export function buildReelAssContent(params: {
   bengaliFont: string;
   latinFont: string;
   subtitleOptions?: ReelSubtitleOptions;
+  hookOverlay?: ReelHookOverlayOptions;
 }): string {
-  if (params.subtitleOptions?.enabled === false) {
-    return '';
+  const dialogues: string[] = [];
+  const subsEnabled = params.subtitleOptions?.enabled !== false;
+
+  if (subsEnabled) {
+    const segments: ReelSubtitleSegment[] =
+      params.subtitleOptions?.segments && params.subtitleOptions.segments.length > 0
+        ? params.subtitleOptions.segments.filter((s) => s.text.trim() && s.endSec > s.startSec)
+        : [{ text: params.scriptText, startSec: 0, endSec: params.durationSec }];
+
+    for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+      const seg = segments[segIdx];
+      const phrases = splitCaptionPhrasesWeighted(seg.text);
+      if (phrases.length === 0) continue;
+
+      const segStart = Math.max(0, seg.startSec + (segIdx === 0 ? 0.04 : 0));
+      const segEnd = Math.max(segStart + 0.3, seg.endSec - 0.04);
+      const segSpan = segEnd - segStart;
+      const totalWeight = phrases.reduce((acc, p) => acc + p.weight, 0) || 1;
+
+      let cursor = segStart;
+      for (let i = 0; i < phrases.length; i += 1) {
+        const phrase = phrases[i];
+        const phraseDur = (segSpan * phrase.weight) / totalWeight;
+        const start = cursor;
+        const end = i === phrases.length - 1 ? segEnd : Math.min(segEnd, cursor + phraseDur);
+        cursor = end;
+
+        const wrapped = wrapHeadlineLines(phrase.text, 19, Number.POSITIVE_INFINITY)
+          .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
+          .join('\\N');
+        dialogues.push(
+          `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},ReelCaption,,0,0,0,,${wrapped}`,
+        );
+      }
+    }
   }
 
-  const segments: ReelSubtitleSegment[] =
-    params.subtitleOptions?.segments && params.subtitleOptions.segments.length > 0
-      ? params.subtitleOptions.segments.filter((s) => s.text.trim() && s.endSec > s.startSec)
-      : [{ text: params.scriptText, startSec: 0, endSec: params.durationSec }];
+  const hookText = stripEmojisAndHashtags(params.hookOverlay?.text || '');
+  let hookStyleLine = '';
+  if (hookText) {
+    const hookMode = params.hookOverlay?.durationMode || 'full';
+    const hookStyle = params.hookOverlay?.style || 'banner';
+    const hookEnd = hookMode === 'intro' ? Math.min(params.durationSec, 4.2) : params.durationSec;
 
-  const dialogues: string[] = [];
-  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
-    const seg = segments[segIdx];
-    const phrases = splitCaptionPhrasesWeighted(seg.text);
-    if (phrases.length === 0) continue;
-
-    const segStart = Math.max(0, seg.startSec + (segIdx === 0 ? 0.04 : 0));
-    const segEnd = Math.max(segStart + 0.3, seg.endSec - 0.04);
-    const segSpan = segEnd - segStart;
-    const totalWeight = phrases.reduce((acc, p) => acc + p.weight, 0) || 1;
-
-    let cursor = segStart;
-    for (let i = 0; i < phrases.length; i += 1) {
-      const phrase = phrases[i];
-      const phraseDur = (segSpan * phrase.weight) / totalWeight;
-      const start = cursor;
-      const end = i === phrases.length - 1 ? segEnd : Math.min(segEnd, cursor + phraseDur);
-      cursor = end;
-
-      const wrapped = wrapHeadlineLines(phrase.text, 19, Number.POSITIVE_INFINITY)
-        .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
-        .join('\\N');
-      dialogues.push(
-        `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},ReelCaption,,0,0,0,,${wrapped}`,
-      );
+    let hPrimary = '&H00FFFFFF';
+    let hOutline = '&H00D72D43';
+    let hBack = '&HE6D72D43';
+    let hBorder = 3;
+    let hOutlineW = 16;
+    let hShadow = 0;
+    if (hookStyle === 'pill') {
+      hPrimary = '&H001AE5FF';
+      hOutline = '&H000B1120';
+      hBack = '&HD80B1120';
+    } else if (hookStyle === 'bold') {
+      hPrimary = '&H00FFFFFF';
+      hOutline = '&H00000000';
+      hBack = '&HA0000000';
+      hBorder = 1;
+      hOutlineW = 5.5;
+      hShadow = 2.4;
     }
+
+    hookStyleLine = `Style: TopHook,${params.bengaliFont},64,${hPrimary},&H000000FF,${hOutline},${hBack},-1,0,0,0,100,100,0,0,${hBorder},${hOutlineW},${hShadow},8,72,72,115,1`;
+    const wrappedHook = wrapHeadlineLines(hookText, 24, 3)
+      .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
+      .join('\\N');
+    dialogues.push(
+      `Dialogue: 1,${formatAssTimestamp(0)},${formatAssTimestamp(hookEnd)},TopHook,,0,0,0,,${wrappedHook}`,
+    );
   }
 
   if (dialogues.length === 0) {
@@ -421,6 +494,7 @@ export function buildReelAssContent(params: {
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
     `Style: ReelCaption,${params.bengaliFont},${fontSize},${primaryColor},&H000000FF,${outlineColor},${backColor},-1,0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},${alignment},68,68,${marginV},1`,
+    ...(hookStyleLine ? [hookStyleLine] : []),
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -496,6 +570,10 @@ export async function renderReelVideo(params: {
   transition?: ReelTransitionType;
   defaultMotion?: ReelMotionEffect;
   subtitleOptions?: ReelSubtitleOptions;
+  hookOverlay?: ReelHookOverlayOptions;
+  watermark?: ReelWatermarkOptions;
+  colorLook?: ReelColorLook;
+  audioMix?: ReelAudioMixOptions;
   fastPreset?: boolean;
 }): Promise<string> {
   const baseSpecs: ReelSlideRenderSpec[] =
@@ -538,6 +616,7 @@ export async function renderReelVideo(params: {
     bengaliFont: overlayFonts.bengaliFont,
     latinFont: overlayFonts.englishFont,
     subtitleOptions: params.subtitleOptions,
+    hookOverlay: params.hookOverlay,
   });
   const assPath = path.join(params.tempDir, 'reel-captions.ass');
   const hasSubs = Boolean(assContent);
@@ -573,6 +652,44 @@ export async function renderReelVideo(params: {
 
   const audioInputIdx = n;
   inputArgs.push('-i', params.audioPath);
+  let nextInputIdx = n + 1;
+
+  const hasWatermark =
+    Boolean(params.watermark?.imagePath) && existsSync(params.watermark!.imagePath!);
+  let watermarkInputIdx = -1;
+  if (hasWatermark) {
+    watermarkInputIdx = nextInputIdx;
+    nextInputIdx += 1;
+    inputArgs.push('-i', params.watermark!.imagePath!);
+  }
+
+  const customMusicPath =
+    params.audioMix?.musicPath && existsSync(params.audioMix.musicPath)
+      ? params.audioMix.musicPath
+      : '';
+  const musicPreset = params.audioMix?.musicPreset || (customMusicPath ? 'custom' : 'none');
+  const hasMusic = Boolean(customMusicPath) || musicPreset === 'ambient_warm' || musicPreset === 'ambient_calm';
+  let musicInputIdx = -1;
+  if (customMusicPath) {
+    musicInputIdx = nextInputIdx;
+    nextInputIdx += 1;
+    inputArgs.push('-stream_loop', '-1', '-i', customMusicPath);
+  } else if (musicPreset === 'ambient_warm' || musicPreset === 'ambient_calm') {
+    musicInputIdx = nextInputIdx;
+    nextInputIdx += 1;
+    const expr =
+      musicPreset === 'ambient_warm'
+        ? '0.16*sin(2*PI*220*t)+0.11*sin(2*PI*277.18*t)+0.09*sin(2*PI*329.63*t)'
+        : '0.14*sin(2*PI*196*t)+0.11*sin(2*PI*246.94*t)+0.09*sin(2*PI*293.66*t)';
+    inputArgs.push(
+      '-f',
+      'lavfi',
+      '-t',
+      totalAudioDur.toFixed(2),
+      '-i',
+      `aevalsrc=${expr}:s=44100`,
+    );
+  }
 
   let videoOutLabel = 'v0';
   if (n >= 2 && transition !== 'none') {
@@ -598,12 +715,54 @@ export async function renderReelVideo(params: {
     videoOutLabel = 'vmerged';
   }
 
+  const colorFilter = buildColorLookFilter(params.colorLook);
+  if (colorFilter) {
+    filterParts.push(`[${videoOutLabel}]${colorFilter}[vgraded]`);
+    videoOutLabel = 'vgraded';
+  }
+
+  if (watermarkInputIdx >= 0) {
+    const wmSize = params.watermark?.size === 'medium' ? 190 : 130;
+    const wmOpacity = Math.min(1, Math.max(0.2, params.watermark?.opacity ?? 0.8));
+    const pos = params.watermark?.position || 'top-right';
+    const overlayXY =
+      pos === 'top-left'
+        ? '44:64'
+        : pos === 'bottom-right'
+          ? 'W-w-44:H-h-170'
+          : pos === 'bottom-left'
+            ? '44:H-h-170'
+            : 'W-w-44:64';
+    filterParts.push(
+      `[${watermarkInputIdx}:v]scale=${wmSize}:-1,format=rgba,colorchannelmixer=aa=${wmOpacity.toFixed(2)}[wm]`,
+    );
+    filterParts.push(`[${videoOutLabel}][wm]overlay=${overlayXY}[vwm]`);
+    videoOutLabel = 'vwm';
+  }
+
   if (hasSubs) {
     filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)},format=yuv420p[vout]`);
     videoOutLabel = 'vout';
   } else {
     filterParts.push(`[${videoOutLabel}]format=yuv420p[vout]`);
     videoOutLabel = 'vout';
+  }
+
+  const voiceVol = Math.min(1.5, Math.max(0.5, params.audioMix?.voiceVolume ?? 1));
+  const musicVol = Math.min(0.6, Math.max(0.04, params.audioMix?.musicVolume ?? 0.16));
+  let audioMapTarget = `${audioInputIdx}:a`;
+  if (hasMusic && musicInputIdx >= 0) {
+    const fadeOutStart = Math.max(0, totalAudioDur - 0.8).toFixed(2);
+    const lowpassExpr = customMusicPath ? '' : 'lowpass=f=650,';
+    filterParts.push(`[${audioInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,volume=${voiceVol.toFixed(2)}[avoice]`);
+    filterParts.push(
+      `[${musicInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,${lowpassExpr}atrim=duration=${totalAudioDur.toFixed(2)},afade=t=in:st=0:d=0.6,afade=t=out:st=${fadeOutStart}:d=0.8,volume=${musicVol.toFixed(2)}[amusic]`,
+    );
+    filterParts.push('[avoice][amusic]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]');
+    audioMapTarget = '[aout]';
+  } else if (Math.abs(voiceVol - 1) >= 0.02) {
+    filterParts.push(`[${audioInputIdx}:a]volume=${voiceVol.toFixed(2)}[aout]`);
+    audioMapTarget = '[aout]';
   }
 
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
@@ -616,7 +775,7 @@ export async function renderReelVideo(params: {
       '-map',
       `[${videoOutLabel}]`,
       '-map',
-      `${audioInputIdx}:a`,
+      audioMapTarget,
       '-c:v',
       'libx264',
       '-preset',

@@ -14,13 +14,18 @@ import {
   suggestWorkspaceTopics,
   triggerManualPostSync,
   updateQueuedInAppPost,
+  uploadStudioAudioAsset,
   uploadStudioMediaAsset,
 } from './posts.service.js';
 import {
+  ReelColorLook,
   ReelFitMode,
+  ReelHookOverlayOptions,
   ReelMotionEffect,
+  ReelMusicPreset,
   ReelSubtitleOptions,
   ReelTransitionType,
+  ReelWatermarkOptions,
 } from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import { serializePostJob, serializePostLogs, serializeSyncSummary } from './posts.view.js';
@@ -324,6 +329,23 @@ export async function renderReelPreviewHandler(
       transition?: ReelTransitionType;
       defaultMotion?: ReelMotionEffect;
       subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
+      hookOverlay?: ReelHookOverlayOptions;
+      colorLook?: ReelColorLook;
+      watermark?: {
+        imagePath?: string;
+        imageUrl?: string;
+        imageDataUrl?: string;
+        position?: ReelWatermarkOptions['position'];
+        opacity?: number;
+        size?: ReelWatermarkOptions['size'];
+      };
+      audioMix?: {
+        voiceVolume?: number;
+        musicVolume?: number;
+        musicPreset?: ReelMusicPreset;
+        musicPath?: string;
+        musicUrl?: string;
+      };
       slides?: Array<{
         imagePath?: string;
         imageUrl?: string;
@@ -349,11 +371,38 @@ export async function renderReelPreviewHandler(
       transition: body.transition,
       defaultMotion: body.defaultMotion,
       subtitleOptions: body.subtitleOptions,
+      hookOverlay: body.hookOverlay,
+      colorLook: body.colorLook,
+      watermark: body.watermark,
+      audioMix: body.audioMix,
       slides: body.slides,
     });
     sendApiSuccess(req, res, rendered, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to render Reel preview video');
+  }
+}
+
+export async function uploadReelAudioHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      dataUrl?: string;
+    };
+    if (!body.dataUrl?.trim()) {
+      throw new AppError('dataUrl audio payload is required', 400, 'VALIDATION_ERROR');
+    }
+    const uploaded = await uploadStudioAudioAsset({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      dataUrl: body.dataUrl,
+    });
+    sendApiSuccess(req, res, uploaded, 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to upload background audio');
   }
 }
 
