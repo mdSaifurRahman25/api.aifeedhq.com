@@ -803,7 +803,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         stageMode: 'character',
         layoutPreset: 'bottom_top',
       });
-      assert.ok(topAss.includes(',8,68,68,210,1'));
+      assert.ok(topAss.includes(',8,68,68,560,1'));
 
       const middleAss = buildMotionGraphicsAssContent({
         scenes: [

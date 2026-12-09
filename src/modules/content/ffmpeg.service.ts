@@ -1167,10 +1167,10 @@ export async function renderMotionGraphicsReel(params: {
     if (hasCirclePortrait) {
       if (layoutPreset === 'bottom_top') {
         return {
-          w: 760,
-          h: 760,
+          w: 540,
+          h: 540,
           xExpr: '(W-w)/2',
-          yExpr: 'H-h-160+8*sin(2.4*t)',
+          yExpr: 'H-h-115+6*sin(2.4*t)',
         };
       }
       if (layoutPreset === 'corner_middle') {
@@ -1190,10 +1190,10 @@ export async function renderMotionGraphicsReel(params: {
     }
     if (layoutPreset === 'bottom_top') {
       return {
-        w: 740,
-        h: 882,
+        w: 520,
+        h: 620,
         xExpr: '(W-w)/2',
-        yExpr: 'H-h-145+9*sin(2.4*t)',
+        yExpr: 'H-h-115+6*sin(2.4*t)',
       };
     }
     if (layoutPreset === 'corner_middle') {
@@ -1562,14 +1562,14 @@ export function buildReelAssContent(params: {
 
   let fontSize = sizeMode === 'medium' ? 68 : 82;
   let alignment = positionMode === 'center' ? 5 : positionMode === 'top' ? 8 : 2;
-  let marginV = positionMode === 'center' ? 0 : positionMode === 'top' ? 210 : 250;
+  let marginV = positionMode === 'center' ? 0 : positionMode === 'top' ? 560 : 250;
 
   if (params.layoutPreset === 'corner_middle') {
     fontSize = sizeMode === 'medium' ? 76 : 92;
     alignment = 8;
     marginV = 640;
   } else if (positionMode === 'top') {
-    fontSize = sizeMode === 'medium' ? 70 : 84;
+    fontSize = sizeMode === 'medium' ? 72 : 86;
   }
 
   let primaryColor = '&H00FFFFFF';
