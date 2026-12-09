@@ -117,6 +117,8 @@ function dimensionsForAspect(
 export function sanitizeImagePromptForDiffusion(rawPrompt: string): string {
   const cleaned = rawPrompt
     .replace(/[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g, ' ')
+    .replace(/\bpiggy[\s-]*banks?\b/gi, 'clear glass savings jar with gold coins')
+    .replace(/\b(?:piglets?|pigs?|hogs?|swine)\b/gi, 'gold savings coins')
     .replace(/\s+/g, ' ')
     .trim();
 
@@ -126,10 +128,10 @@ export function sanitizeImagePromptForDiffusion(rawPrompt: string): string {
       : 'Clean modern editorial photography and minimal 3D visual composition, soft studio lighting, crisp focus';
 
   if (/\bno text\b/i.test(base) && /\bno letters\b/i.test(base)) {
-    return base;
+    return `${base}, no pigs, no piggy banks`;
   }
 
-  return `${base}, purely visual scene, strictly no text, no words, no letters, no numbers, no tables, no charts, no watermark`;
+  return `${base}, purely visual scene, strictly no text, no words, no letters, no numbers, no tables, no charts, no watermark, no pigs, no piggy banks`;
 }
 
 async function callSingleRunwareModel(params: {
@@ -168,7 +170,7 @@ async function callSingleRunwareModel(params: {
       taskPayload.CFGScale = effectiveCfgScale;
       if (effectiveCfgScale > 1) {
         taskPayload.negativePrompt =
-          'text, words, letters, typography, numbers, table, chart, infographic labels, watermark, logo, garbled script';
+          'text, words, letters, typography, numbers, table, chart, infographic labels, watermark, logo, garbled script, pig, pigs, piggy bank, swine';
       }
     }
   }

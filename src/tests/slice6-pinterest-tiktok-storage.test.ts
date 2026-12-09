@@ -628,6 +628,13 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
   const sanitizedSample = sanitizeImagePromptForDiffusion('সঞ্চয়পত্র নাকি ব্যাংক FDR?');
   assert.equal(/[\u0980-\u09FF]/.test(sanitizedSample), false);
 
+  const sanitizedNoPig = sanitizeImagePromptForDiffusion(
+    'Pink piggy bank with pig icon next to coins',
+  );
+  assert.ok(sanitizedNoPig.includes('clear glass savings jar with gold coins'));
+  assert.ok(sanitizedNoPig.includes('gold savings coins icon next to coins'));
+  assert.ok(/no pigs, no piggy banks/i.test(sanitizedNoPig));
+
   const tempOut = path.join(os.tmpdir(), `rw-fallback-${runTag}.png`);
   try {
     const imgResult = await generateImage({

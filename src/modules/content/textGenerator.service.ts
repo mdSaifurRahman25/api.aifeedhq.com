@@ -363,6 +363,8 @@ export async function generatePostPlan(params: {
         '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
         '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions.',
         '- TOPIC-FIRST RULE: Ground every single visual scene directly in the exact Post_Topic. Choose props, people, emotion, lighting, and setting that genuinely match that topic rather than inventing unrelated objects.',
+        '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain (explicit user/client instructions always take priority). Otherwise use men, cropped neutral hands/props, or pure object/workspace compositions.',
+        '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy-bank icons/illustrations. For saving money or education funds, depict glass coin jars, gold coins, safe boxes, books, graduation caps, or banking visuals instead.',
         '- AUDIENCE FIT RULE: Whenever the scene includes people, currency, clothing, or everyday settings, naturally adapt them to the Client Workspace AI Brain target audience (unless client rules state otherwise).',
         globalImageBrain,
       ].join('\n')
@@ -392,7 +394,7 @@ export async function generatePostPlan(params: {
   const visualRule =
     params.postType === 'Text'
       ? ''
-      : 'Important: write "imagePrompt"/"visualPrompt" purely in concise descriptive English describing a clean photograph, 3D illustration, or visual scene ONLY (no Bengali/non-Latin letters, no text, numbers, tables, charts, or watermarks inside the image). For "headline", write a punchy 4-8 word cover title in the same language as the caption (no hashtags, no emojis).';
+      : 'Important: write "imagePrompt"/"visualPrompt" purely in concise descriptive English describing a clean photograph, 3D illustration, or visual scene ONLY (no Bengali/non-Latin letters, no text, numbers, tables, charts, or watermarks inside the image). Strictly avoid any pig or piggy-bank icons (use glass coin jars, gold coins, safe boxes, or books for savings), and do NOT include women or girls unless explicitly requested by the user/topic. For "headline", write a punchy 4-8 word cover title in the same language as the caption (no hashtags, no emojis).';
 
   const textFormattingRule =
     'Formatting rule: output clean plain social text inside "caption" — NEVER use Markdown asterisks (**bold** or *bullets*), underscores (__), or ### headings. Use real paragraph breaks and clean bullets (• or ✅) or numbers (১., ২., ৩.).';

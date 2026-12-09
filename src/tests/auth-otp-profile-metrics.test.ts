@@ -2075,6 +2075,8 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
   // 5. SUPER_ADMIN can read/update Global Image & Global Text AI Brains (Title + 300+ words + Hashtags) without overwriting client rules
   assert.ok(DEFAULT_GLOBAL_TEXT_BRAIN.includes('300 words'));
   assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('TOPIC ACCURACY FIRST'));
+  assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('NO UNSOLICITED WOMEN'));
+  assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('STRICTLY NO PIG OR PIGGY-BANK IMAGERY'));
   assert.ok(!DEFAULT_GLOBAL_IMAGE_BRAIN.includes('84. GLASS BELL-JAR CONTAINMENT'));
   const { selectRotatedGlobalImageBrainSlice } = await import(
     '../modules/content/textGenerator.service.js'
@@ -2170,6 +2172,8 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
     assert.ok(capturedSystems[0].includes('CLIENT_RULE_FIRST'));
     assert.ok(capturedSystems[0].includes(customGlobalBrain));
     assert.ok(capturedSystems[0].includes('NEVER override any client-specific colors'));
+    assert.ok(capturedSystems[0].includes('NO UNSOLICITED WOMEN RULE'));
+    assert.ok(capturedSystems[0].includes('STRICTLY NO PIG OR PIGGY-BANK RULE'));
     assert.ok(
       capturedSystems[0].indexOf('CLIENT_RULE_FIRST') <
         capturedSystems[0].indexOf(customGlobalBrain),
@@ -2407,7 +2411,11 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
       attemptCount: 1,
     });
     try {
-      const recovered = await claimNextDuePostJob('recovery-worker-2');
+      const recovered = await claimNextDuePostJob(
+        'recovery-worker-2',
+        new Date(),
+        { tenantId: 'stale-proc-tenant' },
+      );
       assert.ok(recovered, 'Expired Processing job must be claimed automatically');
       assert.equal(recovered._id.toString(), stuckJob._id.toString());
       assert.equal(recovered.attemptCount, 2);
