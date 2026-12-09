@@ -25,16 +25,19 @@ import {
   renderMotionGraphicsReelAsset,
   saveUploadedStudioAudio,
   saveUploadedStudioMedia,
+  synthesizeReelVoicePreviewAsset,
 } from '../content/content.service.js';
 import {
   MotionGraphicRenderScene,
   ReelCharacterLayoutPreset,
   ReelColorLook,
+  ReelColorTuning,
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
   ReelMotionStageMode,
   ReelMusicPreset,
   ReelSubtitleOptions,
+  ReelSubtitleSegment,
   ReelWatermarkOptions,
 } from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
@@ -397,6 +400,39 @@ export async function generateMotionReelScriptsInApp(params: {
   });
 }
 
+export async function syncReelVoicePreviewInApp(params: {
+  tenantId: string;
+  workspaceId: string;
+  voiceoverScript: string;
+  voiceSpeed?: number;
+  scenes: Array<{ narration?: string; durationSec?: number }>;
+}): Promise<{
+  audioUrl: string;
+  audioPath: string;
+  totalDurationSec: number;
+  sceneDurationsSec: number[];
+  subtitleSegments: ReelSubtitleSegment[];
+  speechLevels: Array<0 | 1 | 2>;
+}> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  const workspace = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
+  return synthesizeReelVoicePreviewAsset({
+    voiceoverScript: params.voiceoverScript,
+    voiceOverride,
+    voiceSpeed: params.voiceSpeed,
+    items: params.scenes,
+  });
+}
+
 export async function renderMotionReelStudioVideoInApp(params: {
   userId?: string;
   tenantId: string;
@@ -410,6 +446,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
   colorLook?: ReelColorLook;
+  colorTuning?: ReelColorTuning;
   watermark?: {
     imagePath?: string;
     imageUrl?: string;
@@ -491,6 +528,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
     subtitleOptions: params.subtitleOptions,
     hookOverlay: params.hookOverlay,
     colorLook: params.colorLook,
+    colorTuning: params.colorTuning,
     watermark: params.watermark,
     audioMix: params.audioMix,
     scenes: resolvedScenesInput,

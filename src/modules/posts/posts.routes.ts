@@ -13,6 +13,7 @@ import {
   schedulePostHandler,
   suggestTopicsHandler,
   syncPostsHandler,
+  syncVoicePreviewHandler,
   updateQueuedPostHandler,
   uploadPostMediaHandler,
   uploadReelAudioHandler,
@@ -45,6 +46,11 @@ postsRouter.post(
   '/reel/motion-scripts',
   rateLimitByTenant({ keyPrefix: 'posts-reel-motion-scripts', limit: 30, windowSeconds: 60 }),
   generateMotionScriptsHandler,
+);
+postsRouter.post(
+  '/reel/voice-preview',
+  rateLimitByTenant({ keyPrefix: 'posts-reel-voice-preview', limit: 20, windowSeconds: 60 }),
+  syncVoicePreviewHandler,
 );
 postsRouter.post(
   '/reel/render-motion-preview',

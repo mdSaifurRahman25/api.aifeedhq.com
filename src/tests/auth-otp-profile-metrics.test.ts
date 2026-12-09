@@ -716,6 +716,10 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             durationSec: 5,
             imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01.png'),
             talkImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01-talk.png'),
+            sceneVisualPath: resolveFinanceSceneAssetPath('fin-05'),
+            visualMotion: 'zoom_in',
+            visualEnterFrom: 'left',
+            charEnterFrom: 'right',
             imageLayout: 'mascot',
           },
           {
@@ -726,6 +730,10 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             durationSec: 5,
             imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-05.png'),
             talkImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-05-talk.png'),
+            sceneVisualPath: resolveFinanceSceneAssetPath('fin-02'),
+            visualMotion: 'zoom_out',
+            visualEnterFrom: 'bottom',
+            charEnterFrom: 'top',
             imageLayout: 'mascot',
           },
         ],
@@ -738,6 +746,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         tempDir: tmpDir,
         backdropTheme: 'indigo_aurora',
         colorLook: 'crisp',
+        colorTuning: { brightness: 0.04, contrast: 1.06, saturation: 1.12 },
         hookOverlay: { text: '৫০/৩০/২০ বাজেট নিয়ম', style: 'pill', durationMode: 'intro' },
         watermark: { imagePath: samplePng, position: 'top-right', opacity: 0.7, size: 'small' },
         audioMix: { voiceVolume: 1.0, musicVolume: 0.14, musicPreset: 'ambient_warm' },
@@ -745,6 +754,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         subtitleOptions: {
           enabled: true,
           size: 'large',
+          fontSizePx: 70,
           position: 'bottom',
           style: 'pill',
           segments: [
@@ -788,6 +798,18 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         layoutPreset: 'corner_middle',
       });
       assert.ok(middleAss.includes(',84,') && middleAss.includes(',8,68,68,290,1'));
+
+      const customFontAss = buildMotionGraphicsAssContent({
+        scenes: [
+          { headline: 'হ্যালো', narration: 'কাস্টম ফন্ট সাইজ টেস্ট', startSec: 0, endSec: 2 },
+        ],
+        totalDurationSec: 2,
+        bengaliFont: 'Noto Sans Bengali',
+        latinFont: 'Noto Sans',
+        stageMode: 'character',
+        subtitleOptions: { fontSizePx: 70 },
+      });
+      assert.ok(customFontAss.includes(',70,') && customFontAss.includes(',8,68,68,290,1'));
 
       // Verify trimSpeechClipAudio removes cloned-voice pause + trailing ambient speaker hallucination
       const noisyTailRawMp3 = path.join(tmpDir, 'noisy-clone-tail-raw.mp3');
@@ -2332,6 +2354,14 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     });
     assert.equal(motionSyncRes.status, 200, motionSyncRes.rawText);
     assert.equal(motionSyncRes.json.data.motionScenes.length, 2);
+
+    const voicePreviewInvalid = await apiRequest('/api/v1/posts/reel/voice-preview', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: { workspaceId: ws.id, voiceoverScript: '', scenes: [] },
+    });
+    assert.equal(voicePreviewInvalid.status, 400);
   } finally {
     globalThis.fetch = prevFetch;
     if (uploadedStudioMediaPath) {

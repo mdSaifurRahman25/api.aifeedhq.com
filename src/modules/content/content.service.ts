@@ -27,17 +27,21 @@ import {
 import {
   checkFfmpegAvailable,
   concatAudioClips,
+  extractSpeechPoseLevels,
   getAudioDurationSec,
   MotionGraphicRenderScene,
   ReelAudioMixOptions,
   ReelCharacterLayoutPreset,
   ReelColorLook,
+  ReelColorTuning,
+  ReelEnterDirection,
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
   ReelMotionStageMode,
   ReelMusicPreset,
   ReelSubtitleOptions,
   ReelSubtitleSegment,
+  ReelVisualMotion,
   ReelWatermarkOptions,
   renderImageWithHeadlineOverlay,
   renderLongVideo,
@@ -579,6 +583,97 @@ function isBuiltInCharacterId(id?: string): id is string {
   );
 }
 
+const VALID_VISUAL_MOTIONS = new Set<ReelVisualMotion>(['none', 'zoom_in', 'zoom_out']);
+const VALID_ENTER_DIRECTIONS = new Set<ReelEnterDirection>([
+  'none',
+  'left',
+  'right',
+  'top',
+  'bottom',
+]);
+
+/**
+ * Synthesizes voice timeline + trims trailing noise + returns exact scene durations,
+ * subtitle segments, public MP3 URL, and 3-level speech lip-sync energy buckets for live browser preview.
+ */
+export async function synthesizeReelVoicePreviewAsset(params: {
+  voiceoverScript: string;
+  voiceOverride?: TtsOverrideConfig;
+  voiceSpeed?: number;
+  items: Array<{ narration?: string; durationSec?: number }>;
+}): Promise<{
+  audioUrl: string;
+  audioPath: string;
+  totalDurationSec: number;
+  sceneDurationsSec: number[];
+  subtitleSegments: ReelSubtitleSegment[];
+  speechLevels: Array<0 | 1 | 2>;
+}> {
+  const cleanScript = params.voiceoverScript.trim();
+  if (!cleanScript) {
+    throw new AppError('voiceoverScript is required to preview voice timeline', 400, 'VALIDATION_ERROR');
+  }
+  if (!Array.isArray(params.items) || params.items.length === 0 || params.items.length > 20) {
+    throw new AppError('Provide between 1 and 20 scenes to preview voice', 400, 'VALIDATION_ERROR');
+  }
+
+  const jobId = `voice-preview-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
+  const voiceSpeed =
+    typeof params.voiceSpeed === 'number' && Number.isFinite(params.voiceSpeed)
+      ? Math.min(1.25, Math.max(0.85, params.voiceSpeed))
+      : 1;
+  const filename = `${jobId}.mp3`;
+  const persistedAudioPath = path.join(UPLOADS_AUDIOS_DIR, filename);
+
+  try {
+    await fs.mkdir(UPLOADS_AUDIOS_DIR, { recursive: true });
+    const timeline = await synthesizeReelAudioTimeline({
+      cleanScript,
+      items: params.items,
+      audioPath: persistedAudioPath,
+      tempDir,
+      voiceSpeed,
+      voiceOverride: params.voiceOverride,
+    });
+    const [totalDurationSec, speechLevels] = await Promise.all([
+      getAudioDurationSec(persistedAudioPath),
+      extractSpeechPoseLevels(persistedAudioPath),
+    ]);
+    const stored = await uploadMediaToObjectStorage({
+      filePath: persistedAudioPath,
+      key: `audios/${filename}`,
+      contentType: 'audio/mpeg',
+    });
+
+    let cursor = 0;
+    const subtitleSegments: ReelSubtitleSegment[] =
+      timeline.subtitleSegments && timeline.subtitleSegments.length > 0
+        ? timeline.subtitleSegments
+        : timeline.sceneDurationsSec.map((dur, idx) => {
+            const startSec = cursor;
+            const endSec = cursor + dur;
+            cursor = endSec;
+            return {
+              text: params.items[idx]?.narration?.trim() || '',
+              startSec,
+              endSec,
+            };
+          });
+
+    return {
+      audioUrl: stored.url,
+      audioPath: stored.filePath,
+      totalDurationSec,
+      sceneDurationsSec: timeline.sceneDurationsSec,
+      subtitleSegments,
+      speechLevels,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 /**
  * Renders an animated Motion Graphics Reel MP4 (kinetic cards, glowing aurora backdrop, progress bars)
  * synchronized to per-scene TTS audio with zero Runware image costs.
@@ -594,6 +689,7 @@ export async function renderMotionGraphicsReelAsset(params: {
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
   colorLook?: ReelColorLook;
+  colorTuning?: ReelColorTuning;
   watermark?: {
     imagePath?: string;
     imageUrl?: string;
@@ -633,7 +729,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       : 1;
 
   try {
-    const [audioTimeline, watermarkPath, customMusicPath, resolvedSceneImages] = await Promise.all([
+    const [audioTimeline, watermarkPath, customMusicPath, resolvedSceneAssets] = await Promise.all([
       synthesizeReelAudioTimeline({
         cleanScript,
         items: params.scenes,
@@ -663,6 +759,25 @@ export async function renderMotionGraphicsReelAsset(params: {
         : Promise.resolve(null),
       Promise.all(
         params.scenes.map(async (sc, idx) => {
+          const customVisualTask =
+            !isBuiltInFinanceSceneId(sc.sceneVisualId) &&
+            (sc.sceneVisualPath || sc.sceneVisualUrl || sc.sceneVisualDataUrl)
+              ? resolveManagedOrRemoteAsset({
+                  localOrStoredPath: sc.sceneVisualPath,
+                  url: sc.sceneVisualUrl,
+                  imageDataUrl: sc.sceneVisualDataUrl,
+                  fallbackExt: 'png',
+                  prefix: `motion-custom-vis-${idx}`,
+                  tempDir,
+                })
+              : Promise.resolve(null);
+
+          let charAssets: {
+            imagePath?: string;
+            halfImagePath?: string;
+            talkImagePath?: string;
+          } = {};
+
           if (sc.imagePath || sc.imageUrl || sc.imageDataUrl) {
             const [resolvedClosed, resolvedHalf, resolvedOpen] = await Promise.all([
               resolveManagedOrRemoteAsset({
@@ -693,13 +808,12 @@ export async function renderMotionGraphicsReelAsset(params: {
                   })
                 : Promise.resolve(null),
             ]);
-            return {
+            charAssets = {
               imagePath: resolvedClosed || undefined,
               halfImagePath: resolvedHalf || undefined,
               talkImagePath: resolvedOpen || undefined,
             };
-          }
-          if (isBuiltInCharacterId(sc.presetCharacterId)) {
+          } else if (isBuiltInCharacterId(sc.presetCharacterId)) {
             const charDir = path.resolve(process.cwd(), 'assets', 'characters');
             const charPath = path.join(charDir, `${sc.presetCharacterId}.png`);
             const talkPath = path.join(charDir, `${sc.presetCharacterId}-talk.png`);
@@ -717,16 +831,17 @@ export async function renderMotionGraphicsReelAsset(params: {
             } catch {
               resolvedTalk = undefined;
             }
-            return {
+            charAssets = {
               imagePath: resolvedBase,
               halfImagePath: undefined,
               talkImagePath: resolvedTalk,
             };
           }
+
+          const customVisualPath = await customVisualTask;
           return {
-            imagePath: undefined,
-            halfImagePath: undefined,
-            talkImagePath: undefined,
+            ...charAssets,
+            customVisualPath: customVisualPath || undefined,
           };
         }),
       ),
@@ -735,18 +850,33 @@ export async function renderMotionGraphicsReelAsset(params: {
     const resolvedScenes = params.scenes.map((sc, idx) => {
       const sceneVisualPath = isBuiltInFinanceSceneId(sc.sceneVisualId)
         ? resolveFinanceSceneAssetPath(sc.sceneVisualId)
-        : undefined;
+        : resolvedSceneAssets[idx]?.customVisualPath;
       const visualEffect: ReelSceneVisualEffect | undefined =
         sc.visualEffect && VALID_SCENE_EFFECTS.has(sc.visualEffect)
           ? sc.visualEffect
           : undefined;
+      const visualMotion: ReelVisualMotion | undefined =
+        sc.visualMotion && VALID_VISUAL_MOTIONS.has(sc.visualMotion)
+          ? sc.visualMotion
+          : undefined;
+      const visualEnterFrom: ReelEnterDirection | undefined =
+        sc.visualEnterFrom && VALID_ENTER_DIRECTIONS.has(sc.visualEnterFrom)
+          ? sc.visualEnterFrom
+          : undefined;
+      const charEnterFrom: ReelEnterDirection | undefined =
+        sc.charEnterFrom && VALID_ENTER_DIRECTIONS.has(sc.charEnterFrom)
+          ? sc.charEnterFrom
+          : undefined;
       return {
         ...sc,
-        imagePath: resolvedSceneImages[idx]?.imagePath,
-        halfImagePath: resolvedSceneImages[idx]?.halfImagePath,
-        talkImagePath: resolvedSceneImages[idx]?.talkImagePath,
+        imagePath: resolvedSceneAssets[idx]?.imagePath,
+        halfImagePath: resolvedSceneAssets[idx]?.halfImagePath,
+        talkImagePath: resolvedSceneAssets[idx]?.talkImagePath,
         sceneVisualPath,
         visualEffect,
+        visualMotion,
+        visualEnterFrom,
+        charEnterFrom,
         imageLayout:
           sc.imageLayout ||
           (sc.presetCharacterId && !sc.imagePath && !sc.imageUrl && !sc.imageDataUrl
@@ -773,6 +903,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       },
       hookOverlay: params.hookOverlay,
       colorLook: params.colorLook,
+      colorTuning: params.colorTuning,
       watermark: watermarkPath
         ? {
             imagePath: watermarkPath,

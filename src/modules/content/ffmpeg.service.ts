@@ -193,6 +193,15 @@ export type ReelSubtitleSize = 'medium' | 'large';
 export type ReelSubtitlePosition = 'bottom' | 'center' | 'top';
 export type ReelSubtitleStyle = 'pill' | 'outline' | 'yellow';
 
+export type ReelVisualMotion = 'none' | 'zoom_in' | 'zoom_out';
+export type ReelEnterDirection = 'none' | 'left' | 'right' | 'top' | 'bottom';
+
+export interface ReelColorTuning {
+  brightness?: number;
+  contrast?: number;
+  saturation?: number;
+}
+
 export type ReelColorLook = 'original' | 'warm' | 'crisp' | 'cinematic' | 'vibrant';
 export type ReelMusicPreset = 'none' | 'ambient_warm' | 'ambient_calm' | 'custom';
 export type ReelMotionBackdropTheme =
@@ -223,7 +232,12 @@ export interface MotionGraphicRenderScene {
   presetCharacterId?: string;
   sceneVisualId?: string;
   sceneVisualPath?: string;
+  sceneVisualUrl?: string;
+  sceneVisualDataUrl?: string;
   visualEffect?: ReelSceneVisualEffect;
+  visualMotion?: ReelVisualMotion;
+  visualEnterFrom?: ReelEnterDirection;
+  charEnterFrom?: ReelEnterDirection;
   circleFrame?: boolean;
   imageLayout?: ReelMotionImageLayout;
 }
@@ -257,6 +271,7 @@ export interface ReelSubtitleSegment {
 export interface ReelSubtitleOptions {
   enabled?: boolean;
   size?: ReelSubtitleSize;
+  fontSizePx?: number;
   position?: ReelSubtitlePosition;
   style?: ReelSubtitleStyle;
   segments?: ReelSubtitleSegment[];
@@ -1293,6 +1308,43 @@ export function buildMotionGraphicsAssContent(params: {
 }
 
 /**
+ * Computes a zero-comma cubic ease-out distance curve (1 -> 0 over [startSec, startSec + dur]).
+ */
+function buildSceneSlideFactorExpr(startSec: number, slideDurationSec = 0.48): string {
+  const s = startSec.toFixed(2);
+  const e = (startSec + slideDurationSec).toFixed(2);
+  const d = slideDurationSec.toFixed(2);
+  return `(gte(t\\,${s})*lt(t\\,${e})*(((${d}-(t-${s}))/${d})*((${d}-(t-${s}))/${d})*((${d}-(t-${s}))/${d})))`;
+}
+
+function buildDirectionalEntryOffsets(
+  entries: Array<{
+    direction?: ReelEnterDirection;
+    startSec: number;
+    distX?: number;
+    distY?: number;
+  }>,
+): { dxExpr: string; dyExpr: string } {
+  const dxTerms: string[] = [];
+  const dyTerms: string[] = [];
+  for (const entry of entries) {
+    const dir = entry.direction;
+    if (!dir || dir === 'none') continue;
+    const factor = buildSceneSlideFactorExpr(entry.startSec);
+    const distX = entry.distX ?? 920;
+    const distY = entry.distY ?? 840;
+    if (dir === 'left') dxTerms.push(`-${distX}*${factor}`);
+    else if (dir === 'right') dxTerms.push(`${distX}*${factor}`);
+    else if (dir === 'top') dyTerms.push(`-${distY}*${factor}`);
+    else if (dir === 'bottom') dyTerms.push(`${distY}*${factor}`);
+  }
+  return {
+    dxExpr: dxTerms.length > 0 ? `+${dxTerms.join('+')}` : '',
+    dyExpr: dyTerms.length > 0 ? `+${dyTerms.join('+')}` : '',
+  };
+}
+
+/**
  * Renders a genuine 30fps 1080x1920 Motion Graphics Reel MP4 with drifting glowing aurora grid,
  * floating translucent motion cards, kinetic Bengali typography, animated data bars, and synced voice.
  */
@@ -1310,6 +1362,7 @@ export async function renderMotionGraphicsReel(params: {
   hookOverlay?: ReelHookOverlayOptions;
   watermark?: ReelWatermarkOptions;
   colorLook?: ReelColorLook;
+  colorTuning?: ReelColorTuning;
   audioMix?: ReelAudioMixOptions;
   fastPreset?: boolean;
 }): Promise<string> {
@@ -1558,23 +1611,28 @@ export async function renderMotionGraphicsReel(params: {
     }
   }
 
-  // Deduplicated 2D Finance Scene illustrations (animated per active scene window)
-  const financeVisualWindows = new Map<string, string[]>();
+  // Per-scene 2D Finance / Custom Visual illustrations with individual Zoom In/Out & Slide-In direction
+  const financeVisualInputs: Array<{
+    inputIdx: number;
+    startSec: number;
+    endSec: number;
+    enableExpr: string;
+    motion: ReelVisualMotion;
+    enterFrom: ReelEnterDirection;
+  }> = [];
   for (const sc of timelineScenes) {
     if (sc.sceneVisualPath && existsSync(sc.sceneVisualPath)) {
-      const list = financeVisualWindows.get(sc.sceneVisualPath) || [];
-      list.push(`between(t,${sc.startSec.toFixed(2)},${sc.endSec.toFixed(2)})`);
-      financeVisualWindows.set(sc.sceneVisualPath, list);
+      inputArgs.push('-i', sc.sceneVisualPath);
+      financeVisualInputs.push({
+        inputIdx: imgInputCursor,
+        startSec: sc.startSec,
+        endSec: sc.endSec,
+        enableExpr: `between(t,${sc.startSec.toFixed(2)},${sc.endSec.toFixed(2)})`,
+        motion: sc.visualMotion || 'none',
+        enterFrom: sc.visualEnterFrom || 'none',
+      });
+      imgInputCursor += 1;
     }
-  }
-  const financeVisualInputs: Array<{ inputIdx: number; enableExpr: string }> = [];
-  for (const [assetPath, windows] of financeVisualWindows.entries()) {
-    inputArgs.push('-i', assetPath);
-    financeVisualInputs.push({
-      inputIdx: imgInputCursor,
-      enableExpr: windows.join('+'),
-    });
-    imgInputCursor += 1;
   }
 
   // Scene-synced weather & motion particle FX sprites ('rain' | 'money_rise' | 'sparkle' | 'alert_pulse')
@@ -1630,7 +1688,7 @@ export async function renderMotionGraphicsReel(params: {
   ];
 
   let videoOutLabel = 'bg9';
-  const colorFilter = buildColorLookFilter(params.colorLook);
+  const colorFilter = buildColorLookFilter(params.colorLook, params.colorTuning);
   if (colorFilter) {
     filterParts.push(`[${videoOutLabel}]${colorFilter}[vgraded]`);
     videoOutLabel = 'vgraded';
@@ -1677,11 +1735,31 @@ export async function renderMotionGraphicsReel(params: {
     const fv = financeVisualInputs[fvIdx];
     const fvLabel = `fvis${fvIdx}`;
     const nextLabel = `vfv${fvIdx}`;
+    if (fv.motion !== 'none') {
+      const baseMaxSize = Math.round(sceneVisualPlacement.size * 1.15);
+      const baseLabel = `fvb${fvIdx}`;
+      filterParts.push(
+        `[${fv.inputIdx}:v]scale=${baseMaxSize}:${baseMaxSize}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${baseLabel}]`,
+      );
+      const sStr = fv.startSec.toFixed(2);
+      const eStr = fv.endSec.toFixed(2);
+      const spanStr = Math.max(0.4, fv.endSec - fv.startSec).toFixed(2);
+      const pExpr = `(gte(t\\,${sStr})*lt(t\\,${eStr})*((t-${sStr})/${spanStr})+gte(t\\,${eStr}))`;
+      const factorExpr =
+        fv.motion === 'zoom_in' ? `(0.76+0.24*${pExpr})` : `(1.00-0.24*${pExpr})`;
+      filterParts.push(
+        `[${baseLabel}]scale=w='trunc(iw*${factorExpr}/2)*2':h='-2':eval=frame:flags=bilinear[${fvLabel}]`,
+      );
+    } else {
+      filterParts.push(
+        `[${fv.inputIdx}:v]scale=${sceneVisualPlacement.size}:${sceneVisualPlacement.size}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${fvLabel}]`,
+      );
+    }
+    const dirOffsets = buildDirectionalEntryOffsets([
+      { direction: fv.enterFrom, startSec: fv.startSec },
+    ]);
     filterParts.push(
-      `[${fv.inputIdx}:v]scale=${sceneVisualPlacement.size}:${sceneVisualPlacement.size}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${fvLabel}]`,
-    );
-    filterParts.push(
-      `[${videoOutLabel}][${fvLabel}]overlay=x='${sceneVisualPlacement.xExpr}':y='${sceneVisualPlacement.yExpr}':shortest=1:enable='${fv.enableExpr}'[${nextLabel}]`,
+      `[${videoOutLabel}][${fvLabel}]overlay=x='${sceneVisualPlacement.xExpr}${dirOffsets.dxExpr}':y='${sceneVisualPlacement.yExpr}${dirOffsets.dyExpr}':shortest=1:enable='${fv.enableExpr}'[${nextLabel}]`,
     );
     videoOutLabel = nextLabel;
   }
@@ -1696,12 +1774,21 @@ export async function renderMotionGraphicsReel(params: {
   filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)}[vass]`);
   videoOutLabel = 'vass';
 
+  const charEntryOffsets = buildDirectionalEntryOffsets(
+    timelineScenes.map((sc) => ({
+      direction: sc.charEnterFrom,
+      startSec: sc.startSec,
+      distX: 620,
+      distY: 640,
+    })),
+  );
+
   if (lipSyncInputIdx >= 0) {
     filterParts.push(
       `[${lipSyncInputIdx}:v]format=rgba,scale=${characterPlacement.w}:${characterPlacement.h}:force_original_aspect_ratio=decrease,fps=${fps}[charstream]`,
     );
     filterParts.push(
-      `[${videoOutLabel}][charstream]overlay=x='${characterPlacement.xExpr}':y='${characterPlacement.yExpr}':shortest=1[vchar]`,
+      `[${videoOutLabel}][charstream]overlay=x='${characterPlacement.xExpr}${charEntryOffsets.dxExpr}':y='${characterPlacement.yExpr}${charEntryOffsets.dyExpr}':shortest=1[vchar]`,
     );
     videoOutLabel = 'vchar';
   }
@@ -1715,13 +1802,21 @@ export async function renderMotionGraphicsReel(params: {
     filterParts.push(
       `[${ov.inputIdx}:v]scale=${maxW}:${maxH}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${scLabel}]`,
     );
+    const scEntryOffsets = buildDirectionalEntryOffsets([
+      {
+        direction: timelineScenes[ov.sceneIdx]?.charEnterFrom,
+        startSec: ov.startSec,
+        distX: 620,
+        distY: 640,
+      },
+    ]);
     const xExpr = isHero
-      ? characterPlacement.xExpr
+      ? `${characterPlacement.xExpr}${scEntryOffsets.dxExpr}`
       : ov.layout === 'mascot'
         ? 'W-w-68'
         : '(W-w)/2';
     const yExpr = isHero
-      ? characterPlacement.yExpr
+      ? `${characterPlacement.yExpr}${scEntryOffsets.dyExpr}`
       : ov.layout === 'mascot'
         ? '1260-h+10*sin(2.6*t)'
         : '565-(h/2)+7*sin(2.2*t)';
@@ -1780,19 +1875,44 @@ export async function renderMotionGraphicsReel(params: {
   return params.outputPath;
 }
 
-function buildColorLookFilter(look?: ReelColorLook): string | null {
+function buildColorLookFilter(look?: ReelColorLook, tuning?: ReelColorTuning): string | null {
+  const parts: string[] = [];
   switch (look) {
     case 'warm':
-      return 'colorbalance=rs=0.05:gs=0.02:bs=-0.05,eq=saturation=1.10:contrast=1.03';
+      parts.push('colorbalance=rs=0.05:gs=0.02:bs=-0.05,eq=saturation=1.10:contrast=1.03');
+      break;
     case 'crisp':
-      return 'eq=contrast=1.10:saturation=1.08:brightness=0.02';
+      parts.push('eq=contrast=1.10:saturation=1.08:brightness=0.02');
+      break;
     case 'cinematic':
-      return 'colorbalance=rs=-0.02:gs=0.0:bs=0.05:rh=0.04:bh=-0.03,eq=contrast=1.12:saturation=0.92';
+      parts.push('colorbalance=rs=-0.02:gs=0.0:bs=0.05:rh=0.04:bh=-0.03,eq=contrast=1.12:saturation=0.92');
+      break;
     case 'vibrant':
-      return 'eq=saturation=1.24:contrast=1.06:brightness=0.01';
+      parts.push('eq=saturation=1.24:contrast=1.06:brightness=0.01');
+      break;
     default:
-      return null;
+      break;
   }
+
+  if (tuning) {
+    const b =
+      typeof tuning.brightness === 'number' && Number.isFinite(tuning.brightness)
+        ? Math.min(0.35, Math.max(-0.35, tuning.brightness))
+        : 0;
+    const c =
+      typeof tuning.contrast === 'number' && Number.isFinite(tuning.contrast)
+        ? Math.min(1.5, Math.max(0.65, tuning.contrast))
+        : 1;
+    const s =
+      typeof tuning.saturation === 'number' && Number.isFinite(tuning.saturation)
+        ? Math.min(1.8, Math.max(0, tuning.saturation))
+        : 1;
+    if (Math.abs(b) >= 0.01 || Math.abs(c - 1) >= 0.01 || Math.abs(s - 1) >= 0.01) {
+      parts.push(`eq=brightness=${b.toFixed(2)}:contrast=${c.toFixed(2)}:saturation=${s.toFixed(2)}`);
+    }
+  }
+
+  return parts.length > 0 ? parts.join(',') : null;
 }
 
 /**
@@ -1901,6 +2021,15 @@ export function buildReelAssContent(params: {
   } else if (positionMode === 'top') {
     fontSize = params.hasSceneVisuals ? (sizeMode === 'medium' ? 68 : 78) : sizeMode === 'medium' ? 72 : 86;
     marginV = params.hasSceneVisuals ? 290 : 560;
+  }
+
+  const explicitFontPx =
+    typeof params.subtitleOptions?.fontSizePx === 'number' &&
+    Number.isFinite(params.subtitleOptions.fontSizePx)
+      ? Math.round(Math.min(108, Math.max(46, params.subtitleOptions.fontSizePx)))
+      : 0;
+  if (explicitFontPx > 0) {
+    fontSize = explicitFontPx;
   }
 
   let primaryColor = '&H00FFFFFF';

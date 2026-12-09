@@ -11,6 +11,7 @@ import {
   renderMotionReelStudioVideoInApp,
   scheduleBulkInAppPosts,
   suggestWorkspaceTopics,
+  syncReelVoicePreviewInApp,
   triggerManualPostSync,
   updateQueuedInAppPost,
   uploadStudioAudioAsset,
@@ -20,6 +21,7 @@ import {
   MotionGraphicRenderScene,
   ReelCharacterLayoutPreset,
   ReelColorLook,
+  ReelColorTuning,
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
   ReelMotionStageMode,
@@ -296,6 +298,37 @@ export async function generateMotionScriptsHandler(
   }
 }
 
+export async function syncVoicePreviewHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      voiceoverScript?: string;
+      voiceSpeed?: number;
+      scenes?: Array<{ narration?: string; durationSec?: number }>;
+    };
+    if (!body.workspaceId || !body.voiceoverScript?.trim() || !Array.isArray(body.scenes)) {
+      throw new AppError(
+        'workspaceId, voiceoverScript, and scenes array are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const synced = await syncReelVoicePreviewInApp({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      voiceoverScript: body.voiceoverScript,
+      voiceSpeed: body.voiceSpeed,
+      scenes: body.scenes,
+    });
+    sendApiSuccess(req, res, synced, 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to sync voice preview timeline');
+  }
+}
+
 export async function renderMotionReelPreviewHandler(
   req: Request,
   res: Response,
@@ -312,6 +345,7 @@ export async function renderMotionReelPreviewHandler(
       subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
       hookOverlay?: ReelHookOverlayOptions;
       colorLook?: ReelColorLook;
+      colorTuning?: ReelColorTuning;
       watermark?: {
         imagePath?: string;
         imageUrl?: string;
@@ -349,6 +383,7 @@ export async function renderMotionReelPreviewHandler(
       subtitleOptions: body.subtitleOptions,
       hookOverlay: body.hookOverlay,
       colorLook: body.colorLook,
+      colorTuning: body.colorTuning,
       watermark: body.watermark,
       audioMix: body.audioMix,
       scenes: body.scenes,
