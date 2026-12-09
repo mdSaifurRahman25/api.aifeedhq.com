@@ -1627,6 +1627,8 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
         const bodyText = String(init?.body || '');
         const isTopicCall = bodyText.includes('Allowed postType values');
+        const isReelVoiceCall = bodyText.includes('Step 1 of a short vertical Reel');
+        const isReelSlidesCall = bodyText.includes('Voiceover_Script:');
         const isPostPlanCall = bodyText.includes('Post_Topic:');
         const mockContent = isTopicCall
           ? JSON.stringify({
@@ -1635,13 +1637,33 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
                 { postType: 'Image', topic: 'Emergency fund vs credit card' },
               ],
             })
-          : isPostPlanCall
+          : isReelVoiceCall
             ? JSON.stringify({
-                caption: '**স্মার্ট বাজেট শিরোনাম**\\n\\n* **সুবিধা:**\\nবিস্তারিত আলোচনা...\\n\\n#Budgeting',
-                headline: 'বাজেট করার সহজ নিয়ম',
-                imagePrompt: 'Warm editorial workspace with coffee and notebook, no text',
+                caption: 'স্মার্ট বাজেটের সহজ কৌশল #FinanceBD',
+                voiceoverScript: 'প্রথমত আপনার আয় ভাগ করুন। দ্বিতীয়ত জরুরি তহবিল গড়ুন।',
               })
-            : '# Generated AI Brain\n1. Brand Identity: Simple Finance\n2. Audience: Young earners';
+            : isReelSlidesCall
+              ? JSON.stringify({
+                  scenes: [
+                    {
+                      narration: 'প্রথমত আপনার আয় ভাগ করুন।',
+                      visualPrompt: 'Man organizing notebook and calculator on oak desk, vertical 9:16, no text',
+                      durationSec: 5,
+                    },
+                    {
+                      narration: 'দ্বিতীয়ত জরুরি তহবিল গড়ুন।',
+                      visualPrompt: 'Clear glass coin jar filled with gold savings coins in soft morning light, vertical 9:16, no text',
+                      durationSec: 6,
+                    },
+                  ],
+                })
+              : isPostPlanCall
+                ? JSON.stringify({
+                    caption: '**স্মার্ট বাজেট শিরোনাম**\\n\\n* **সুবিধা:**\\nবিস্তারিত আলোচনা...\\n\\n#Budgeting',
+                    headline: 'বাজেট করার সহজ নিয়ম',
+                    imagePrompt: 'Warm editorial workspace with coffee and notebook, no text',
+                  })
+                : '# Generated AI Brain\n1. Brand Identity: Simple Finance\n2. Audience: Young earners';
         return new Response(
           JSON.stringify({ choices: [{ message: { content: mockContent } }] }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
@@ -1858,6 +1880,59 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(instantImgRes.status, 201, instantImgRes.rawText);
     assert.equal(instantImgRes.json.data.job.status, 'Published');
     assert.equal(instantImgRes.json.data.job.fbPostId, 'fb_instant_img_456');
+
+    // Reel Studio Step 1 (voice script) -> Step 2 (slide scripts synced to voice) -> Step 3 (slide image)
+    const reelPreviewRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        preview: { postType: string; caption: string; voiceoverScript?: string };
+      };
+    }>('/api/v1/posts/generate-preview', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        postType: 'Reel',
+        topic: 'Emergency fund Reel strategy',
+      },
+    });
+    assert.equal(reelPreviewRes.status, 200, reelPreviewRes.rawText);
+    assert.equal(reelPreviewRes.json.data.preview.postType, 'Reel');
+    assert.ok(reelPreviewRes.json.data.preview.voiceoverScript?.includes('আয় ভাগ করুন'));
+
+    const slideScriptsRes = await apiRequest<{
+      ok: boolean;
+      data: { scenes: Array<{ narration: string; visualPrompt: string; durationSec: number }> };
+    }>('/api/v1/posts/reel/slide-scripts', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        topic: 'Emergency fund Reel strategy',
+        voiceoverScript: reelPreviewRes.json.data.preview.voiceoverScript,
+        slideCount: 2,
+      },
+    });
+    assert.equal(slideScriptsRes.status, 200, slideScriptsRes.rawText);
+    assert.equal(slideScriptsRes.json.data.scenes.length, 2);
+    assert.ok(slideScriptsRes.json.data.scenes[1].visualPrompt.includes('glass coin jar'));
+
+    const slideImageRes = await apiRequest<{
+      ok: boolean;
+      data: { imageDataUrl: string };
+    }>('/api/v1/posts/reel/slide-image', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        visualPrompt: slideScriptsRes.json.data.scenes[0].visualPrompt,
+      },
+    });
+    assert.equal(slideImageRes.status, 200, slideImageRes.rawText);
+    assert.ok(slideImageRes.json.data.imageDataUrl.startsWith('data:image/png;base64,'));
   } finally {
     globalThis.fetch = prevFetch;
     if (uploadedStudioMediaPath) {

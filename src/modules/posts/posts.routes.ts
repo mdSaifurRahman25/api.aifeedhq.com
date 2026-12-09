@@ -5,8 +5,11 @@ import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
   cancelQueuedPostHandler,
   generatePostPreviewHandler,
+  generateReelSlideImageHandler,
+  generateReelSlideScriptsHandler,
   getDashboardMetricsHandler,
   getPostLogsHandler,
+  renderReelPreviewHandler,
   scheduleBulkPostsHandler,
   schedulePostHandler,
   suggestTopicsHandler,
@@ -32,6 +35,21 @@ postsRouter.post(
   '/media/upload',
   rateLimitByTenant({ keyPrefix: 'posts-media-upload', limit: 30, windowSeconds: 60 }),
   uploadPostMediaHandler,
+);
+postsRouter.post(
+  '/reel/slide-scripts',
+  rateLimitByTenant({ keyPrefix: 'posts-reel-slide-scripts', limit: 30, windowSeconds: 60 }),
+  generateReelSlideScriptsHandler,
+);
+postsRouter.post(
+  '/reel/slide-image',
+  rateLimitByTenant({ keyPrefix: 'posts-reel-slide-image', limit: 60, windowSeconds: 60 }),
+  generateReelSlideImageHandler,
+);
+postsRouter.post(
+  '/reel/render-preview',
+  rateLimitByTenant({ keyPrefix: 'posts-reel-render', limit: 15, windowSeconds: 60 }),
+  renderReelPreviewHandler,
 );
 postsRouter.post(
   '/schedule',

@@ -5,8 +5,11 @@ import {
   cancelQueuedInAppPost,
   executeInstantPostJobs,
   generateInAppPostPreview,
+  generateReelSlideImageInApp,
+  generateReelSlideScriptsInApp,
   getDashboardMetrics,
   listPostLogs,
+  renderReelStudioVideoInApp,
   scheduleBulkInAppPosts,
   suggestWorkspaceTopics,
   triggerManualPostSync,
@@ -240,6 +243,95 @@ export async function uploadPostMediaHandler(
     sendApiSuccess(req, res, uploaded, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to upload finalized studio media');
+  }
+}
+
+export async function generateReelSlideScriptsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      topic?: string;
+      voiceoverScript?: string;
+      slideCount?: number;
+      instructions?: string;
+    };
+    if (!body.workspaceId || !body.topic?.trim() || !body.voiceoverScript?.trim()) {
+      throw new AppError(
+        'workspaceId, topic, and voiceoverScript are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const scenes = await generateReelSlideScriptsInApp({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      topic: body.topic,
+      voiceoverScript: body.voiceoverScript,
+      slideCount: body.slideCount,
+      instructions: body.instructions,
+    });
+    sendApiSuccess(req, res, { scenes });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to generate Reel slide scripts');
+  }
+}
+
+export async function generateReelSlideImageHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      visualPrompt?: string;
+    };
+    if (!body.workspaceId || !body.visualPrompt?.trim()) {
+      throw new AppError(
+        'workspaceId and visualPrompt are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const slide = await generateReelSlideImageInApp({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      visualPrompt: body.visualPrompt,
+    });
+    sendApiSuccess(req, res, slide);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to generate Reel slide image');
+  }
+}
+
+export async function renderReelPreviewHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      voiceoverScript?: string;
+      slides?: Array<{ imageDataUrl: string; narration?: string; durationSec?: number }>;
+    };
+    if (!body.workspaceId || !body.voiceoverScript?.trim() || !Array.isArray(body.slides)) {
+      throw new AppError(
+        'workspaceId, voiceoverScript, and slides array are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const rendered = await renderReelStudioVideoInApp({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      voiceoverScript: body.voiceoverScript,
+      slides: body.slides,
+    });
+    sendApiSuccess(req, res, rendered, 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to render Reel preview video');
   }
 }
 

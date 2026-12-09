@@ -232,15 +232,12 @@ export async function generateImageDraftAsset(params: {
   }
 }
 
-/**
- * Validates and persists a finalized studio-rendered image (`data:image/...;base64,...`)
- * to R2 / local managed storage for scheduling or instant publishing.
- */
-export async function saveUploadedStudioMedia(params: {
-  dataUrl: string;
-  postType?: PostType;
-}): Promise<{ mediaUrl: string; mediaPath: string }> {
-  const match = params.dataUrl
+function decodeImageDataUrl(dataUrl: string): {
+  ext: string;
+  contentType: string;
+  buffer: Buffer;
+} {
+  const match = dataUrl
     .trim()
     .match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\r\n]+)$/i);
   if (!match) {
@@ -250,7 +247,6 @@ export async function saveUploadedStudioMedia(params: {
       'VALIDATION_ERROR',
     );
   }
-
   const rawSubtype = match[1].toLowerCase();
   const ext = rawSubtype === 'jpeg' || rawSubtype === 'jpg' ? 'jpg' : rawSubtype;
   const contentType = `image/${rawSubtype === 'jpg' ? 'jpeg' : rawSubtype}`;
@@ -263,6 +259,19 @@ export async function saveUploadedStudioMedia(params: {
       'VALIDATION_ERROR',
     );
   }
+
+  return { ext, contentType, buffer };
+}
+
+/**
+ * Validates and persists a finalized studio-rendered image (`data:image/...;base64,...`)
+ * to R2 / local managed storage for scheduling or instant publishing.
+ */
+export async function saveUploadedStudioMedia(params: {
+  dataUrl: string;
+  postType?: PostType;
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  const { ext, contentType, buffer } = decodeImageDataUrl(params.dataUrl);
 
   const isStory = params.postType === 'Story';
   const targetDir = isStory ? UPLOADS_STORIES_DIR : UPLOADS_IMAGES_DIR;
@@ -283,6 +292,105 @@ export async function saveUploadedStudioMedia(params: {
     mediaUrl: stored.url,
     mediaPath: stored.filePath,
   };
+}
+
+/**
+ * Generates a single 9:16 Runware slide image data URL for Reel Studio preview/regeneration.
+ */
+export async function generateReelSlideImageAsset(params: {
+  visualPrompt: string;
+  aspectRatio?: ImageAspectRatio;
+}): Promise<{ imageDataUrl: string }> {
+  const prompt = params.visualPrompt.trim();
+  if (!prompt) {
+    throw new AppError('visualPrompt is required to generate a slide image', 400, 'VALIDATION_ERROR');
+  }
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-reel-slide-'));
+  const rawPath = path.join(tempDir, 'slide.png');
+  try {
+    await generateImage({
+      prompt,
+      aspectRatio: params.aspectRatio || '9:16',
+      outputFilePath: rawPath,
+    });
+    const buffer = await fs.readFile(rawPath);
+    return {
+      imageDataUrl: `data:image/png;base64,${buffer.toString('base64')}`,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Synthesizes voiceover MP3 + renders synced 9:16 Reel MP4 from user-approved slide images & scripts.
+ */
+export async function renderReelPreviewAsset(params: {
+  voiceoverScript: string;
+  voiceOverride?: TtsOverrideConfig;
+  slides: Array<{ imageDataUrl: string; narration?: string; durationSec?: number }>;
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  const cleanScript = params.voiceoverScript.trim();
+  if (!cleanScript) {
+    throw new AppError('voiceoverScript is required to render Reel video', 400, 'VALIDATION_ERROR');
+  }
+  if (!Array.isArray(params.slides) || params.slides.length === 0 || params.slides.length > 8) {
+    throw new AppError('Provide between 1 and 8 slides to render Reel video', 400, 'VALIDATION_ERROR');
+  }
+
+  const jobId = `studio-reel-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
+  const audioPath = path.join(tempDir, 'reel-voice.mp3');
+
+  try {
+    const imagePaths: string[] = [];
+    const sceneWeights: number[] = [];
+
+    for (let i = 0; i < params.slides.length; i += 1) {
+      const slide = params.slides[i];
+      const { ext, buffer } = decodeImageDataUrl(slide.imageDataUrl);
+      const framePath = path.join(tempDir, `slide-${i}.${ext}`);
+      await fs.writeFile(framePath, buffer);
+      imagePaths.push(framePath);
+
+      const narrationWords = slide.narration?.trim()
+        ? slide.narration.trim().split(/\s+/).length
+        : 0;
+      const weight =
+        narrationWords > 0
+          ? narrationWords
+          : typeof slide.durationSec === 'number' && slide.durationSec > 0
+            ? slide.durationSec
+            : 5;
+      sceneWeights.push(weight);
+    }
+
+    await synthesizeSpeech(cleanScript, audioPath, params.voiceOverride);
+
+    const filename = `${jobId}.mp4`;
+    const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
+    await renderReelVideo({
+      imagePaths,
+      audioPath,
+      subtitlesText: cleanScript,
+      outputPath,
+      tempDir,
+      sceneDurationsSec: sceneWeights,
+    });
+
+    const stored = await uploadMediaToObjectStorage({
+      filePath: outputPath,
+      key: `videos/${filename}`,
+      contentType: 'video/mp4',
+    });
+
+    return {
+      mediaUrl: stored.url,
+      mediaPath: stored.filePath,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 /**

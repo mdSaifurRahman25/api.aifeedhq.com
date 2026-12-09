@@ -56,6 +56,10 @@ export function createApp(): Express {
     ['/api/v1/posts/media/upload', '/api/posts/media/upload'],
     express.json({ limit: '16mb' }),
   );
+  app.post(
+    ['/api/v1/posts/reel/render-preview', '/api/posts/reel/render-preview'],
+    express.json({ limit: '32mb' }),
+  );
   app.use(
     express.json({
       verify: (req, _res, buf) => {

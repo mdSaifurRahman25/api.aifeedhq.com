@@ -22,12 +22,17 @@ import {
   GeneratedContentOutput,
   generateContentForPost,
   generateImageDraftAsset,
+  generateReelSlideImageAsset,
+  renderReelPreviewAsset,
   saveUploadedStudioMedia,
 } from '../content/content.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import {
   generatePostPlan,
+  generateReelSlidePlanFromVoice,
+  generateReelVoiceScript,
   generateTopicSuggestionsFromBrain,
+  ReelSlideScriptItem,
   SuggestedTopicItem,
 } from '../content/textGenerator.service.js';
 import { resolveWorkspaceVoiceOverride } from '../content/tts.service.js';
@@ -243,6 +248,7 @@ export interface PostDraftPreview {
   topic: string;
   caption: string;
   headline: string;
+  voiceoverScript?: string;
   aspectRatio?: ImageAspectRatio;
   imageDataUrl?: string;
   imagePrompt?: string;
@@ -307,6 +313,21 @@ export async function generateInAppPostPreview(params: {
     };
   }
 
+  if (params.postType === 'Reel') {
+    const reelDraft = await generateReelVoiceScript({
+      brainContent: brain.content,
+      topic: cleanTopic,
+      instructions: params.instructions,
+    });
+    return {
+      postType: 'Reel',
+      topic: cleanTopic,
+      caption: reelDraft.caption,
+      headline: cleanTopic,
+      voiceoverScript: reelDraft.voiceoverScript,
+    };
+  }
+
   const plan = await generatePostPlan({
     brainContent: brain.content,
     postType: params.postType,
@@ -321,6 +342,82 @@ export async function generateInAppPostPreview(params: {
     caption: plan.caption,
     headline: plan.headline || '',
   };
+}
+
+export async function generateReelSlideScriptsInApp(params: {
+  tenantId: string;
+  workspaceId: string;
+  topic: string;
+  voiceoverScript: string;
+  slideCount?: number;
+  instructions?: string;
+}): Promise<ReelSlideScriptItem[]> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  if (!params.topic.trim() || !params.voiceoverScript.trim()) {
+    throw new AppError('topic and voiceoverScript are required', 400, 'VALIDATION_ERROR');
+  }
+  const workspace = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  const brain = await resolveWorkspaceBrainContent(workspace, { tenantId: params.tenantId });
+  return generateReelSlidePlanFromVoice({
+    brainContent: brain.content,
+    topic: params.topic,
+    voiceoverScript: params.voiceoverScript,
+    slideCount: params.slideCount,
+    instructions: params.instructions,
+  });
+}
+
+export async function generateReelSlideImageInApp(params: {
+  tenantId: string;
+  workspaceId: string;
+  visualPrompt: string;
+}): Promise<{ imageDataUrl: string }> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  const workspace = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  }).select('_id');
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  return generateReelSlideImageAsset({
+    visualPrompt: params.visualPrompt,
+    aspectRatio: '9:16',
+  });
+}
+
+export async function renderReelStudioVideoInApp(params: {
+  tenantId: string;
+  workspaceId: string;
+  voiceoverScript: string;
+  slides: Array<{ imageDataUrl: string; narration?: string; durationSec?: number }>;
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  const workspace = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
+  return renderReelPreviewAsset({
+    voiceoverScript: params.voiceoverScript,
+    voiceOverride,
+    slides: params.slides,
+  });
 }
 
 export async function uploadStudioMediaAsset(params: {

@@ -564,6 +564,150 @@ export async function generateAiBrainDraft(input: AiBrainDraftInput): Promise<{
   };
 }
 
+export interface ReelVoiceScriptDraft {
+  caption: string;
+  voiceoverScript: string;
+}
+
+export interface ReelSlideScriptItem {
+  narration: string;
+  visualPrompt: string;
+  durationSec: number;
+}
+
+/**
+ * Step 1 of Reel Studio: generates the spoken voiceover narration script and social caption
+ * from the topic and Client Workspace AI Brain.
+ */
+export async function generateReelVoiceScript(params: {
+  brainContent: string;
+  topic: string;
+  instructions?: string;
+}): Promise<ReelVoiceScriptDraft> {
+  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const userPrompt = [
+    'Task: Write Step 1 of a short vertical Reel video (30-45 seconds spoken): the spoken voiceover script and social post caption.',
+    `Post_Topic: ${params.topic.trim()}`,
+    params.instructions?.trim()
+      ? `Additional User Instructions: ${params.instructions.trim()}`
+      : '',
+    '- VOICEOVER RULES: Write `voiceoverScript` in natural spoken language matching the Client Workspace AI Brain (smooth conversational rhythm, crisp short sentences, strictly NO hashtags, NO emojis, NO bullet stars, and NO markdown formatting).',
+    '- CAPTION RULES: Write clean plain-text `caption` (with 4-6 relevant hashtags at bottom, NO markdown **asterisks**).',
+    '',
+    'Return valid JSON only:',
+    '{"caption": "...", "voiceoverScript": "..."}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { content } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  let parsed: { caption?: string; voiceoverScript?: string };
+  try {
+    parsed = parseJsonObject<{ caption?: string; voiceoverScript?: string }>(content);
+  } catch {
+    const recovered = recoverPostPlanFromRaw(content, 'Reel', params.topic);
+    parsed = {
+      caption: recovered.caption,
+      voiceoverScript: recovered.voiceoverScript || recovered.caption,
+    };
+  }
+
+  const caption = sanitizeSocialPlainText(parsed.caption || params.topic);
+  const voiceoverScript = sanitizeSocialPlainText(
+    parsed.voiceoverScript || parsed.caption || params.topic,
+  )
+    .replace(/#[^\s#]+/g, '')
+    .replace(/\s+\n/g, '\n')
+    .trim();
+
+  return { caption, voiceoverScript };
+}
+
+/**
+ * Step 2 of Reel Studio: breaks the finalized voiceover script into ordered visual slides
+ * so every generated image directly matches the spoken narration segment.
+ */
+export async function generateReelSlidePlanFromVoice(params: {
+  brainContent: string;
+  topic: string;
+  voiceoverScript: string;
+  slideCount?: number;
+  instructions?: string;
+}): Promise<ReelSlideScriptItem[]> {
+  const baseBrain = buildSystemPrompt(params.brainContent);
+  const rawGlobalImageBrain = await getActiveGlobalImageBrain();
+  const globalImageBrain = rawGlobalImageBrain
+    ? selectRotatedGlobalImageBrainSlice(rawGlobalImageBrain, 'Reel')
+    : '';
+
+  const systemPrompt = [
+    baseBrain,
+    '',
+    '---',
+    'REEL VISUAL STORYBOARD RULES:',
+    '- STRICT PRIORITY RULE: Client Workspace AI Brain always takes priority.',
+    '- VOICE-SYNCED SLIDES: Split the exact `Voiceover_Script` sequentially into ordered slides so every slide visual directly illustrates the exact spoken lines during that slide.',
+    '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain.',
+    '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER output pigs, hogs, piglets, or piggy-bank icons. For savings or education funds, use clear glass coin jars, gold coins, safe boxes, graduation caps, or banking visuals.',
+    '- ENGLISH VISUAL PROMPT ONLY: Write each `visualPrompt` purely in concise descriptive English for a vertical 9:16 image (strictly no text, no letters, no numbers, no watermarks inside the artwork).',
+    ...(globalImageBrain ? [globalImageBrain] : []),
+  ].join('\n');
+
+  const count = Math.min(8, Math.max(2, Math.round(params.slideCount || 4)));
+  const userPrompt = [
+    `Post_Topic: ${params.topic.trim()}`,
+    `Target Slide Count: ${count}`,
+    params.instructions?.trim()
+      ? `Additional Visual Instructions: ${params.instructions.trim()}`
+      : '',
+    `Voiceover_Script:\n${params.voiceoverScript.trim()}`,
+    '',
+    'Return ONLY valid JSON with this exact shape:',
+    '{"scenes": [{"narration": "...", "visualPrompt": "...", "durationSec": 6}]}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { content } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  const parsed = parseJsonObject<{
+    scenes?: Array<{ narration?: string; visualPrompt?: string; durationSec?: number }>;
+  }>(content);
+
+  const validScenes = (parsed.scenes || [])
+    .map((s) => ({
+      narration: sanitizeSocialPlainText(typeof s.narration === 'string' ? s.narration : ''),
+      visualPrompt:
+        typeof s.visualPrompt === 'string' && s.visualPrompt.trim()
+          ? s.visualPrompt.trim()
+          : buildSafeVisualFallbackPrompt(params.topic),
+      durationSec:
+        typeof s.durationSec === 'number' && Number.isFinite(s.durationSec)
+          ? Math.min(20, Math.max(3, Math.round(s.durationSec)))
+          : 6,
+    }))
+    .filter((s) => Boolean(s.visualPrompt));
+
+  if (validScenes.length === 0) {
+    return [
+      {
+        narration: sanitizeSocialPlainText(params.voiceoverScript),
+        visualPrompt: buildSafeVisualFallbackPrompt(params.topic),
+        durationSec: 8,
+      },
+    ];
+  }
+
+  return validScenes.slice(0, 8);
+}
+
 export interface SuggestedTopicItem {
   postType: PostType;
   topic: string;

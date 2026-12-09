@@ -265,6 +265,7 @@ export async function renderReelVideo(params: {
   subtitlesText: string;
   outputPath: string;
   tempDir: string;
+  sceneDurationsSec?: number[];
 }): Promise<string> {
   if (params.imagePaths.length === 0) {
     throw new Error('At least one image is required to render a Reel');
@@ -272,9 +273,19 @@ export async function renderReelVideo(params: {
 
   const durationSec = await getAudioDurationSec(params.audioPath);
   const perImageSec = Math.max(2, durationSec / params.imagePaths.length);
-  const scenes = params.imagePaths.map((imagePath) => ({
+  const rawWeights =
+    Array.isArray(params.sceneDurationsSec) &&
+    params.sceneDurationsSec.length === params.imagePaths.length
+      ? params.sceneDurationsSec.map((d) => (typeof d === 'number' && d > 0 ? d : 1))
+      : null;
+  const totalWeight = rawWeights ? rawWeights.reduce((acc, w) => acc + w, 0) : 0;
+
+  const scenes = params.imagePaths.map((imagePath, idx) => ({
     imagePath,
-    durationSec: perImageSec,
+    durationSec:
+      rawWeights && totalWeight > 0
+        ? Math.max(1.5, (durationSec * rawWeights[idx]) / totalWeight)
+        : perImageSec,
   }));
 
   const concatPath = path.join(params.tempDir, 'reel-concat.txt');
