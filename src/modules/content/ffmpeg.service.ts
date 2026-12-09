@@ -662,26 +662,29 @@ export async function extractSpeechSpeakingBuckets(
 }
 
 /**
- * Crops any portrait (with or without background) into a crisp anti-aliased RGBA circle
- * with subtle dark backdrop fill and glowing ring border so it stands out cleanly on mobile reels.
+ * Crops any portrait into a crisp full-head square card (subtle 22px rounded corners + subtle ring border)
+ * so hair/head at top corners is never cut off while remaining clean on mobile dark aurora stages.
  */
-async function renderCircularPortraitPng(params: {
+async function renderSquarePortraitPng(params: {
   inputPath: string;
   outputPath: string;
   size: number;
 }): Promise<string> {
   const s = Math.max(240, Math.round(params.size));
   const cx = (s / 2).toFixed(1);
-  const rOuter = (s / 2 - 2).toFixed(1);
-  const rFeatherStart = (s / 2 - 4).toFixed(1);
-  const rRingInner = (s / 2 - 9).toFixed(1);
-  const distExpr = `sqrt((X-${cx})*(X-${cx})+(Y-${cx})*(Y-${cx}))`;
+  const rad = 22;
+  const half = s / 2 - 2;
+  const box = (half - rad).toFixed(1);
+  const rOuter = rad.toFixed(1);
+  const rFeatherStart = (rad - 2).toFixed(1);
+  const rRingInner = (rad - 7).toFixed(1);
+  const sdExpr = `sqrt(pow(max(0,abs(X-${cx})-${box}),2)+pow(max(0,abs(Y-${cx})-${box}),2))`;
 
   const filterGraph = [
     `color=c=#0F172A:s=${s}x${s}:d=0.04,format=rgba[cbg]`,
-    `[0:v]scale=${s}:${s}:force_original_aspect_ratio=increase,crop=${s}:${s},format=rgba[cfg]`,
+    `[0:v]scale=${s}:${s}:force_original_aspect_ratio=increase,crop=${s}:${s}:(in_w-out_w)/2:(in_h-out_h)*0.20,format=rgba[cfg]`,
     `[cbg][cfg]overlay=0:0[comp]`,
-    `[comp]geq=r='if(gt(${distExpr},${rRingInner}),min(255,r(X,Y)*0.22+218),r(X,Y))':g='if(gt(${distExpr},${rRingInner}),min(255,g(X,Y)*0.22+226),g(X,Y))':b='if(gt(${distExpr},${rRingInner}),255,b(X,Y))':a='if(gt(${distExpr},${rOuter}),0,if(gt(${distExpr},${rFeatherStart}),255*min(1,max(0,(${rOuter}-${distExpr})/2.0)),255))'[out]`,
+    `[comp]geq=r='if(gt(${sdExpr},${rRingInner}),min(255,r(X,Y)*0.22+218),r(X,Y))':g='if(gt(${sdExpr},${rRingInner}),min(255,g(X,Y)*0.22+226),g(X,Y))':b='if(gt(${sdExpr},${rRingInner}),255,b(X,Y))':a='if(gt(${sdExpr},${rOuter}),0,if(gt(${sdExpr},${rFeatherStart}),255*min(1,max(0,(${rOuter}-${sdExpr})/2.0)),255))'[out]`,
   ].join(';');
 
   await runFfmpeg([
@@ -1218,9 +1221,9 @@ export async function renderMotionGraphicsReel(params: {
       if (cached) return cached;
       const outFile = path.join(
         params.tempDir,
-        `circle-${circleCache.size}-${circleSize}.png`,
+        `square-${circleCache.size}-${circleSize}.png`,
       );
-      const task = renderCircularPortraitPng({
+      const task = renderSquarePortraitPng({
         inputPath: srcPath,
         outputPath: outFile,
         size: circleSize,
