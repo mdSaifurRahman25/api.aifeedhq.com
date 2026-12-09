@@ -671,32 +671,46 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       assert.ok(reelStat.size > 5000);
 
       const motionMp4 = path.join(tmpDir, 'test-motion-reel.mp4');
+      const speechPulseAudio = path.join(tmpDir, 'pulse.mp3');
+      await promisify(execFile)(resolveFfmpegBinary(), [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        "aevalsrc=0.4*sin(2*PI*280*t)*lt(mod(t\\,0.35)\\,0.22):s=24000:d=4.0",
+        '-q:a',
+        '9',
+        '-acodec',
+        'libmp3lame',
+        speechPulseAudio,
+      ]);
       await renderMotionGraphicsReel({
         scenes: [
           {
             badge: 'ধাপ ০১',
-            metricValue: '50%',
             headline: 'আয়ের ৫০% রাখুন প্রয়োজনে',
             subtext: 'মাসিক বাজেটের প্রথম স্বর্ণসূত্র',
             narration: 'প্রথমত আপনার আয়ের পঞ্চাশ শতাংশ রাখুন।',
-            durationSec: 2,
-            imagePath: samplePng,
-            imageLayout: 'spotlight',
+            durationSec: 5,
+            imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01.png'),
+            talkImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01-talk.png'),
+            imageLayout: 'mascot',
           },
           {
             badge: 'ধাপ ০২',
-            metricValue: '20%',
             headline: 'ভবিষ্যতের জন্য সঞ্চয় গড়ুন',
             subtext: 'জরুরি ফান্ড আপনাকে সুরক্ষিত রাখবে',
             narration: 'দ্বিতীয়ত প্রতি মাসে বিশ শতাংশ সঞ্চয় করুন।',
-            durationSec: 2,
-            imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'guide-celebrating.png'),
+            durationSec: 5,
+            imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-05.png'),
+            talkImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-05-talk.png'),
             imageLayout: 'mascot',
           },
         ],
-        audioPath: silentAudio,
+        audioPath: speechPulseAudio,
         sceneDurationsSec: [2, 2],
         fixedCardDurationSec: 5,
+        stageMode: 'character',
         outputPath: motionMp4,
         tempDir: tmpDir,
         backdropTheme: 'indigo_aurora',

@@ -30,6 +30,7 @@ import {
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
   ReelMotionEffect,
+  ReelMotionStageMode,
   ReelMusicPreset,
   ReelSlideRenderSpec,
   ReelSubtitleOptions,
@@ -746,6 +747,14 @@ const BUILT_IN_MOTION_CHARACTER_IDS = new Set([
   'taka-buddy',
 ]);
 
+function isBuiltInCharacterId(id?: string): id is string {
+  if (!id) return false;
+  return (
+    BUILT_IN_MOTION_CHARACTER_IDS.has(id) ||
+    /^human-(0[1-9]|[1-4][0-9]|50)$/.test(id)
+  );
+}
+
 /**
  * Renders an animated Motion Graphics Reel MP4 (kinetic cards, glowing aurora backdrop, progress bars)
  * synchronized to per-scene TTS audio with zero Runware image costs.
@@ -755,6 +764,7 @@ export async function renderMotionGraphicsReelAsset(params: {
   voiceOverride?: TtsOverrideConfig;
   voiceSpeed?: number;
   fixedCardDurationSec?: number;
+  stageMode?: ReelMotionStageMode;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
@@ -829,7 +839,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       Promise.all(
         params.scenes.map(async (sc, idx) => {
           if (sc.imagePath || sc.imageUrl || sc.imageDataUrl) {
-            return resolveManagedOrRemoteAsset({
+            const p = await resolveManagedOrRemoteAsset({
               localOrStoredPath: sc.imagePath,
               url: sc.imageUrl,
               imageDataUrl: sc.imageDataUrl,
@@ -837,32 +847,37 @@ export async function renderMotionGraphicsReelAsset(params: {
               prefix: `motion-img-${idx}`,
               tempDir,
             });
+            return { imagePath: p || undefined, talkImagePath: undefined };
           }
-          if (
-            sc.presetCharacterId &&
-            BUILT_IN_MOTION_CHARACTER_IDS.has(sc.presetCharacterId)
-          ) {
-            const charPath = path.resolve(
-              process.cwd(),
-              'assets',
-              'characters',
-              `${sc.presetCharacterId}.png`,
-            );
+          if (isBuiltInCharacterId(sc.presetCharacterId)) {
+            const charDir = path.resolve(process.cwd(), 'assets', 'characters');
+            const charPath = path.join(charDir, `${sc.presetCharacterId}.png`);
+            const talkPath = path.join(charDir, `${sc.presetCharacterId}-talk.png`);
+            let resolvedBase: string | undefined;
+            let resolvedTalk: string | undefined;
             try {
               await fs.access(charPath);
-              return charPath;
+              resolvedBase = charPath;
             } catch {
-              return null;
+              resolvedBase = undefined;
             }
+            try {
+              await fs.access(talkPath);
+              resolvedTalk = talkPath;
+            } catch {
+              resolvedTalk = undefined;
+            }
+            return { imagePath: resolvedBase, talkImagePath: resolvedTalk };
           }
-          return null;
+          return { imagePath: undefined, talkImagePath: undefined };
         }),
       ),
     ]);
 
     const resolvedScenes = params.scenes.map((sc, idx) => ({
       ...sc,
-      imagePath: resolvedSceneImages[idx] || undefined,
+      imagePath: resolvedSceneImages[idx]?.imagePath,
+      talkImagePath: resolvedSceneImages[idx]?.talkImagePath,
       imageLayout:
         sc.imageLayout ||
         (sc.presetCharacterId && !sc.imagePath && !sc.imageUrl && !sc.imageDataUrl
@@ -877,6 +892,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       audioPath,
       sceneDurationsSec: audioTimeline.sceneDurationsSec,
       fixedCardDurationSec,
+      stageMode: params.stageMode || 'character',
       outputPath,
       tempDir,
       backdropTheme: params.backdropTheme || 'indigo_aurora',

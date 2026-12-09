@@ -26,6 +26,7 @@ import {
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
   ReelMotionEffect,
+  ReelMotionStageMode,
   ReelMusicPreset,
   ReelSubtitleOptions,
   ReelTransitionType,
@@ -442,6 +443,7 @@ export async function renderMotionReelPreviewHandler(
       voiceoverScript?: string;
       voiceSpeed?: number;
       fixedCardDurationSec?: number;
+      stageMode?: ReelMotionStageMode;
       backdropTheme?: ReelMotionBackdropTheme;
       subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
       hookOverlay?: ReelHookOverlayOptions;
@@ -476,6 +478,7 @@ export async function renderMotionReelPreviewHandler(
       voiceoverScript: body.voiceoverScript,
       voiceSpeed: body.voiceSpeed,
       fixedCardDurationSec: body.fixedCardDurationSec,
+      stageMode: body.stageMode,
       backdropTheme: body.backdropTheme,
       subtitleOptions: body.subtitleOptions,
       hookOverlay: body.hookOverlay,

@@ -4,6 +4,7 @@ import { existsSync, readdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import zlib from 'node:zlib';
 import { getActiveOverlayFonts } from '../admin/platformSettings.service.js';
 
 const execFileAsync = promisify(execFile);
@@ -210,6 +211,7 @@ export type ReelMotionBackdropTheme =
   | 'crimson_bold';
 
 export type ReelMotionImageLayout = 'spotlight' | 'mascot';
+export type ReelMotionStageMode = 'character' | 'cards';
 
 export interface MotionGraphicRenderScene {
   badge?: string;
@@ -219,6 +221,7 @@ export interface MotionGraphicRenderScene {
   narration: string;
   durationSec: number;
   imagePath?: string;
+  talkImagePath?: string;
   imageUrl?: string;
   imageDataUrl?: string;
   presetCharacterId?: string;
@@ -535,6 +538,178 @@ const MOTION_BACKDROP_PALETTES: Record<ReelMotionBackdropTheme, BackdropPalette>
   },
 };
 
+function writePngChunk(type: string, data: Buffer): Buffer {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBuf, data]);
+  let crc = 0xffffffff;
+  for (let i = 0; i < crcInput.length; i += 1) {
+    crc ^= crcInput[i];
+    for (let k = 0; k < 8; k += 1) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+async function writeTransparentRgbaPng(
+  filePath: string,
+  width: number,
+  height: number,
+): Promise<void> {
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 6; // RGBA
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const rowLen = 1 + width * 4;
+  const raw = Buffer.alloc(rowLen * height, 0);
+  const idatData = zlib.deflateSync(raw, { level: 1 });
+  const pngBuf = Buffer.concat([
+    sig,
+    writePngChunk('IHDR', ihdr),
+    writePngChunk('IDAT', idatData),
+    writePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  await fs.writeFile(filePath, pngBuf);
+}
+
+/**
+ * Extracts coarse 75ms speech loudness buckets from an MP3 file using FFmpeg PCM pipe
+ * so 2D characters open/close their mouths dynamically in sync with real spoken syllables.
+ */
+async function extractSpeechSpeakingBuckets(
+  audioPath: string,
+  bucketSec = 0.075,
+): Promise<boolean[]> {
+  try {
+    const sampleRate = 200;
+    const { stdout } = await execFileAsync(
+      resolveFfmpegBinary(),
+      ['-v', 'error', '-i', audioPath, '-vn', '-f', 's16le', '-ac', '1', '-ar', String(sampleRate), 'pipe:1'],
+      { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024, timeout: 15_000 },
+    );
+    const totalSamples = Math.floor(stdout.length / 2);
+    if (totalSamples <= 0) return [];
+
+    const samplesPerBucket = Math.max(4, Math.round(sampleRate * bucketSec));
+    const peaks: number[] = [];
+    let globalMax = 0;
+    for (let offset = 0; offset < totalSamples; offset += samplesPerBucket) {
+      const end = Math.min(totalSamples, offset + samplesPerBucket);
+      let sumAbs = 0;
+      for (let i = offset; i < end; i += 1) {
+        const val = Math.abs(stdout.readInt16LE(i * 2)) / 32768;
+        sumAbs += val;
+      }
+      const meanAmp = sumAbs / Math.max(1, end - offset);
+      peaks.push(meanAmp);
+      if (meanAmp > globalMax) globalMax = meanAmp;
+    }
+
+    if (globalMax < 0.008) {
+      return peaks.map(() => false);
+    }
+
+    const threshold = Math.max(0.015, globalMax * 0.14);
+    let openStreak = 0;
+    return peaks.map((amp) => {
+      if (amp <= threshold) {
+        openStreak = 0;
+        return false;
+      }
+      // Cycle naturally on continuous speech (~150ms open / ~75ms closed syllable beat)
+      openStreak += 1;
+      return openStreak % 3 !== 0;
+    });
+  } catch {
+    return [];
+  }
+}
+
+async function buildVoiceSyncedCharacterConcatFile(params: {
+  timelineScenes: Array<{
+    startSec: number;
+    endSec: number;
+    imagePath?: string;
+    talkImagePath?: string;
+  }>;
+  audioPath: string;
+  totalAudioDur: number;
+  totalVideoDur: number;
+  tempDir: string;
+}): Promise<{ concatPath: string } | null> {
+  const hasAnyTalking = params.timelineScenes.some(
+    (s) => Boolean(s.imagePath && s.talkImagePath && existsSync(s.talkImagePath)),
+  );
+  if (!hasAnyTalking) return null;
+
+  const bucketSec = 0.075;
+  const speechBuckets = await extractSpeechSpeakingBuckets(params.audioPath, bucketSec);
+  const blankPng = path.join(params.tempDir, 'char-blank-520x620.png');
+  await writeTransparentRgbaPng(blankPng, 520, 620);
+
+  const entries: Array<{ file: string; duration: number }> = [];
+  const pushEntry = (file: string, duration: number) => {
+    if (duration <= 0.01) return;
+    const prev = entries[entries.length - 1];
+    if (prev && prev.file === file) {
+      prev.duration += duration;
+    } else {
+      entries.push({ file, duration });
+    }
+  };
+
+  for (const sc of params.timelineScenes) {
+    const canTalk = Boolean(
+      sc.imagePath &&
+        sc.talkImagePath &&
+        existsSync(sc.imagePath) &&
+        existsSync(sc.talkImagePath),
+    );
+    if (!canTalk || !sc.imagePath || !sc.talkImagePath) {
+      pushEntry(blankPng, Math.max(0.05, sc.endSec - sc.startSec));
+      continue;
+    }
+
+    let t = sc.startSec;
+    while (t < sc.endSec - 0.005) {
+      const step = Math.min(bucketSec, sc.endSec - t);
+      const bucketIdx = Math.floor(t / bucketSec);
+      const isMouthOpen =
+        t < params.totalAudioDur - 0.04 &&
+        (speechBuckets.length > 0
+          ? Boolean(speechBuckets[bucketIdx])
+          : Math.floor(t / 0.14) % 3 !== 0);
+      pushEntry(isMouthOpen ? sc.talkImagePath : sc.imagePath, step);
+      t += step;
+    }
+  }
+
+  if (entries.length === 0) return null;
+
+  const lines = ['ffconcat version 1.0'];
+  for (const e of entries) {
+    const safePath = e.file.replace(/\\/g, '/').replace(/'/g, "'\\''");
+    lines.push(`file '${safePath}'`);
+    lines.push(`duration ${e.duration.toFixed(3)}`);
+  }
+  const lastSafe = entries[entries.length - 1].file.replace(/\\/g, '/').replace(/'/g, "'\\''");
+  lines.push(`file '${lastSafe}'`);
+
+  const concatPath = path.join(params.tempDir, 'char-lip-sync.txt');
+  await fs.writeFile(concatPath, `${lines.join('\n')}\n`, 'utf8');
+  return { concatPath };
+}
+
 /**
  * Generates an ASS animation script containing floating glass cards, kinetic headline reveals,
  * pop-in stat counters, animated clip progress bars, and synced voiceover subtitles.
@@ -554,6 +729,7 @@ export function buildMotionGraphicsAssContent(params: {
   totalDurationSec: number;
   bengaliFont: string;
   latinFont: string;
+  stageMode?: ReelMotionStageMode;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: ReelSubtitleOptions;
   hookOverlay?: ReelHookOverlayOptions;
@@ -561,6 +737,7 @@ export function buildMotionGraphicsAssContent(params: {
   const theme =
     MOTION_BACKDROP_PALETTES[params.backdropTheme || 'indigo_aurora'] ||
     MOTION_BACKDROP_PALETTES.indigo_aurora;
+  const stageMode: ReelMotionStageMode = params.stageMode || 'character';
   const dialogues: string[] = [];
   const n = params.scenes.length;
 
@@ -574,7 +751,7 @@ export function buildMotionGraphicsAssContent(params: {
     `Dialogue: 1,0:00:00.00,${endTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(0,1836,4,1850)\\t(0,${totalMs},\\clip(0,1836,1080,1850))\\p1}m 0 1838 l 1080 1838 l 1080 1848 l 0 1848{\\p0}`,
   );
 
-  // 2. Per-scene animated cards & kinetic elements
+  // 2. Per-scene animated progress dots & optional card text (hidden in Clean Character Stage mode)
   for (let i = 0; i < n; i += 1) {
     const sc = params.scenes[i];
     const startTs = formatAssTimestamp(sc.startSec);
@@ -582,11 +759,9 @@ export function buildMotionGraphicsAssContent(params: {
     const sceneMs = Math.max(600, Math.round((sc.endSec - sc.startSec) * 1000));
     const fillEndMs = Math.min(sceneMs - 150, 750);
     const hasSpotlight = Boolean(sc.hasImage) && sc.imageLayout !== 'mascot';
-    const cardTop = hasSpotlight ? 290 : 470;
-    const cardBottom = hasSpotlight ? 1310 : 1230;
-    const barRowY = hasSpotlight ? 220 : 230;
+    const barRowY = stageMode === 'character' ? 120 : hasSpotlight ? 220 : 230;
 
-    // Top step progress dots/pills
+    // Top step progress pills
     const barW = Math.floor(880 / Math.max(1, n)) - 12;
     for (let s = 0; s < n; s += 1) {
       const bx1 = 100 + s * (barW + 12);
@@ -597,6 +772,14 @@ export function buildMotionGraphicsAssContent(params: {
         `Dialogue: 1,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${barColor}\\alpha${barAlpha}\\p1}m ${bx1} ${barRowY} l ${bx2} ${barRowY} l ${bx2} ${barRowY + 8} l ${bx1} ${barRowY + 8}{\\p0}`,
       );
     }
+
+    if (stageMode === 'character') {
+      // Clean Character Stage: NO brown card box, NO yellow badge, NO headline/subtext text clutter!
+      continue;
+    }
+
+    const cardTop = hasSpotlight ? 290 : 470;
+    const cardBottom = hasSpotlight ? 1310 : 1230;
 
     // Floating translucent motion card rising into place
     dialogues.push(
@@ -685,7 +868,14 @@ export function buildMotionGraphicsAssContent(params: {
     }
   }
 
-  // 3. Spoken Captions synced to exact per-scene boundaries + optional Top Hook
+  // 3. Spoken Captions synced accurately to audio timestamps + optional Top Hook
+  const syncedSegments =
+    params.subtitleOptions?.segments && params.subtitleOptions.segments.length > 0
+      ? params.subtitleOptions.segments
+      : params.scenes
+          .filter((s) => s.narration.trim() && s.endSec > s.startSec)
+          .map((s) => ({ text: s.narration, startSec: s.startSec, endSec: s.endSec }));
+
   const captionAss = buildReelAssContent({
     scriptText: params.scenes.map((s) => s.narration).join(' '),
     durationSec: params.totalDurationSec,
@@ -693,9 +883,7 @@ export function buildMotionGraphicsAssContent(params: {
     latinFont: params.latinFont,
     subtitleOptions: {
       ...params.subtitleOptions,
-      segments: params.scenes
-        .filter((s) => s.narration.trim() && s.endSec > s.startSec)
-        .map((s) => ({ text: s.narration, startSec: s.startSec, endSec: s.endSec })),
+      segments: syncedSegments,
     },
     hookOverlay: params.hookOverlay,
   });
@@ -751,6 +939,7 @@ export async function renderMotionGraphicsReel(params: {
   audioPath: string;
   sceneDurationsSec: number[];
   fixedCardDurationSec?: number;
+  stageMode?: ReelMotionStageMode;
   outputPath: string;
   tempDir: string;
   backdropTheme?: ReelMotionBackdropTheme;
@@ -765,6 +954,7 @@ export async function renderMotionGraphicsReel(params: {
     throw new Error('At least one motion scene is required to render Motion Graphics Reel');
   }
 
+  const stageMode: ReelMotionStageMode = params.stageMode || 'character';
   const totalAudioDur = await getAudioDurationSec(params.audioPath);
   const fixedSec =
     typeof params.fixedCardDurationSec === 'number' &&
@@ -839,6 +1029,7 @@ export async function renderMotionGraphicsReel(params: {
     totalDurationSec: totalVideoDur,
     bengaliFont: overlayFonts.bengaliFont,
     latinFont: overlayFonts.englishFont,
+    stageMode,
     backdropTheme: params.backdropTheme,
     subtitleOptions: params.subtitleOptions,
     hookOverlay: params.hookOverlay,
@@ -847,13 +1038,21 @@ export async function renderMotionGraphicsReel(params: {
   const assPath = path.join(params.tempDir, 'motion-graphics.ass');
   await fs.writeFile(assPath, assContent, 'utf8');
 
+  const lipSyncConcat = await buildVoiceSyncedCharacterConcatFile({
+    timelineScenes,
+    audioPath: params.audioPath,
+    totalAudioDur,
+    totalVideoDur,
+    tempDir: params.tempDir,
+  });
+
   const theme =
     MOTION_BACKDROP_PALETTES[params.backdropTheme || 'indigo_aurora'] ||
     MOTION_BACKDROP_PALETTES.indigo_aurora;
   const fps = 30;
   const durStr = totalVideoDur.toFixed(2);
 
-  // Inputs: [0]=grid base canvas, [1]=aurora orb 1, [2]=aurora orb 2, [3]=voice audio, +optional watermark/music + card images
+  // Inputs: [0]=grid base canvas, [1]=aurora orb 1, [2]=aurora orb 2, [3]=voice audio, +optional watermark/music + lip-sync concat + custom card images
   const inputArgs: string[] = [
     '-f',
     'lavfi',
@@ -864,29 +1063,32 @@ export async function renderMotionGraphicsReel(params: {
     '-f',
     'lavfi',
     '-i',
-    `color=c=#000000@0.0:s=700x700:r=${fps}:d=0.05`,
+    `color=c=${theme.glow1Hex}:s=640x640:r=${fps}:d=0.05`,
     '-f',
     'lavfi',
     '-i',
-    `color=c=${theme.glow1Hex}@0.42:s=360x360:r=${fps}:d=0.05`,
-    '-f',
-    'lavfi',
-    '-i',
-    `color=c=${theme.glow2Hex}@0.36:s=340x340:r=${fps}:d=0.05`,
+    `color=c=${theme.glow2Hex}:s=640x640:r=${fps}:d=0.05`,
     '-i',
     params.audioPath,
   ];
-  const audioInputIdx = 4;
+  const audioInputIdx = 3;
   const { watermarkInputIdx, musicInputIdx, hasMusic, customMusicPath, nextInputIdx } =
     appendAudioInputsForRender({
       inputArgs,
-      nextInputIdx: 5,
+      nextInputIdx: 4,
       totalAudioDur: totalVideoDur,
       watermark: params.watermark,
       audioMix: params.audioMix,
     });
 
   let imgInputCursor = nextInputIdx;
+  let lipSyncInputIdx = -1;
+  if (lipSyncConcat) {
+    lipSyncInputIdx = imgInputCursor;
+    inputArgs.push('-f', 'concat', '-safe', '0', '-i', lipSyncConcat.concatPath);
+    imgInputCursor += 1;
+  }
+
   const sceneOverlaySpecs: Array<{
     sceneIdx: number;
     inputIdx: number;
@@ -896,7 +1098,10 @@ export async function renderMotionGraphicsReel(params: {
   }> = [];
   for (let i = 0; i < timelineScenes.length; i += 1) {
     const sc = timelineScenes[i];
-    if (sc.hasImage && sc.imagePath) {
+    const handledByLipSync = Boolean(
+      lipSyncConcat && sc.hasImage && sc.talkImagePath && existsSync(sc.talkImagePath),
+    );
+    if (sc.hasImage && sc.imagePath && !handledByLipSync) {
       inputArgs.push('-i', sc.imagePath);
       sceneOverlaySpecs.push({
         sceneIdx: i,
@@ -910,14 +1115,10 @@ export async function renderMotionGraphicsReel(params: {
   }
 
   const filterParts: string[] = [
-    '[1:v]format=rgba[padA]',
-    '[1:v]format=rgba[padB]',
-    '[2:v]format=rgba[c1]',
-    '[3:v]format=rgba[c2]',
-    '[padA][c1]overlay=170:170,gblur=sigma=85,loop=loop=-1:size=1:start=0[orb1]',
-    '[padB][c2]overlay=180:180,gblur=sigma=85,loop=loop=-1:size=1:start=0[orb2]',
-    `[0:v][orb1]overlay=x='170+210*sin(0.55*t)':y='180+190*cos(0.45*t)':shortest=1[bg1]`,
-    `[bg1][orb2]overlay=x='210+200*cos(0.42*t)':y='960+240*sin(0.52*t)':shortest=1[bg2]`,
+    "[1:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='115*exp(-((X-320)*(X-320)+(Y-320)*(Y-320))/(2*105*105))',loop=loop=-1:size=1:start=0[orb1]",
+    "[2:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='98*exp(-((X-320)*(X-320)+(Y-320)*(Y-320))/(2*100*100))',loop=loop=-1:size=1:start=0[orb2]",
+    `[0:v][orb1]overlay=x='100+190*sin(0.55*t)':y='140+170*cos(0.45*t)':shortest=1[bg1]`,
+    `[bg1][orb2]overlay=x='240+180*cos(0.42*t)':y='940+200*sin(0.52*t)':shortest=1[bg2]`,
   ];
 
   let videoOutLabel = 'bg2';
@@ -937,17 +1138,36 @@ export async function renderMotionGraphicsReel(params: {
   filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)}[vass]`);
   videoOutLabel = 'vass';
 
+  if (lipSyncInputIdx >= 0) {
+    const heroW = stageMode === 'character' ? 760 : 320;
+    const heroH = stageMode === 'character' ? 906 : 380;
+    const xExpr = stageMode === 'character' ? '(W-w)/2' : 'W-w-68';
+    const yExpr =
+      stageMode === 'character'
+        ? `(H-h)/2-70+10*sin(2.4*t)`
+        : `1260-h+10*sin(2.6*t)`;
+    filterParts.push(
+      `[${lipSyncInputIdx}:v]format=rgba,scale=${heroW}:${heroH}:force_original_aspect_ratio=decrease,fps=${fps}[charstream]`,
+    );
+    filterParts.push(
+      `[${videoOutLabel}][charstream]overlay=x='${xExpr}':y='${yExpr}':shortest=1[vchar]`,
+    );
+    videoOutLabel = 'vchar';
+  }
+
   for (const ov of sceneOverlaySpecs) {
-    const maxW = ov.layout === 'mascot' ? 320 : 540;
-    const maxH = ov.layout === 'mascot' ? 380 : 300;
+    const isHero = stageMode === 'character';
+    const maxW = isHero ? 740 : ov.layout === 'mascot' ? 320 : 540;
+    const maxH = isHero ? 880 : ov.layout === 'mascot' ? 380 : 300;
     const scLabel = `scimg${ov.sceneIdx}`;
     const nextLabel = `vsc${ov.sceneIdx}`;
     filterParts.push(
       `[${ov.inputIdx}:v]scale=${maxW}:${maxH}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${scLabel}]`,
     );
-    const xExpr = ov.layout === 'mascot' ? 'W-w-68' : '(W-w)/2';
-    const yExpr =
-      ov.layout === 'mascot'
+    const xExpr = isHero ? '(W-w)/2' : ov.layout === 'mascot' ? 'W-w-68' : '(W-w)/2';
+    const yExpr = isHero
+      ? `(H-h)/2-70+9*sin(2.3*t)`
+      : ov.layout === 'mascot'
         ? `1260-h+10*sin(2.6*t)`
         : `565-(h/2)+7*sin(2.2*t)`;
     filterParts.push(

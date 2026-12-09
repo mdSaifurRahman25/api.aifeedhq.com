@@ -35,6 +35,7 @@ import {
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
   ReelMotionEffect,
+  ReelMotionStageMode,
   ReelMusicPreset,
   ReelSubtitleOptions,
   ReelTransitionType,
@@ -546,6 +547,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
   voiceoverScript: string;
   voiceSpeed?: number;
   fixedCardDurationSec?: number;
+  stageMode?: ReelMotionStageMode;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
@@ -583,6 +585,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
     voiceOverride,
     voiceSpeed: params.voiceSpeed,
     fixedCardDurationSec: params.fixedCardDurationSec,
+    stageMode: params.stageMode,
     backdropTheme: params.backdropTheme,
     subtitleOptions: params.subtitleOptions,
     hookOverlay: params.hookOverlay,
