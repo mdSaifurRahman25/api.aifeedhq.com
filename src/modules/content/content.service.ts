@@ -737,6 +737,15 @@ export async function renderReelPreviewAsset(params: {
   }
 }
 
+const BUILT_IN_MOTION_CHARACTER_IDS = new Set([
+  'guide-explaining',
+  'guide-thinking',
+  'guide-alert',
+  'guide-celebrating',
+  'owl-mentor',
+  'taka-buddy',
+]);
+
 /**
  * Renders an animated Motion Graphics Reel MP4 (kinetic cards, glowing aurora backdrop, progress bars)
  * synchronized to per-scene TTS audio with zero Runware image costs.
@@ -818,24 +827,47 @@ export async function renderMotionGraphicsReelAsset(params: {
           })
         : Promise.resolve(null),
       Promise.all(
-        params.scenes.map((sc, idx) =>
-          sc.imagePath || sc.imageUrl || sc.imageDataUrl
-            ? resolveManagedOrRemoteAsset({
-                localOrStoredPath: sc.imagePath,
-                url: sc.imageUrl,
-                imageDataUrl: sc.imageDataUrl,
-                fallbackExt: 'png',
-                prefix: `motion-img-${idx}`,
-                tempDir,
-              })
-            : Promise.resolve(null),
-        ),
+        params.scenes.map(async (sc, idx) => {
+          if (sc.imagePath || sc.imageUrl || sc.imageDataUrl) {
+            return resolveManagedOrRemoteAsset({
+              localOrStoredPath: sc.imagePath,
+              url: sc.imageUrl,
+              imageDataUrl: sc.imageDataUrl,
+              fallbackExt: 'png',
+              prefix: `motion-img-${idx}`,
+              tempDir,
+            });
+          }
+          if (
+            sc.presetCharacterId &&
+            BUILT_IN_MOTION_CHARACTER_IDS.has(sc.presetCharacterId)
+          ) {
+            const charPath = path.resolve(
+              process.cwd(),
+              'assets',
+              'characters',
+              `${sc.presetCharacterId}.png`,
+            );
+            try {
+              await fs.access(charPath);
+              return charPath;
+            } catch {
+              return null;
+            }
+          }
+          return null;
+        }),
       ),
     ]);
 
     const resolvedScenes = params.scenes.map((sc, idx) => ({
       ...sc,
       imagePath: resolvedSceneImages[idx] || undefined,
+      imageLayout:
+        sc.imageLayout ||
+        (sc.presetCharacterId && !sc.imagePath && !sc.imageUrl && !sc.imageDataUrl
+          ? 'mascot'
+          : undefined),
     }));
 
     const filename = `${jobId}.mp4`;

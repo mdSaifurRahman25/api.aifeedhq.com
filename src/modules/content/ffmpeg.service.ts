@@ -221,6 +221,7 @@ export interface MotionGraphicRenderScene {
   imagePath?: string;
   imageUrl?: string;
   imageDataUrl?: string;
+  presetCharacterId?: string;
   imageLayout?: ReelMotionImageLayout;
 }
 
