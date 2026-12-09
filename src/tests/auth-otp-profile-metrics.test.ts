@@ -31,6 +31,7 @@ import {
   getActiveTextModels,
   getActiveTtsConfig,
   invalidateAiPlatformSettingsCache,
+  RANDOM_BENGALI_OVERLAY_FONTS,
 } from '../modules/admin/platformSettings.service.js';
 import { PlatformSettings } from '../modules/admin/platformSettings.model.js';
 import { generatePostPlan } from '../modules/content/textGenerator.service.js';
@@ -907,9 +908,21 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       englishFont: 'Calibri',
     });
 
+    // Explicitly clearing bengaliOverlayFont persists '' and enables random Bengali font selection
+    const clearFontRes = await apiRequest<{
+      ok: boolean;
+      data: { settings: { bengaliOverlayFont: string } };
+    }>('/api/v1/admin/settings/ai', {
+      method: 'PUT',
+      cookie: usCookie,
+      body: { bengaliOverlayFont: '' },
+    });
+    assert.equal(clearFontRes.status, 200, clearFontRes.rawText);
+    assert.equal(clearFontRes.json.data.settings.bengaliOverlayFont, '');
+
     const resetRes = await apiRequest<{
       ok: boolean;
-      data: { settings: { source: string } };
+      data: { settings: { source: string; bengaliOverlayFont: string } };
     }>('/api/v1/admin/settings/ai', {
       method: 'PUT',
       cookie: usCookie,
@@ -917,6 +930,19 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     });
     assert.equal(resetRes.status, 200, resetRes.rawText);
     assert.equal(resetRes.json.data.settings.source, 'defaults');
+    assert.equal(resetRes.json.data.settings.bengaliOverlayFont, '');
+
+    const pickedFonts = new Set<string>();
+    for (let i = 0; i < 20; i += 1) {
+      const sample = await getActiveOverlayFonts();
+      assert.ok(
+        (RANDOM_BENGALI_OVERLAY_FONTS as readonly string[]).includes(sample.bengaliFont),
+        `Unexpected random Bengali font: ${sample.bengaliFont}`,
+      );
+      assert.notEqual(sample.bengaliFont, 'Hind Siliguri');
+      pickedFonts.add(sample.bengaliFont);
+    }
+    assert.ok(pickedFonts.size >= 2, 'Random Bengali font selector should rotate across multiple fonts');
 
     // 8b. Verify Media Storage Retention (24h Published Videos / 7d Published Images / 7d Failed)
     const uploadsVideosDir = path.resolve(process.cwd(), 'uploads', 'videos');

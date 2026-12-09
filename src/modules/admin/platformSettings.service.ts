@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import mongoose from 'mongoose';
 import { AppError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
@@ -291,7 +292,7 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     imageModels: getEnvDefaultImageModels(),
     textModels: getEnvDefaultTextModels(),
     imagePresets: [...IMAGE_PRESET_CATALOG],
-    bengaliOverlayFont: process.env.BENGALI_OVERLAY_FONT?.trim() || 'Hind Siliguri',
+    bengaliOverlayFont: process.env.BENGALI_OVERLAY_FONT?.trim() || '',
     englishOverlayFont: process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
     ttsProvider: 'edge-tts',
     ttsEdgeVoice: resolveDefaultEdgeVoice(),
@@ -361,9 +362,9 @@ export async function getEffectiveAiPlatformSettings(options?: {
           : getEnvDefaultTextModels(),
       imagePresets: [...IMAGE_PRESET_CATALOG],
       bengaliOverlayFont:
-        doc.bengaliOverlayFont?.trim() ||
-        process.env.BENGALI_OVERLAY_FONT?.trim() ||
-        'Hind Siliguri',
+        typeof doc.bengaliOverlayFont === 'string'
+          ? doc.bengaliOverlayFont.trim()
+          : process.env.BENGALI_OVERLAY_FONT?.trim() || '',
       englishOverlayFont:
         typeof doc.englishOverlayFont === 'string'
           ? doc.englishOverlayFont.trim()
@@ -447,12 +448,30 @@ export async function getActiveTextModels(): Promise<ITextModelConfig[]> {
   return active.length > 0 ? active : getEnvDefaultTextModels();
 }
 
+export const RANDOM_BENGALI_OVERLAY_FONTS = [
+  'Noto Sans Bengali',
+  'Mina',
+  'Noto Serif Bengali',
+  'Atma',
+  'Tiro Bangla',
+  'Galada',
+] as const;
+
+export function pickRandomBengaliOverlayFont(): string {
+  const idx = crypto.randomInt(0, RANDOM_BENGALI_OVERLAY_FONTS.length);
+  return RANDOM_BENGALI_OVERLAY_FONTS[idx];
+}
+
 export async function getActiveOverlayFonts(): Promise<{
   bengaliFont: string;
   englishFont: string;
 }> {
   const settings = await getEffectiveAiPlatformSettings();
-  const bengaliFont = settings.bengaliOverlayFont?.trim() || 'Hind Siliguri';
+  const configuredBengali = settings.bengaliOverlayFont?.trim() || '';
+  const bengaliFont =
+    !configuredBengali || /^(auto|random)$/i.test(configuredBengali)
+      ? pickRandomBengaliOverlayFont()
+      : configuredBengali;
   const englishFont =
     settings.englishOverlayFont?.trim() ||
     (process.platform === 'win32' ? 'Calibri' : 'Carlito');
@@ -662,7 +681,7 @@ export async function updateAiPlatformSettings(params: {
 
   const bengaliOverlayFont =
     typeof params.input.bengaliOverlayFont === 'string'
-      ? params.input.bengaliOverlayFont.trim().slice(0, 80) || 'Hind Siliguri'
+      ? params.input.bengaliOverlayFont.trim().slice(0, 80)
       : current.bengaliOverlayFont;
   const englishOverlayFont =
     typeof params.input.englishOverlayFont === 'string'

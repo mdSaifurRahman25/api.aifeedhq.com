@@ -66,7 +66,7 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     key: { type: String, required: true, unique: true, default: 'ai_models' },
     imageModels: { type: [imageModelSchema], default: [] },
     textModels: { type: [textModelSchema], default: [] },
-    bengaliOverlayFont: { type: String, default: 'Hind Siliguri', trim: true },
+    bengaliOverlayFont: { type: String, default: '', trim: true },
     englishOverlayFont: { type: String, default: '', trim: true },
     ttsProvider: {
       type: String,
