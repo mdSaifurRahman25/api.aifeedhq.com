@@ -1264,14 +1264,14 @@ export async function renderMotionGraphicsReel(params: {
   const fps = 30;
   const durStr = totalVideoDur.toFixed(2);
 
-  // Inputs: [0]=grid base canvas, [1]=aurora orb 1, [2]=aurora orb 2, [3]=voice audio, +optional watermark/music + lip-sync concat + custom card images
+  // Inputs: [0]=grid base canvas, [1]=aurora glow1, [2]=aurora glow2, [3]=sparkle bokeh, [4]=voice audio, +optional watermark/music + lip-sync concat + custom card images
   const inputArgs: string[] = [
     '-f',
     'lavfi',
     '-t',
     durStr,
     '-i',
-    `color=c=${theme.bgHex}:s=1080x1920:r=${fps},drawgrid=w=96:h=96:t=1:c=#FFFFFF@0.045`,
+    `color=c=${theme.bgHex}:s=1080x1920:r=${fps},drawgrid=w=96:h=96:t=1:c=#FFFFFF@0.055`,
     '-f',
     'lavfi',
     '-i',
@@ -1279,15 +1279,19 @@ export async function renderMotionGraphicsReel(params: {
     '-f',
     'lavfi',
     '-i',
-    `color=c=${theme.glow2Hex}:s=640x640:r=${fps}:d=0.05`,
+    `color=c=${theme.glow2Hex}:s=480x480:r=${fps}:d=0.05`,
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=#E0F2FE:s=160x160:r=${fps}:d=0.05`,
     '-i',
     params.audioPath,
   ];
-  const audioInputIdx = 3;
+  const audioInputIdx = 4;
   const { watermarkInputIdx, musicInputIdx, hasMusic, customMusicPath, nextInputIdx } =
     appendAudioInputsForRender({
       inputArgs,
-      nextInputIdx: 4,
+      nextInputIdx: 5,
       totalAudioDur: totalVideoDur,
       watermark: params.watermark,
       audioMix: params.audioMix,
@@ -1327,13 +1331,30 @@ export async function renderMotionGraphicsReel(params: {
   }
 
   const filterParts: string[] = [
-    "[1:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='115*exp(-((X-320)*(X-320)+(Y-320)*(Y-320))/(2*105*105))',loop=loop=-1:size=1:start=0[orb1]",
-    "[2:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='98*exp(-((X-320)*(X-320)+(Y-320)*(Y-320))/(2*100*100))',loop=loop=-1:size=1:start=0[orb2]",
-    `[0:v][orb1]overlay=x='100+190*sin(0.55*t)':y='140+170*cos(0.45*t)':shortest=1[bg1]`,
-    `[bg1][orb2]overlay=x='240+180*cos(0.42*t)':y='940+200*sin(0.52*t)':shortest=1[bg2]`,
+    "[1:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='145*exp(-((X-320)*(X-320)+(Y-320)*(Y-320))/(2*112*112))',split=2[g1a][g1b]",
+    '[g1a]loop=loop=-1:size=1:start=0[orbL1]',
+    '[g1b]scale=380:380,loop=loop=-1:size=1:start=0[orbM1]',
+    "[2:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='min(255,155*exp(-((X-240)*(X-240)+(Y-240)*(Y-240))/(2*76*76))+85*exp(-((X-240)*(X-240)+(Y-240)*(Y-240))/(2*24*24)))',split=3[g2a][g2b][g2c]",
+    '[g2a]loop=loop=-1:size=1:start=0[orbL2]',
+    '[g2b]scale=280:280,loop=loop=-1:size=1:start=0[orbM2]',
+    '[g2c]scale=170:170,loop=loop=-1:size=1:start=0[orbS1]',
+    "[3:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='min(255,150*exp(-((X-80)*(X-80)+(Y-80)*(Y-80))/(2*24*24))+95*exp(-((X-80)*(X-80)+(Y-80)*(Y-80))/(2*8*8)))',split=4[spA][spB][spC][spD]",
+    '[spA]scale=135:135,loop=loop=-1:size=1:start=0[orbSp1]',
+    '[spB]scale=96:96,loop=loop=-1:size=1:start=0[orbSp2]',
+    '[spC]scale=72:72,loop=loop=-1:size=1:start=0[orbSp3]',
+    '[spD]scale=52:52,loop=loop=-1:size=1:start=0[orbSp4]',
+    `[0:v][orbL1]overlay=x='90+240*sin(0.55*t)':y='120+210*cos(0.45*t)':shortest=1[bg1]`,
+    `[bg1][orbL2]overlay=x='320+230*cos(0.42*t)':y='960+240*sin(0.52*t)':shortest=1[bg2]`,
+    `[bg2][orbM1]overlay=x='540+260*cos(0.68*t+1.1)':y='380+260*sin(0.58*t)':shortest=1[bg3]`,
+    `[bg3][orbM2]overlay=x='110+220*sin(0.75*t+2.0)':y='680+280*cos(0.62*t)':shortest=1[bg4]`,
+    `[bg4][orbS1]overlay=x='440+310*sin(0.92*t)':y='860+680*cos(0.48*t+0.4)':shortest=1[bg5]`,
+    `[bg5][orbSp1]overlay=x='460+340*cos(0.85*t)':y='900-740*sin(0.55*t)':shortest=1[bg6]`,
+    `[bg6][orbSp2]overlay=x='520+360*sin(1.05*t+1.4)':y='920+760*sin(0.62*t+1.9)':shortest=1[bg7]`,
+    `[bg7][orbSp3]overlay=x='480+380*cos(1.15*t+0.7)':y='940-760*cos(0.52*t+1.1)':shortest=1[bg8]`,
+    `[bg8][orbSp4]overlay=x='420+360*sin(0.95*t+2.6)':y='540+420*sin(0.82*t)':shortest=1[bg9]`,
   ];
 
-  let videoOutLabel = 'bg2';
+  let videoOutLabel = 'bg9';
   const colorFilter = buildColorLookFilter(params.colorLook);
   if (colorFilter) {
     filterParts.push(`[${videoOutLabel}]${colorFilter}[vgraded]`);
