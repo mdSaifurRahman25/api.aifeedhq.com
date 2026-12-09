@@ -23,10 +23,12 @@ import {
   checkFfmpegAvailable,
   concatAudioClips,
   getAudioDurationSec,
+  MotionGraphicRenderScene,
   ReelAudioMixOptions,
   ReelColorLook,
   ReelFitMode,
   ReelHookOverlayOptions,
+  ReelMotionBackdropTheme,
   ReelMotionEffect,
   ReelMusicPreset,
   ReelSlideRenderSpec,
@@ -36,6 +38,7 @@ import {
   ReelWatermarkOptions,
   renderImageWithHeadlineOverlay,
   renderLongVideo,
+  renderMotionGraphicsReel,
   renderReelVideo,
   renderStoryMedia,
 } from './ffmpeg.service.js';
@@ -490,6 +493,72 @@ export async function generateReelSlideImageAsset(params: {
   };
 }
 
+async function synthesizeReelAudioTimeline(params: {
+  cleanScript: string;
+  items: Array<{ narration?: string; durationSec?: number }>;
+  audioPath: string;
+  tempDir: string;
+  voiceSpeed: number;
+  voiceOverride?: TtsOverrideConfig;
+}): Promise<{
+  sceneDurationsSec: number[];
+  subtitleSegments?: ReelSubtitleSegment[];
+}> {
+  const allHaveNarration = params.items.every((s) => Boolean(s.narration?.trim()));
+  if (allHaveNarration) {
+    const slideClips = await Promise.all(
+      params.items.map(async (item, idx) => {
+        const rawClip = path.join(params.tempDir, `slide-raw-${idx}.mp3`);
+        const pacedClip = path.join(params.tempDir, `slide-paced-${idx}.mp3`);
+        await synthesizeSpeech(item.narration!.trim(), rawClip, params.voiceOverride);
+        const finalClip = await adjustAudioTempo({
+          inputPath: rawClip,
+          outputPath: pacedClip,
+          speed: params.voiceSpeed,
+        });
+        const dur = await getAudioDurationSec(finalClip);
+        return { finalClip, dur, narration: item.narration!.trim() };
+      }),
+    );
+
+    await concatAudioClips({
+      audioPaths: slideClips.map((c) => c.finalClip),
+      outputPath: params.audioPath,
+    });
+
+    let cursor = 0;
+    const subtitleSegments: ReelSubtitleSegment[] = slideClips.map((clip) => {
+      const startSec = cursor;
+      const endSec = cursor + clip.dur;
+      cursor = endSec;
+      return { text: clip.narration, startSec, endSec };
+    });
+
+    return {
+      sceneDurationsSec: slideClips.map((c) => c.dur),
+      subtitleSegments,
+    };
+  }
+
+  const rawFull = path.join(params.tempDir, 'reel-voice-raw.mp3');
+  await synthesizeSpeech(params.cleanScript, rawFull, params.voiceOverride);
+  await adjustAudioTempo({
+    inputPath: rawFull,
+    outputPath: params.audioPath,
+    speed: params.voiceSpeed,
+  });
+  const totalDur = await getAudioDurationSec(params.audioPath);
+  const weights = params.items.map((s) =>
+    s.narration?.trim()
+      ? s.narration.trim().split(/\s+/).length
+      : typeof s.durationSec === 'number' && s.durationSec > 0
+        ? s.durationSec
+        : 5,
+  );
+  const sumWeights = weights.reduce((acc, w) => acc + w, 0) || 1;
+  return { sceneDurationsSec: weights.map((w) => (totalDur * w) / sumWeights) };
+}
+
 /**
  * Synthesizes per-slide voiceover MP3s in parallel (with optional playback tempo adjustment)
  * so every slide visual & subtitle phrase locks tightly to real spoken audio boundaries.
@@ -574,71 +643,6 @@ export async function renderReelPreviewAsset(params: {
       return { imagePath: resolvedPath, weight };
     };
 
-    const allSlidesHaveNarration = params.slides.every((s) => Boolean(s.narration?.trim()));
-
-    const buildMergedAudio = async (): Promise<{
-      sceneDurationsSec: number[];
-      subtitleSegments?: ReelSubtitleSegment[];
-    }> => {
-      if (allSlidesHaveNarration) {
-        const slideClips = await Promise.all(
-          params.slides.map(async (slide, idx) => {
-            const rawClip = path.join(tempDir, `slide-raw-${idx}.mp3`);
-            const pacedClip = path.join(tempDir, `slide-paced-${idx}.mp3`);
-            await synthesizeSpeech(slide.narration!.trim(), rawClip, params.voiceOverride);
-            const finalClip = await adjustAudioTempo({
-              inputPath: rawClip,
-              outputPath: pacedClip,
-              speed: voiceSpeed,
-            });
-            const dur = await getAudioDurationSec(finalClip);
-            return { finalClip, dur, narration: slide.narration!.trim() };
-          }),
-        );
-
-        await concatAudioClips({
-          audioPaths: slideClips.map((c) => c.finalClip),
-          outputPath: audioPath,
-        });
-
-        let cursor = 0;
-        const subtitleSegments: ReelSubtitleSegment[] = slideClips.map((clip) => {
-          const startSec = cursor;
-          const endSec = cursor + clip.dur;
-          cursor = endSec;
-          return {
-            text: clip.narration,
-            startSec,
-            endSec,
-          };
-        });
-
-        return {
-          sceneDurationsSec: slideClips.map((c) => c.dur),
-          subtitleSegments,
-        };
-      }
-
-      const rawFull = path.join(tempDir, 'reel-voice-raw.mp3');
-      await synthesizeSpeech(cleanScript, rawFull, params.voiceOverride);
-      await adjustAudioTempo({
-        inputPath: rawFull,
-        outputPath: audioPath,
-        speed: voiceSpeed,
-      });
-      const totalDur = await getAudioDurationSec(audioPath);
-      const weights = params.slides.map((s) =>
-        s.narration?.trim()
-          ? s.narration.trim().split(/\s+/).length
-          : typeof s.durationSec === 'number' && s.durationSec > 0
-            ? s.durationSec
-            : 5,
-      );
-      const sumWeights = weights.reduce((acc, w) => acc + w, 0) || 1;
-      const sceneDurationsSec = weights.map((w) => (totalDur * w) / sumWeights);
-      return { sceneDurationsSec };
-    };
-
     const resolveWatermarkPath = async (): Promise<string | null> => {
       if (!params.watermark) return null;
       return resolveManagedOrRemoteAsset({
@@ -664,7 +668,14 @@ export async function renderReelPreviewAsset(params: {
 
     const [resolvedFrames, audioTimeline, watermarkPath, customMusicPath] = await Promise.all([
       Promise.all(params.slides.map((slide, idx) => resolveSlideFrame(slide, idx))),
-      buildMergedAudio(),
+      synthesizeReelAudioTimeline({
+        cleanScript,
+        items: params.slides,
+        audioPath,
+        tempDir,
+        voiceSpeed,
+        voiceOverride: params.voiceOverride,
+      }),
       resolveWatermarkPath(),
       resolveMusicPath(),
     ]);
@@ -688,6 +699,129 @@ export async function renderReelPreviewAsset(params: {
       slideSpecs,
       transition: params.transition || 'fade',
       defaultMotion: params.defaultMotion || 'auto',
+      subtitleOptions: {
+        ...params.subtitleOptions,
+        segments: audioTimeline.subtitleSegments,
+      },
+      hookOverlay: params.hookOverlay,
+      colorLook: params.colorLook,
+      watermark: watermarkPath
+        ? {
+            imagePath: watermarkPath,
+            position: params.watermark?.position,
+            opacity: params.watermark?.opacity,
+            size: params.watermark?.size,
+          }
+        : undefined,
+      audioMix: {
+        voiceVolume: params.audioMix?.voiceVolume,
+        musicVolume: params.audioMix?.musicVolume,
+        musicPreset: params.audioMix?.musicPreset,
+        musicPath: customMusicPath || undefined,
+      },
+      fastPreset: true,
+    });
+
+    const stored = await uploadMediaToObjectStorage({
+      filePath: outputPath,
+      key: `videos/${filename}`,
+      contentType: 'video/mp4',
+    });
+
+    return {
+      mediaUrl: stored.url,
+      mediaPath: stored.filePath,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Renders an animated Motion Graphics Reel MP4 (kinetic cards, glowing aurora backdrop, progress bars)
+ * synchronized to per-scene TTS audio with zero Runware image costs.
+ */
+export async function renderMotionGraphicsReelAsset(params: {
+  voiceoverScript: string;
+  voiceOverride?: TtsOverrideConfig;
+  voiceSpeed?: number;
+  backdropTheme?: ReelMotionBackdropTheme;
+  subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
+  hookOverlay?: ReelHookOverlayOptions;
+  colorLook?: ReelColorLook;
+  watermark?: {
+    imagePath?: string;
+    imageUrl?: string;
+    imageDataUrl?: string;
+    position?: ReelWatermarkOptions['position'];
+    opacity?: number;
+    size?: ReelWatermarkOptions['size'];
+  };
+  audioMix?: {
+    voiceVolume?: number;
+    musicVolume?: number;
+    musicPreset?: ReelMusicPreset;
+    musicPath?: string;
+    musicUrl?: string;
+  };
+  scenes: MotionGraphicRenderScene[];
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  const cleanScript = params.voiceoverScript.trim();
+  if (!cleanScript) {
+    throw new AppError('voiceoverScript is required to render Motion Graphics Reel', 400, 'VALIDATION_ERROR');
+  }
+  if (!Array.isArray(params.scenes) || params.scenes.length === 0 || params.scenes.length > 8) {
+    throw new AppError('Provide between 1 and 8 motion scenes to render', 400, 'VALIDATION_ERROR');
+  }
+
+  const jobId = `studio-motion-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
+  const audioPath = path.join(tempDir, 'motion-voice.mp3');
+  const voiceSpeed =
+    typeof params.voiceSpeed === 'number' && Number.isFinite(params.voiceSpeed)
+      ? Math.min(1.25, Math.max(0.85, params.voiceSpeed))
+      : 1;
+
+  try {
+    const [audioTimeline, watermarkPath, customMusicPath] = await Promise.all([
+      synthesizeReelAudioTimeline({
+        cleanScript,
+        items: params.scenes,
+        audioPath,
+        tempDir,
+        voiceSpeed,
+        voiceOverride: params.voiceOverride,
+      }),
+      params.watermark
+        ? resolveManagedOrRemoteAsset({
+            localOrStoredPath: params.watermark.imagePath,
+            url: params.watermark.imageUrl,
+            imageDataUrl: params.watermark.imageDataUrl,
+            fallbackExt: 'png',
+            prefix: 'watermark-logo',
+            tempDir,
+          })
+        : Promise.resolve(null),
+      params.audioMix?.musicPath || params.audioMix?.musicUrl
+        ? resolveManagedOrRemoteAsset({
+            localOrStoredPath: params.audioMix.musicPath,
+            url: params.audioMix.musicUrl,
+            fallbackExt: 'mp3',
+            prefix: 'bg-music',
+            tempDir,
+          })
+        : Promise.resolve(null),
+    ]);
+
+    const filename = `${jobId}.mp4`;
+    const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
+    await renderMotionGraphicsReel({
+      scenes: params.scenes,
+      audioPath,
+      sceneDurationsSec: audioTimeline.sceneDurationsSec,
+      outputPath,
+      tempDir,
+      backdropTheme: params.backdropTheme || 'indigo_aurora',
       subtitleOptions: {
         ...params.subtitleOptions,
         segments: audioTimeline.subtitleSegments,

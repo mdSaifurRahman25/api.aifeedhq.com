@@ -5,10 +5,12 @@ import {
   cancelQueuedInAppPost,
   executeInstantPostJobs,
   generateInAppPostPreview,
+  generateMotionReelScriptsInApp,
   generateReelSlideImageInApp,
   generateReelSlideScriptsInApp,
   getDashboardMetrics,
   listPostLogs,
+  renderMotionReelStudioVideoInApp,
   renderReelStudioVideoInApp,
   scheduleBulkInAppPosts,
   suggestWorkspaceTopics,
@@ -18,9 +20,11 @@ import {
   uploadStudioMediaAsset,
 } from './posts.service.js';
 import {
+  MotionGraphicRenderScene,
   ReelColorLook,
   ReelFitMode,
   ReelHookOverlayOptions,
+  ReelMotionBackdropTheme,
   ReelMotionEffect,
   ReelMusicPreset,
   ReelSubtitleOptions,
@@ -194,6 +198,7 @@ export async function generatePostPreviewHandler(
       headlineMode?: 'clean' | 'ai_text';
       referenceImages?: string[];
       aspectRatio?: ImageAspectRatio;
+      reelMode?: 'slides' | 'motion';
       regenerateImageOnly?: boolean;
       existingCaption?: string;
       existingHeadline?: string;
@@ -221,6 +226,7 @@ export async function generatePostPreviewHandler(
       headlineMode: body.headlineMode,
       referenceImages: body.referenceImages,
       aspectRatio: body.aspectRatio,
+      reelMode: body.reelMode,
       regenerateImageOnly: body.regenerateImageOnly,
       existingCaption: body.existingCaption,
       existingHeadline: body.existingHeadline,
@@ -390,6 +396,95 @@ export async function renderReelPreviewHandler(
     sendApiSuccess(req, res, rendered, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to render Reel preview video');
+  }
+}
+
+export async function generateMotionScriptsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      topic?: string;
+      voiceoverScript?: string;
+      sceneCount?: number;
+      instructions?: string;
+    };
+    if (!body.workspaceId || !body.topic?.trim() || !body.voiceoverScript?.trim()) {
+      throw new AppError(
+        'workspaceId, topic, and voiceoverScript are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const motionScenes = await generateMotionReelScriptsInApp({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      topic: body.topic,
+      voiceoverScript: body.voiceoverScript,
+      sceneCount: body.sceneCount,
+      instructions: body.instructions,
+    });
+    sendApiSuccess(req, res, { motionScenes });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to generate Motion Graphics scenes');
+  }
+}
+
+export async function renderMotionReelPreviewHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      voiceoverScript?: string;
+      voiceSpeed?: number;
+      backdropTheme?: ReelMotionBackdropTheme;
+      subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
+      hookOverlay?: ReelHookOverlayOptions;
+      colorLook?: ReelColorLook;
+      watermark?: {
+        imagePath?: string;
+        imageUrl?: string;
+        imageDataUrl?: string;
+        position?: ReelWatermarkOptions['position'];
+        opacity?: number;
+        size?: ReelWatermarkOptions['size'];
+      };
+      audioMix?: {
+        voiceVolume?: number;
+        musicVolume?: number;
+        musicPreset?: ReelMusicPreset;
+        musicPath?: string;
+        musicUrl?: string;
+      };
+      scenes?: MotionGraphicRenderScene[];
+    };
+    if (!body.workspaceId || !body.voiceoverScript?.trim() || !Array.isArray(body.scenes)) {
+      throw new AppError(
+        'workspaceId, voiceoverScript, and scenes array are required',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    const rendered = await renderMotionReelStudioVideoInApp({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      voiceoverScript: body.voiceoverScript,
+      voiceSpeed: body.voiceSpeed,
+      backdropTheme: body.backdropTheme,
+      subtitleOptions: body.subtitleOptions,
+      hookOverlay: body.hookOverlay,
+      colorLook: body.colorLook,
+      watermark: body.watermark,
+      audioMix: body.audioMix,
+      scenes: body.scenes,
+    });
+    sendApiSuccess(req, res, rendered, 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to render Motion Graphics Reel video');
   }
 }
 

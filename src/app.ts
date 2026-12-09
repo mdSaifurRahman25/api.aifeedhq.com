@@ -65,7 +65,7 @@ export function createApp(): Express {
     express.json({ limit: '18mb' }),
   );
   app.post(
-    ['/api/v1/posts/reel/render-preview', '/api/posts/reel/render-preview'],
+    ['/api/v1/posts/reel/render-preview', '/api/posts/reel/render-preview', '/api/v1/posts/reel/render-motion-preview', '/api/posts/reel/render-motion-preview'],
     express.json({ limit: '32mb' }),
   );
   app.use(

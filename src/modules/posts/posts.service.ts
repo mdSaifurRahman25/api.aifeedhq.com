@@ -23,14 +23,17 @@ import {
   generateContentForPost,
   generateImageDraftAsset,
   generateReelSlideImageAsset,
+  renderMotionGraphicsReelAsset,
   renderReelPreviewAsset,
   saveUploadedStudioAudio,
   saveUploadedStudioMedia,
 } from '../content/content.service.js';
 import {
+  MotionGraphicRenderScene,
   ReelColorLook,
   ReelFitMode,
   ReelHookOverlayOptions,
+  ReelMotionBackdropTheme,
   ReelMotionEffect,
   ReelMusicPreset,
   ReelSubtitleOptions,
@@ -39,12 +42,15 @@ import {
 } from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import {
+  generateMotionGraphicsScript,
   generatePostPlan,
   generateReelSlidePlanFromVoice,
   generateReelVoiceScript,
   generateTopicSuggestionsFromBrain,
+  MotionGraphicScenePlanItem,
   ReelSlideScriptItem,
   SuggestedTopicItem,
+  syncMotionGraphicsFromVoice,
 } from '../content/textGenerator.service.js';
 import { resolveWorkspaceVoiceOverride } from '../content/tts.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
@@ -260,7 +266,9 @@ export interface PostDraftPreview {
   caption: string;
   headline: string;
   voiceoverScript?: string;
+  reelMode?: 'slides' | 'motion';
   scenes?: ReelSlideScriptItem[];
+  motionScenes?: MotionGraphicScenePlanItem[];
   aspectRatio?: ImageAspectRatio;
   imageDataUrl?: string;
   imagePrompt?: string;
@@ -281,6 +289,7 @@ export async function generateInAppPostPreview(params: {
   headlineMode?: 'clean' | 'ai_text';
   referenceImages?: string[];
   aspectRatio?: ImageAspectRatio;
+  reelMode?: 'slides' | 'motion';
   regenerateImageOnly?: boolean;
   existingCaption?: string;
   existingHeadline?: string;
@@ -332,6 +341,23 @@ export async function generateInAppPostPreview(params: {
   }
 
   if (params.postType === 'Reel') {
+    if (params.reelMode === 'motion') {
+      const motionDraft = await generateMotionGraphicsScript({
+        brainContent: brain.content,
+        topic: cleanTopic,
+        instructions: params.instructions,
+      });
+      return {
+        postType: 'Reel',
+        reelMode: 'motion',
+        topic: cleanTopic,
+        caption: motionDraft.caption,
+        headline: cleanTopic,
+        voiceoverScript: motionDraft.voiceoverScript,
+        motionScenes: motionDraft.motionScenes,
+      };
+    }
+
     const reelDraft = await generateReelVoiceScript({
       brainContent: brain.content,
       topic: cleanTopic,
@@ -341,6 +367,7 @@ export async function generateInAppPostPreview(params: {
     });
     return {
       postType: 'Reel',
+      reelMode: 'slides',
       topic: cleanTopic,
       caption: reelDraft.caption,
       headline: cleanTopic,
@@ -479,6 +506,88 @@ export async function renderReelStudioVideoInApp(params: {
     watermark: params.watermark,
     audioMix: params.audioMix,
     slides: params.slides,
+  });
+}
+
+export async function generateMotionReelScriptsInApp(params: {
+  tenantId: string;
+  workspaceId: string;
+  topic: string;
+  voiceoverScript: string;
+  sceneCount?: number;
+  instructions?: string;
+}): Promise<MotionGraphicScenePlanItem[]> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  if (!params.topic.trim() || !params.voiceoverScript.trim()) {
+    throw new AppError('topic and voiceoverScript are required', 400, 'VALIDATION_ERROR');
+  }
+  const workspace = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  const brain = await resolveWorkspaceBrainContent(workspace, { tenantId: params.tenantId });
+  return syncMotionGraphicsFromVoice({
+    brainContent: brain.content,
+    topic: params.topic,
+    voiceoverScript: params.voiceoverScript,
+    sceneCount: params.sceneCount,
+    instructions: params.instructions,
+  });
+}
+
+export async function renderMotionReelStudioVideoInApp(params: {
+  tenantId: string;
+  workspaceId: string;
+  voiceoverScript: string;
+  voiceSpeed?: number;
+  backdropTheme?: ReelMotionBackdropTheme;
+  subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
+  hookOverlay?: ReelHookOverlayOptions;
+  colorLook?: ReelColorLook;
+  watermark?: {
+    imagePath?: string;
+    imageUrl?: string;
+    imageDataUrl?: string;
+    position?: ReelWatermarkOptions['position'];
+    opacity?: number;
+    size?: ReelWatermarkOptions['size'];
+  };
+  audioMix?: {
+    voiceVolume?: number;
+    musicVolume?: number;
+    musicPreset?: ReelMusicPreset;
+    musicPath?: string;
+    musicUrl?: string;
+  };
+  scenes: MotionGraphicRenderScene[];
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  const workspace = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
+  return renderMotionGraphicsReelAsset({
+    voiceoverScript: params.voiceoverScript,
+    voiceOverride,
+    voiceSpeed: params.voiceSpeed,
+    backdropTheme: params.backdropTheme,
+    subtitleOptions: params.subtitleOptions,
+    hookOverlay: params.hookOverlay,
+    colorLook: params.colorLook,
+    watermark: params.watermark,
+    audioMix: params.audioMix,
+    scenes: params.scenes,
   });
 }
 

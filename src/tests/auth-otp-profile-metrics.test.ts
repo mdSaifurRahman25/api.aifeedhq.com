@@ -51,6 +51,7 @@ import {
   checkFfmpegAvailable,
   formatAssLineWithLanguageFonts,
   renderImageWithHeadlineOverlay,
+  renderMotionGraphicsReel,
   renderReelVideo,
   resolveFfmpegBinary,
 } from '../modules/content/ffmpeg.service.js';
@@ -668,6 +669,50 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       });
       const reelStat = await fs.stat(reelMp4);
       assert.ok(reelStat.size > 5000);
+
+      const motionMp4 = path.join(tmpDir, 'test-motion-reel.mp4');
+      await renderMotionGraphicsReel({
+        scenes: [
+          {
+            badge: 'ধাপ ০১',
+            metricValue: '50%',
+            headline: 'আয়ের ৫০% রাখুন প্রয়োজনে',
+            subtext: 'মাসিক বাজেটের প্রথম স্বর্ণসূত্র',
+            narration: 'প্রথমত আপনার আয়ের পঞ্চাশ শতাংশ রাখুন।',
+            durationSec: 2,
+          },
+          {
+            badge: 'ধাপ ০২',
+            metricValue: '20%',
+            headline: 'ভবিষ্যতের জন্য সঞ্চয় গড়ুন',
+            subtext: 'জরুরি ফান্ড আপনাকে সুরক্ষিত রাখবে',
+            narration: 'দ্বিতীয়ত প্রতি মাসে বিশ শতাংশ সঞ্চয় করুন।',
+            durationSec: 2,
+          },
+        ],
+        audioPath: silentAudio,
+        sceneDurationsSec: [2, 2],
+        outputPath: motionMp4,
+        tempDir: tmpDir,
+        backdropTheme: 'indigo_aurora',
+        colorLook: 'crisp',
+        hookOverlay: { text: '৫০/৩০/২০ বাজেট নিয়ম', style: 'pill', durationMode: 'intro' },
+        watermark: { imagePath: samplePng, position: 'top-right', opacity: 0.7, size: 'small' },
+        audioMix: { voiceVolume: 1.0, musicVolume: 0.14, musicPreset: 'ambient_warm' },
+        fastPreset: true,
+        subtitleOptions: {
+          enabled: true,
+          size: 'large',
+          position: 'bottom',
+          style: 'pill',
+          segments: [
+            { text: 'প্রথমত আপনার আয়ের পঞ্চাশ শতাংশ রাখুন।', startSec: 0, endSec: 2 },
+            { text: 'দ্বিতীয়ত প্রতি মাসে বিশ শতাংশ সঞ্চয় করুন।', startSec: 2, endSec: 4 },
+          ],
+        },
+      });
+      const motionStat = await fs.stat(motionMp4);
+      assert.ok(motionStat.size > 5000);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
@@ -1679,8 +1724,12 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
         const bodyText = String(init?.body || '');
         const isTopicCall = bodyText.includes('Allowed postType values');
+        const isMotionGenerateCall = bodyText.includes('Motion Graphics explainer Reel');
+        const isMotionSyncCall =
+          !isMotionGenerateCall && bodyText.includes('Voiceover_Script:') && bodyText.includes('metricValue');
         const isReelVoiceCall = bodyText.includes('short vertical Reel');
-        const isReelSlidesCall = bodyText.includes('Voiceover_Script:');
+        const isReelSlidesCall =
+          !isMotionSyncCall && bodyText.includes('Voiceover_Script:');
         const isPostPlanCall = bodyText.includes('Post_Topic:');
         const mockContent = isTopicCall
           ? JSON.stringify({
@@ -1689,7 +1738,51 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
                 { postType: 'Image', topic: 'Emergency fund vs credit card' },
               ],
             })
-          : isReelVoiceCall
+          : isMotionGenerateCall
+            ? JSON.stringify({
+                caption: 'মোশন গ্রাফিক্স বাজেট গাইড #FinanceBD',
+                voiceoverScript: 'প্রথমত আয়ের অর্ধেক প্রয়োজনে ব্যয় করুন। দ্বিতীয়ত বিশ শতাংশ সঞ্চয়ে রাখুন।',
+                scenes: [
+                  {
+                    badge: 'ধাপ ০১',
+                    metricValue: '50%',
+                    headline: 'প্রয়োজনীয় ব্যয়ের সীমা',
+                    subtext: 'মাসিক জরুরি খরচের হিসাব রাখুন',
+                    narration: 'প্রথমত আয়ের অর্ধেক প্রয়োজনে ব্যয় করুন।',
+                    durationSec: 5,
+                  },
+                  {
+                    badge: 'ধাপ ০২',
+                    metricValue: '20%',
+                    headline: 'নিয়মিত সঞ্চয় অভ্যাস',
+                    subtext: 'জরুরি ফান্ড গড়ে তুলুন',
+                    narration: 'দ্বিতীয়ত বিশ শতাংশ সঞ্চয়ে রাখুন।',
+                    durationSec: 5,
+                  },
+                ],
+              })
+            : isMotionSyncCall
+              ? JSON.stringify({
+                  scenes: [
+                    {
+                      badge: 'ধাপ ০১',
+                      metricValue: '50%',
+                      headline: 'প্রয়োজনীয় ব্যয়ের সীমা',
+                      subtext: 'মাসিক জরুরি খরচের হিসাব রাখুন',
+                      narration: 'প্রথমত আয়ের অর্ধেক প্রয়োজনে ব্যয় করুন।',
+                      durationSec: 5,
+                    },
+                    {
+                      badge: 'ধাপ ০২',
+                      metricValue: '20%',
+                      headline: 'নিয়মিত সঞ্চয় অভ্যাস',
+                      subtext: 'জরুরি ফান্ড গড়ে তুলুন',
+                      narration: 'দ্বিতীয়ত বিশ শতাংশ সঞ্চয়ে রাখুন।',
+                      durationSec: 5,
+                    },
+                  ],
+                })
+              : isReelVoiceCall
             ? JSON.stringify({
                 caption: 'স্মার্ট বাজেটের সহজ কৌশল #FinanceBD',
                 voiceoverScript: 'প্রথমত আপনার আয় ভাগ করুন। দ্বিতীয়ত জরুরি তহবিল গড়ুন।',
@@ -2040,6 +2133,66 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     if (audioUploadRes.json.data.mediaPath && !audioUploadRes.json.data.mediaPath.startsWith('r2:')) {
       await fs.rm(audioUploadRes.json.data.mediaPath, { force: true }).catch(() => undefined);
     }
+
+    // Motion Graphics Reel mode: preview + re-sync cards endpoint
+    const motionPreviewRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        preview: {
+          postType: string;
+          reelMode?: string;
+          voiceoverScript?: string;
+          motionScenes?: Array<{
+            badge: string;
+            headline: string;
+            subtext: string;
+            metricValue?: string;
+            narration: string;
+            durationSec: number;
+          }>;
+        };
+      };
+    }>('/api/v1/posts/generate-preview', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        postType: 'Reel',
+        reelMode: 'motion',
+        topic: 'Smart 50/30/20 motion graphics explainer',
+      },
+    });
+    assert.equal(motionPreviewRes.status, 200, motionPreviewRes.rawText);
+    assert.equal(motionPreviewRes.json.data.preview.reelMode, 'motion');
+    assert.equal(motionPreviewRes.json.data.preview.motionScenes?.length, 2);
+    assert.equal(motionPreviewRes.json.data.preview.motionScenes?.[0]?.metricValue, '50%');
+
+    const motionSyncRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        motionScenes: Array<{
+          badge: string;
+          headline: string;
+          subtext: string;
+          metricValue?: string;
+          narration: string;
+          durationSec: number;
+        }>;
+      };
+    }>('/api/v1/posts/reel/motion-scripts', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        topic: 'Smart 50/30/20 motion graphics explainer',
+        voiceoverScript: motionPreviewRes.json.data.preview.voiceoverScript,
+        sceneCount: 2,
+      },
+    });
+    assert.equal(motionSyncRes.status, 200, motionSyncRes.rawText);
+    assert.equal(motionSyncRes.json.data.motionScenes.length, 2);
   } finally {
     globalThis.fetch = prevFetch;
     if (uploadedStudioMediaPath) {

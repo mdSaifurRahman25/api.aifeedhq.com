@@ -203,6 +203,20 @@ export type ReelSubtitleStyle = 'pill' | 'outline' | 'yellow';
 
 export type ReelColorLook = 'original' | 'warm' | 'crisp' | 'cinematic' | 'vibrant';
 export type ReelMusicPreset = 'none' | 'ambient_warm' | 'ambient_calm' | 'custom';
+export type ReelMotionBackdropTheme =
+  | 'indigo_aurora'
+  | 'emerald_grid'
+  | 'midnight_gold'
+  | 'crimson_bold';
+
+export interface MotionGraphicRenderScene {
+  badge?: string;
+  headline: string;
+  subtext?: string;
+  metricValue?: string;
+  narration: string;
+  durationSec: number;
+}
 
 export interface ReelHookOverlayOptions {
   text?: string;
@@ -349,6 +363,515 @@ function splitCaptionPhrasesWeighted(rawText: string): Array<{ text: string; wei
       weight: Math.max(3, bareLen + majorPauses + minorPauses),
     };
   });
+}
+
+function buildAudioMixFilterGraph(params: {
+  audioInputIdx: number;
+  musicInputIdx: number;
+  totalAudioDur: number;
+  customMusicPath: string;
+  hasMusic: boolean;
+  audioMix?: ReelAudioMixOptions;
+  filterParts: string[];
+}): string {
+  const voiceVol = Math.min(1.5, Math.max(0.5, params.audioMix?.voiceVolume ?? 1));
+  const musicVol = Math.min(0.6, Math.max(0.04, params.audioMix?.musicVolume ?? 0.16));
+  if (params.hasMusic && params.musicInputIdx >= 0) {
+    const fadeOutStart = Math.max(0, params.totalAudioDur - 0.8).toFixed(2);
+    const lowpassExpr = params.customMusicPath ? '' : 'lowpass=f=650,';
+    params.filterParts.push(
+      `[${params.audioInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,volume=${voiceVol.toFixed(2)}[avoice]`,
+    );
+    params.filterParts.push(
+      `[${params.musicInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,${lowpassExpr}atrim=duration=${params.totalAudioDur.toFixed(2)},afade=t=in:st=0:d=0.6,afade=t=out:st=${fadeOutStart}:d=0.8,volume=${musicVol.toFixed(2)}[amusic]`,
+    );
+    params.filterParts.push(
+      '[avoice][amusic]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]',
+    );
+    return '[aout]';
+  }
+  if (Math.abs(voiceVol - 1) >= 0.02) {
+    params.filterParts.push(`[${params.audioInputIdx}:a]volume=${voiceVol.toFixed(2)}[aout]`);
+    return '[aout]';
+  }
+  return `${params.audioInputIdx}:a`;
+}
+
+function buildWatermarkOverlayFilter(params: {
+  videoOutLabel: string;
+  watermarkInputIdx: number;
+  watermark?: ReelWatermarkOptions;
+  filterParts: string[];
+}): string {
+  if (params.watermarkInputIdx < 0) return params.videoOutLabel;
+  const wmSize = params.watermark?.size === 'medium' ? 190 : 130;
+  const wmOpacity = Math.min(1, Math.max(0.2, params.watermark?.opacity ?? 0.8));
+  const pos = params.watermark?.position || 'top-right';
+  const overlayXY =
+    pos === 'top-left'
+      ? '44:64'
+      : pos === 'bottom-right'
+        ? 'W-w-44:H-h-170'
+        : pos === 'bottom-left'
+          ? '44:H-h-170'
+          : 'W-w-44:64';
+  params.filterParts.push(
+    `[${params.watermarkInputIdx}:v]scale=${wmSize}:-1,format=rgba,colorchannelmixer=aa=${wmOpacity.toFixed(2)}[wm]`,
+  );
+  params.filterParts.push(`[${params.videoOutLabel}][wm]overlay=${overlayXY}[vwm]`);
+  return 'vwm';
+}
+
+function appendAudioInputsForRender(params: {
+  inputArgs: string[];
+  nextInputIdx: number;
+  totalAudioDur: number;
+  watermark?: ReelWatermarkOptions;
+  audioMix?: ReelAudioMixOptions;
+}): {
+  watermarkInputIdx: number;
+  musicInputIdx: number;
+  hasMusic: boolean;
+  customMusicPath: string;
+  nextInputIdx: number;
+} {
+  let idx = params.nextInputIdx;
+  const hasWatermark =
+    Boolean(params.watermark?.imagePath) && existsSync(params.watermark!.imagePath!);
+  let watermarkInputIdx = -1;
+  if (hasWatermark) {
+    watermarkInputIdx = idx;
+    idx += 1;
+    params.inputArgs.push('-i', params.watermark!.imagePath!);
+  }
+
+  const customMusicPath =
+    params.audioMix?.musicPath && existsSync(params.audioMix.musicPath)
+      ? params.audioMix.musicPath
+      : '';
+  const musicPreset = params.audioMix?.musicPreset || (customMusicPath ? 'custom' : 'none');
+  const hasMusic =
+    Boolean(customMusicPath) || musicPreset === 'ambient_warm' || musicPreset === 'ambient_calm';
+  let musicInputIdx = -1;
+  if (customMusicPath) {
+    musicInputIdx = idx;
+    idx += 1;
+    params.inputArgs.push('-stream_loop', '-1', '-i', customMusicPath);
+  } else if (musicPreset === 'ambient_warm' || musicPreset === 'ambient_calm') {
+    musicInputIdx = idx;
+    idx += 1;
+    const expr =
+      musicPreset === 'ambient_warm'
+        ? '0.16*sin(2*PI*220*t)+0.11*sin(2*PI*277.18*t)+0.09*sin(2*PI*329.63*t)'
+        : '0.14*sin(2*PI*196*t)+0.11*sin(2*PI*246.94*t)+0.09*sin(2*PI*293.66*t)';
+    params.inputArgs.push(
+      '-f',
+      'lavfi',
+      '-t',
+      params.totalAudioDur.toFixed(2),
+      '-i',
+      `aevalsrc=${expr}:s=44100`,
+    );
+  }
+
+  return { watermarkInputIdx, musicInputIdx, hasMusic, customMusicPath, nextInputIdx: idx };
+}
+
+interface BackdropPalette {
+  bgHex: string;
+  glow1Hex: string;
+  glow2Hex: string;
+  accentAss: string;
+  metricAss: string;
+  cardFillAss: string;
+}
+
+const MOTION_BACKDROP_PALETTES: Record<ReelMotionBackdropTheme, BackdropPalette> = {
+  indigo_aurora: {
+    bgHex: '0x0B1026',
+    glow1Hex: '0x4F39F6',
+    glow2Hex: '0x7F22FE',
+    accentAss: '&H00F6394F',
+    metricAss: '&H001AE5FF',
+    cardFillAss: '&H301E293B',
+  },
+  emerald_grid: {
+    bgHex: '0x061A17',
+    glow1Hex: '0x059669',
+    glow2Hex: '0x0D9488',
+    accentAss: '&H0081B910',
+    metricAss: '&H001AE5FF',
+    cardFillAss: '&H300F2922',
+  },
+  midnight_gold: {
+    bgHex: '0x0F172A',
+    glow1Hex: '0xD97706',
+    glow2Hex: '0x4F39F6',
+    accentAss: '&H0015CCFA',
+    metricAss: '&H0015CCFA',
+    cardFillAss: '&H301E293B',
+  },
+  crimson_bold: {
+    bgHex: '0x1B0B14',
+    glow1Hex: '0xE11D48',
+    glow2Hex: '0x7C3AED',
+    accentAss: '&H00481DE1',
+    metricAss: '&H001AE5FF',
+    cardFillAss: '&H302D1622',
+  },
+};
+
+/**
+ * Generates an ASS animation script containing floating glass cards, kinetic headline reveals,
+ * pop-in stat counters, animated clip progress bars, and synced voiceover subtitles.
+ */
+export function buildMotionGraphicsAssContent(params: {
+  scenes: Array<{
+    badge?: string;
+    headline: string;
+    subtext?: string;
+    metricValue?: string;
+    narration: string;
+    startSec: number;
+    endSec: number;
+  }>;
+  totalDurationSec: number;
+  bengaliFont: string;
+  latinFont: string;
+  backdropTheme?: ReelMotionBackdropTheme;
+  subtitleOptions?: ReelSubtitleOptions;
+  hookOverlay?: ReelHookOverlayOptions;
+}): string {
+  const theme =
+    MOTION_BACKDROP_PALETTES[params.backdropTheme || 'indigo_aurora'] ||
+    MOTION_BACKDROP_PALETTES.indigo_aurora;
+  const dialogues: string[] = [];
+  const n = params.scenes.length;
+
+  // 1. Subtle track + active bottom video progress bar animated smoothly 0 -> 1080px
+  const totalMs = Math.max(500, Math.round(params.totalDurationSec * 1000));
+  const endTs = formatAssTimestamp(params.totalDurationSec);
+  dialogues.push(
+    `Dialogue: 0,0:00:00.00,${endTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c&HFFFFFF&\\alpha&HD0&\\p1}m 0 1838 l 1080 1838 l 1080 1848 l 0 1848{\\p0}`,
+  );
+  dialogues.push(
+    `Dialogue: 1,0:00:00.00,${endTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(0,1836,4,1850)\\t(0,${totalMs},\\clip(0,1836,1080,1850))\\p1}m 0 1838 l 1080 1838 l 1080 1848 l 0 1848{\\p0}`,
+  );
+
+  // 2. Per-scene animated cards & kinetic elements
+  for (let i = 0; i < n; i += 1) {
+    const sc = params.scenes[i];
+    const startTs = formatAssTimestamp(sc.startSec);
+    const sceneEndTs = formatAssTimestamp(sc.endSec);
+    const sceneMs = Math.max(600, Math.round((sc.endSec - sc.startSec) * 1000));
+    const fillEndMs = Math.min(sceneMs - 150, 750);
+
+    // Top step progress dots/pills
+    const barW = Math.floor(880 / Math.max(1, n)) - 12;
+    for (let s = 0; s < n; s += 1) {
+      const bx1 = 100 + s * (barW + 12);
+      const bx2 = bx1 + barW;
+      const barAlpha = s < i ? '&H20&' : s === i ? '&H00&' : '&HC8&';
+      const barColor = s <= i ? theme.metricAss : '&HFFFFFF&';
+      dialogues.push(
+        `Dialogue: 1,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${barColor}\\alpha${barAlpha}\\p1}m ${bx1} 230 l ${bx2} 230 l ${bx2} 238 l ${bx1} 238{\\p0}`,
+      );
+    }
+
+    // Floating translucent motion card rising into place
+    dialogues.push(
+      `Dialogue: 1,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\move(0,48,0,0,0,320)\\fad(200,150)\\c&H1E293B&\\alpha&H48&\\bord2\\3c&HFFFFFF&\\3a&HC8&\\p1}m 76 470 l 1004 470 l 1004 1230 l 76 1230{\\p0}`,
+    );
+
+    // Animated top accent line wiping left-to-right across card header
+    dialogues.push(
+      `Dialogue: 2,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(76,466,80,484)\\t(60,${fillEndMs},\\clip(76,466,1004,484))\\p1}m 76 470 l 1004 470 l 1004 480 l 76 480{\\p0}`,
+    );
+
+    // Spring pop badge kicker
+    const cleanBadge = stripEmojisAndHashtags(sc.badge || `STEP 0${i + 1}`);
+    if (cleanBadge) {
+      const badgeFormatted = formatAssLineWithLanguageFonts(
+        cleanBadge,
+        params.bengaliFont,
+        params.latinFont,
+      );
+      dialogues.push(
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionBadge,,0,0,0,,{\\an5\\pos(540,560)\\fscx70\\fscy70\\t(0,220,\\fscx110\\fscy110)\\t(220,340,\\fscx100\\fscy100)\\fad(160,120)}${badgeFormatted}`,
+      );
+    }
+
+    const cleanMetric = stripEmojisAndHashtags(sc.metricValue || '');
+    const hasMetric = Boolean(cleanMetric);
+
+    if (hasMetric) {
+      const metricFormatted = formatAssLineWithLanguageFonts(
+        cleanMetric,
+        params.bengaliFont,
+        params.latinFont,
+      );
+      dialogues.push(
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionMetric,,0,0,0,,{\\an5\\pos(540,700)\\c${theme.metricAss}\\fscx55\\fscy55\\t(80,320,\\fscx114\\fscy114)\\t(320,460,\\fscx100\\fscy100)\\fad(180,140)}${metricFormatted}`,
+      );
+
+      // Animated data bar under metric
+      dialogues.push(
+        `Dialogue: 2,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c&HFFFFFF&\\alpha&HD0&\\p1}m 220 792 l 860 792 l 860 806 l 220 806{\\p0}`,
+      );
+      const fillRatio = 0.55 + ((i % 3) * 0.18);
+      const barEndX = Math.round(220 + 640 * Math.min(1, fillRatio));
+      dialogues.push(
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(220,788,224,810)\\t(180,${Math.min(sceneMs - 100, 880)},\\clip(220,788,${barEndX},810))\\p1}m 220 792 l 860 792 l 860 806 l 220 806{\\p0}`,
+      );
+    }
+
+    // Kinetic Hero Headline rising into focus
+    const cleanHead = stripEmojisAndHashtags(sc.headline || '');
+    if (cleanHead) {
+      const headY = hasMetric ? 935 : 810;
+      const headWrapped = wrapHeadlineLines(cleanHead, 19, 3)
+        .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
+        .join('\\N');
+      dialogues.push(
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionHeadline,,0,0,0,,{\\an5\\move(540,${headY + 38},540,${headY},140,420)\\fad(220,140)}${headWrapped}`,
+      );
+    }
+
+    // Subtext / Key Takeaway
+    const cleanSub = stripEmojisAndHashtags(sc.subtext || '');
+    if (cleanSub) {
+      const subY = hasMetric ? 1120 : 1030;
+      const subWrapped = wrapHeadlineLines(cleanSub, 26, 2)
+        .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
+        .join('\\N');
+      dialogues.push(
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionSubtext,,0,0,0,,{\\an5\\move(540,${subY + 26},540,${subY},280,560)\\fad(260,140)}${subWrapped}`,
+      );
+    }
+  }
+
+  // 3. Spoken Captions synced to exact per-scene boundaries + optional Top Hook
+  const captionAss = buildReelAssContent({
+    scriptText: params.scenes.map((s) => s.narration).join(' '),
+    durationSec: params.totalDurationSec,
+    bengaliFont: params.bengaliFont,
+    latinFont: params.latinFont,
+    subtitleOptions: {
+      ...params.subtitleOptions,
+      segments: params.scenes
+        .filter((s) => s.narration.trim() && s.endSec > s.startSec)
+        .map((s) => ({ text: s.narration, startSec: s.startSec, endSec: s.endSec })),
+    },
+    hookOverlay: params.hookOverlay,
+  });
+
+  // Merge dialogues & Hook styles if present
+  const baseStyles = [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    'PlayResX: 1080',
+    'PlayResY: 1920',
+    'WrapStyle: 1',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    'Style: MotionShape,Arial,20,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1',
+    `Style: MotionBadge,${params.bengaliFont},38,&H000F172A,&H000000FF,&H0015CCFA,&HFF15CCFA,-1,0,0,0,100,100,0,0,3,12,0,5,60,60,0,1`,
+    `Style: MotionMetric,${params.bengaliFont},114,&H001AE5FF,&H000000FF,&H000B1120,&H80000000,-1,0,0,0,100,100,0,0,1,4,2,5,60,60,0,1`,
+    `Style: MotionHeadline,${params.bengaliFont},74,&H00FFFFFF,&H000000FF,&H000B1120,&H80000000,-1,0,0,0,100,100,0,0,1,3,1.5,5,96,96,0,1`,
+    `Style: MotionSubtext,${params.bengaliFont},46,&H00E2E8F0,&H000000FF,&H000B1120,&H80000000,0,0,0,0,100,100,0,0,1,2,1,5,104,104,0,1`,
+  ];
+
+  const extraStyles: string[] = [];
+  const extraDialogues: string[] = [];
+  if (captionAss) {
+    for (const line of captionAss.split(/\r?\n/)) {
+      if (line.startsWith('Style: ReelCaption,') || line.startsWith('Style: TopHook,')) {
+        extraStyles.push(line);
+      } else if (line.startsWith('Dialogue:')) {
+        extraDialogues.push(line);
+      }
+    }
+  }
+
+  return [
+    ...baseStyles,
+    ...extraStyles,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+    ...dialogues,
+    ...extraDialogues,
+    '',
+  ].join('\n');
+}
+
+/**
+ * Renders a genuine 30fps 1080x1920 Motion Graphics Reel MP4 with drifting glowing aurora grid,
+ * floating translucent motion cards, kinetic Bengali typography, animated data bars, and synced voice.
+ */
+export async function renderMotionGraphicsReel(params: {
+  scenes: MotionGraphicRenderScene[];
+  audioPath: string;
+  sceneDurationsSec: number[];
+  outputPath: string;
+  tempDir: string;
+  backdropTheme?: ReelMotionBackdropTheme;
+  subtitleOptions?: ReelSubtitleOptions;
+  hookOverlay?: ReelHookOverlayOptions;
+  watermark?: ReelWatermarkOptions;
+  colorLook?: ReelColorLook;
+  audioMix?: ReelAudioMixOptions;
+  fastPreset?: boolean;
+}): Promise<string> {
+  if (params.scenes.length === 0) {
+    throw new Error('At least one motion scene is required to render Motion Graphics Reel');
+  }
+
+  const totalAudioDur = await getAudioDurationSec(params.audioPath);
+  const rawDurations = params.sceneDurationsSec.length === params.scenes.length
+    ? params.sceneDurationsSec
+    : params.scenes.map((s) => s.durationSec || 5);
+  const sumDur = rawDurations.reduce((acc, d) => acc + Math.max(0.5, d), 0) || totalAudioDur;
+  const scaledDurations = rawDurations.map((d) => (totalAudioDur * Math.max(0.5, d)) / sumDur);
+
+  let cursor = 0;
+  const timelineScenes = params.scenes.map((sc, idx) => {
+    const startSec = cursor;
+    const endSec = idx === params.scenes.length - 1 ? totalAudioDur : cursor + scaledDurations[idx];
+    cursor = endSec;
+    return {
+      badge: sc.badge,
+      headline: sc.headline,
+      subtext: sc.subtext,
+      metricValue: sc.metricValue,
+      narration: sc.narration,
+      startSec,
+      endSec,
+    };
+  });
+
+  const overlayFonts = await getActiveOverlayFonts();
+  const assContent = buildMotionGraphicsAssContent({
+    scenes: timelineScenes,
+    totalDurationSec: totalAudioDur,
+    bengaliFont: overlayFonts.bengaliFont,
+    latinFont: overlayFonts.englishFont,
+    backdropTheme: params.backdropTheme,
+    subtitleOptions: params.subtitleOptions,
+    hookOverlay: params.hookOverlay,
+  });
+
+  const assPath = path.join(params.tempDir, 'motion-graphics.ass');
+  await fs.writeFile(assPath, assContent, 'utf8');
+
+  const theme =
+    MOTION_BACKDROP_PALETTES[params.backdropTheme || 'indigo_aurora'] ||
+    MOTION_BACKDROP_PALETTES.indigo_aurora;
+  const fps = 30;
+  const durStr = totalAudioDur.toFixed(2);
+
+  // Inputs: [0]=grid base canvas, [1]=aurora orb 1, [2]=aurora orb 2, [3]=voice audio, +optional watermark/music
+  const inputArgs: string[] = [
+    '-f',
+    'lavfi',
+    '-t',
+    durStr,
+    '-i',
+    `color=c=${theme.bgHex}:s=1080x1920:r=${fps},drawgrid=w=96:h=96:t=1:c=#FFFFFF@0.045`,
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=#000000@0.0:s=700x700:r=${fps}:d=0.05`,
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=${theme.glow1Hex}@0.42:s=360x360:r=${fps}:d=0.05`,
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=${theme.glow2Hex}@0.36:s=340x340:r=${fps}:d=0.05`,
+    '-i',
+    params.audioPath,
+  ];
+  const audioInputIdx = 4;
+  const { watermarkInputIdx, musicInputIdx, hasMusic, customMusicPath } =
+    appendAudioInputsForRender({
+      inputArgs,
+      nextInputIdx: 5,
+      totalAudioDur,
+      watermark: params.watermark,
+      audioMix: params.audioMix,
+    });
+
+  const filterParts: string[] = [
+    '[1:v]format=rgba[padA]',
+    '[1:v]format=rgba[padB]',
+    '[2:v]format=rgba[c1]',
+    '[3:v]format=rgba[c2]',
+    '[padA][c1]overlay=170:170,gblur=sigma=85,loop=loop=-1:size=1:start=0[orb1]',
+    '[padB][c2]overlay=180:180,gblur=sigma=85,loop=loop=-1:size=1:start=0[orb2]',
+    `[0:v][orb1]overlay=x='170+210*sin(0.55*t)':y='180+190*cos(0.45*t)':shortest=1[bg1]`,
+    `[bg1][orb2]overlay=x='210+200*cos(0.42*t)':y='960+240*sin(0.52*t)':shortest=1[bg2]`,
+  ];
+
+  let videoOutLabel = 'bg2';
+  const colorFilter = buildColorLookFilter(params.colorLook);
+  if (colorFilter) {
+    filterParts.push(`[${videoOutLabel}]${colorFilter}[vgraded]`);
+    videoOutLabel = 'vgraded';
+  }
+
+  videoOutLabel = buildWatermarkOverlayFilter({
+    videoOutLabel,
+    watermarkInputIdx,
+    watermark: params.watermark,
+    filterParts,
+  });
+
+  filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)},format=yuv420p[vout]`);
+  videoOutLabel = 'vout';
+
+  const audioMapTarget = buildAudioMixFilterGraph({
+    audioInputIdx,
+    musicInputIdx,
+    totalAudioDur,
+    customMusicPath,
+    hasMusic,
+    audioMix: params.audioMix,
+    filterParts,
+  });
+
+  await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
+  try {
+    await runFfmpeg([
+      '-y',
+      ...inputArgs,
+      '-filter_complex',
+      filterParts.join(';'),
+      '-map',
+      `[${videoOutLabel}]`,
+      '-map',
+      audioMapTarget,
+      '-c:v',
+      'libx264',
+      '-preset',
+      params.fastPreset ? 'ultrafast' : 'veryfast',
+      '-c:a',
+      'aac',
+      '-b:a',
+      '128k',
+      '-movflags',
+      '+faststart',
+      '-shortest',
+      params.outputPath,
+    ]);
+  } finally {
+    await fs.rm(assPath, { force: true }).catch(() => undefined);
+  }
+
+  return params.outputPath;
 }
 
 function buildColorLookFilter(look?: ReelColorLook): string | null {
@@ -652,44 +1175,14 @@ export async function renderReelVideo(params: {
 
   const audioInputIdx = n;
   inputArgs.push('-i', params.audioPath);
-  let nextInputIdx = n + 1;
-
-  const hasWatermark =
-    Boolean(params.watermark?.imagePath) && existsSync(params.watermark!.imagePath!);
-  let watermarkInputIdx = -1;
-  if (hasWatermark) {
-    watermarkInputIdx = nextInputIdx;
-    nextInputIdx += 1;
-    inputArgs.push('-i', params.watermark!.imagePath!);
-  }
-
-  const customMusicPath =
-    params.audioMix?.musicPath && existsSync(params.audioMix.musicPath)
-      ? params.audioMix.musicPath
-      : '';
-  const musicPreset = params.audioMix?.musicPreset || (customMusicPath ? 'custom' : 'none');
-  const hasMusic = Boolean(customMusicPath) || musicPreset === 'ambient_warm' || musicPreset === 'ambient_calm';
-  let musicInputIdx = -1;
-  if (customMusicPath) {
-    musicInputIdx = nextInputIdx;
-    nextInputIdx += 1;
-    inputArgs.push('-stream_loop', '-1', '-i', customMusicPath);
-  } else if (musicPreset === 'ambient_warm' || musicPreset === 'ambient_calm') {
-    musicInputIdx = nextInputIdx;
-    nextInputIdx += 1;
-    const expr =
-      musicPreset === 'ambient_warm'
-        ? '0.16*sin(2*PI*220*t)+0.11*sin(2*PI*277.18*t)+0.09*sin(2*PI*329.63*t)'
-        : '0.14*sin(2*PI*196*t)+0.11*sin(2*PI*246.94*t)+0.09*sin(2*PI*293.66*t)';
-    inputArgs.push(
-      '-f',
-      'lavfi',
-      '-t',
-      totalAudioDur.toFixed(2),
-      '-i',
-      `aevalsrc=${expr}:s=44100`,
-    );
-  }
+  const { watermarkInputIdx, musicInputIdx, hasMusic, customMusicPath } =
+    appendAudioInputsForRender({
+      inputArgs,
+      nextInputIdx: n + 1,
+      totalAudioDur,
+      watermark: params.watermark,
+      audioMix: params.audioMix,
+    });
 
   let videoOutLabel = 'v0';
   if (n >= 2 && transition !== 'none') {
@@ -721,24 +1214,12 @@ export async function renderReelVideo(params: {
     videoOutLabel = 'vgraded';
   }
 
-  if (watermarkInputIdx >= 0) {
-    const wmSize = params.watermark?.size === 'medium' ? 190 : 130;
-    const wmOpacity = Math.min(1, Math.max(0.2, params.watermark?.opacity ?? 0.8));
-    const pos = params.watermark?.position || 'top-right';
-    const overlayXY =
-      pos === 'top-left'
-        ? '44:64'
-        : pos === 'bottom-right'
-          ? 'W-w-44:H-h-170'
-          : pos === 'bottom-left'
-            ? '44:H-h-170'
-            : 'W-w-44:64';
-    filterParts.push(
-      `[${watermarkInputIdx}:v]scale=${wmSize}:-1,format=rgba,colorchannelmixer=aa=${wmOpacity.toFixed(2)}[wm]`,
-    );
-    filterParts.push(`[${videoOutLabel}][wm]overlay=${overlayXY}[vwm]`);
-    videoOutLabel = 'vwm';
-  }
+  videoOutLabel = buildWatermarkOverlayFilter({
+    videoOutLabel,
+    watermarkInputIdx,
+    watermark: params.watermark,
+    filterParts,
+  });
 
   if (hasSubs) {
     filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)},format=yuv420p[vout]`);
@@ -748,22 +1229,15 @@ export async function renderReelVideo(params: {
     videoOutLabel = 'vout';
   }
 
-  const voiceVol = Math.min(1.5, Math.max(0.5, params.audioMix?.voiceVolume ?? 1));
-  const musicVol = Math.min(0.6, Math.max(0.04, params.audioMix?.musicVolume ?? 0.16));
-  let audioMapTarget = `${audioInputIdx}:a`;
-  if (hasMusic && musicInputIdx >= 0) {
-    const fadeOutStart = Math.max(0, totalAudioDur - 0.8).toFixed(2);
-    const lowpassExpr = customMusicPath ? '' : 'lowpass=f=650,';
-    filterParts.push(`[${audioInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,volume=${voiceVol.toFixed(2)}[avoice]`);
-    filterParts.push(
-      `[${musicInputIdx}:a]aresample=44100,aformat=channel_layouts=mono,${lowpassExpr}atrim=duration=${totalAudioDur.toFixed(2)},afade=t=in:st=0:d=0.6,afade=t=out:st=${fadeOutStart}:d=0.8,volume=${musicVol.toFixed(2)}[amusic]`,
-    );
-    filterParts.push('[avoice][amusic]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[aout]');
-    audioMapTarget = '[aout]';
-  } else if (Math.abs(voiceVol - 1) >= 0.02) {
-    filterParts.push(`[${audioInputIdx}:a]volume=${voiceVol.toFixed(2)}[aout]`);
-    audioMapTarget = '[aout]';
-  }
+  const audioMapTarget = buildAudioMixFilterGraph({
+    audioInputIdx,
+    musicInputIdx,
+    totalAudioDur,
+    customMusicPath,
+    hasMusic,
+    audioMix: params.audioMix,
+    filterParts,
+  });
 
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
   try {

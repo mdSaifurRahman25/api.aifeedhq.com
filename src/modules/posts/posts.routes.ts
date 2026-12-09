@@ -4,11 +4,13 @@ import { requireAuth } from '../../middleware/requireAuth.js';
 import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
   cancelQueuedPostHandler,
+  generateMotionScriptsHandler,
   generatePostPreviewHandler,
   generateReelSlideImageHandler,
   generateReelSlideScriptsHandler,
   getDashboardMetricsHandler,
   getPostLogsHandler,
+  renderMotionReelPreviewHandler,
   renderReelPreviewHandler,
   scheduleBulkPostsHandler,
   schedulePostHandler,
@@ -56,6 +58,16 @@ postsRouter.post(
   '/reel/render-preview',
   rateLimitByTenant({ keyPrefix: 'posts-reel-render', limit: 15, windowSeconds: 60 }),
   renderReelPreviewHandler,
+);
+postsRouter.post(
+  '/reel/motion-scripts',
+  rateLimitByTenant({ keyPrefix: 'posts-reel-motion-scripts', limit: 30, windowSeconds: 60 }),
+  generateMotionScriptsHandler,
+);
+postsRouter.post(
+  '/reel/render-motion-preview',
+  rateLimitByTenant({ keyPrefix: 'posts-reel-render-motion', limit: 20, windowSeconds: 60 }),
+  renderMotionReelPreviewHandler,
 );
 postsRouter.post(
   '/schedule',

@@ -877,6 +877,179 @@ export async function generateReelSlidePlanFromVoice(params: {
   });
 }
 
+export interface MotionGraphicScenePlanItem {
+  badge: string;
+  headline: string;
+  subtext: string;
+  metricValue?: string;
+  narration: string;
+  durationSec: number;
+}
+
+export interface ReelMotionScriptDraft {
+  caption: string;
+  voiceoverScript: string;
+  motionScenes: MotionGraphicScenePlanItem[];
+}
+
+function normalizeMotionGraphicScenes(
+  rawScenes:
+    | Array<{
+        badge?: string;
+        headline?: string;
+        subtext?: string;
+        metricValue?: string;
+        narration?: string;
+        durationSec?: number;
+      }>
+    | undefined,
+  topic: string,
+  fallbackNarration: string,
+): MotionGraphicScenePlanItem[] {
+  const valid = (rawScenes || [])
+    .map((sc, idx) => ({
+      badge: sanitizeSocialPlainText(typeof sc.badge === 'string' && sc.badge.trim() ? sc.badge : `STEP 0${idx + 1}`),
+      headline: sanitizeSocialPlainText(
+        typeof sc.headline === 'string' && sc.headline.trim() ? sc.headline : topic,
+      ),
+      subtext: sanitizeSocialPlainText(typeof sc.subtext === 'string' ? sc.subtext : ''),
+      metricValue:
+        typeof sc.metricValue === 'string' && sc.metricValue.trim()
+          ? sanitizeSocialPlainText(sc.metricValue)
+          : undefined,
+      narration: sanitizeSocialPlainText(typeof sc.narration === 'string' ? sc.narration : ''),
+      durationSec:
+        typeof sc.durationSec === 'number' && Number.isFinite(sc.durationSec)
+          ? Math.min(20, Math.max(3, Math.round(sc.durationSec)))
+          : 6,
+    }))
+    .filter((s) => Boolean(s.headline || s.narration));
+
+  if (valid.length === 0) {
+    return [
+      {
+        badge: 'KEY POINT',
+        headline: sanitizeSocialPlainText(topic),
+        subtext: '',
+        narration: sanitizeSocialPlainText(fallbackNarration),
+        durationSec: 8,
+      },
+    ];
+  }
+  return valid.slice(0, 8);
+}
+
+/**
+ * Generates a spoken voiceover script + structured Kinetic Motion Graphics scenes
+ * (badge, big stat/metric, punchy headline, takeaway subtext, and synced narration).
+ */
+export async function generateMotionGraphicsScript(params: {
+  brainContent: string;
+  topic: string;
+  instructions?: string;
+  sceneCount?: number;
+}): Promise<ReelMotionScriptDraft> {
+  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const count = Math.min(8, Math.max(2, Math.round(params.sceneCount || 4)));
+  const userPrompt = [
+    `Task: Design a ${count}-scene animated Motion Graphics explainer Reel (25-40s spoken): spoken voiceover script, clean social caption, and ordered kinetic typography cards.`,
+    `Post_Topic: ${params.topic.trim()}`,
+    `Target Scene Count: ${count}`,
+    params.instructions?.trim()
+      ? `Additional Direction: ${params.instructions.trim()}`
+      : '',
+    '- VOICEOVER RULES: Write `voiceoverScript` in natural spoken language matching Client Workspace AI Brain (no hashtags, emojis, bullet stars, or markdown).',
+    '- CAPTION RULES: Write clean plain-text `caption` with 4-6 hashtags at bottom.',
+    `- MOTION CARD RULES: Split \`voiceoverScript\` across ${count} ordered cards. For each card provide:`,
+    '  * `badge`: crisp 1-3 word kicker (e.g. "ধাপ ০১", "মূল সূত্র", "সতর্কতা")',
+    '  * `metricValue`: optional short eye-catching number/stat/figure (e.g. "50%", "৳৫,০০০", "3x", or "" when not applicable)',
+    '  * `headline`: punchy 3-6 word animated card title (same language as voiceover, no hashtags/emojis)',
+    '  * `subtext`: crisp 4-10 word takeaway line below the headline',
+    '  * `narration`: the exact spoken sentences heard while this card animates on screen',
+    '',
+    'Return ONLY valid JSON:',
+    '{"caption": "...", "voiceoverScript": "...", "scenes": [{"badge": "...", "metricValue": "50%", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 7}]}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { content } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  const parsed = parseJsonObject<{
+    caption?: string;
+    voiceoverScript?: string;
+    scenes?: Array<{
+      badge?: string;
+      headline?: string;
+      subtext?: string;
+      metricValue?: string;
+      narration?: string;
+      durationSec?: number;
+    }>;
+  }>(content);
+
+  const caption = sanitizeSocialPlainText(parsed.caption || params.topic);
+  const voiceoverScript = sanitizeSocialPlainText(
+    parsed.voiceoverScript || parsed.caption || params.topic,
+  )
+    .replace(/#[^\s#]+/g, '')
+    .replace(/\s+\n/g, '\n')
+    .trim();
+
+  return {
+    caption,
+    voiceoverScript,
+    motionScenes: normalizeMotionGraphicScenes(parsed.scenes, params.topic, voiceoverScript),
+  };
+}
+
+/**
+ * Re-syncs an edited voiceover script into ordered Motion Graphics kinetic scenes.
+ */
+export async function syncMotionGraphicsFromVoice(params: {
+  brainContent: string;
+  topic: string;
+  voiceoverScript: string;
+  sceneCount?: number;
+  instructions?: string;
+}): Promise<MotionGraphicScenePlanItem[]> {
+  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const count = Math.min(8, Math.max(2, Math.round(params.sceneCount || 4)));
+  const userPrompt = [
+    `Post_Topic: ${params.topic.trim()}`,
+    `Target Scene Count: ${count}`,
+    params.instructions?.trim() ? `Additional Direction: ${params.instructions.trim()}` : '',
+    `Voiceover_Script:\n${params.voiceoverScript.trim()}`,
+    'Split the exact Voiceover_Script in order across kinetic motion cards (`badge`, `metricValue`, `headline`, `subtext`, `narration`, `durationSec`).',
+    '',
+    'Return ONLY valid JSON:',
+    '{"scenes": [{"badge": "...", "metricValue": "", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 6}]}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const { content } = await runTextCompletion([
+    { role: 'system', content: systemPrompt },
+    { role: 'user', content: userPrompt },
+  ]);
+
+  const parsed = parseJsonObject<{
+    scenes?: Array<{
+      badge?: string;
+      headline?: string;
+      subtext?: string;
+      metricValue?: string;
+      narration?: string;
+      durationSec?: number;
+    }>;
+  }>(content);
+
+  return normalizeMotionGraphicScenes(parsed.scenes, params.topic, params.voiceoverScript);
+}
+
 export interface SuggestedTopicItem {
   postType: PostType;
   topic: string;
