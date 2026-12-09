@@ -60,6 +60,11 @@ import {
   resolveFfmpegBinary,
 } from '../modules/content/ffmpeg.service.js';
 import {
+  BUILT_IN_FINANCE_SCENES,
+  matchFinanceSceneForText,
+  resolveFinanceSceneAssetPath,
+} from '../modules/content/financeLibrary.js';
+import {
   resolveEdgeVoiceForText,
   resolveWorkspaceVoiceOverride,
   synthesizeSpeech,
@@ -868,6 +873,53 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       });
       const circleStat = await fs.stat(circleMp4);
       assert.ok(circleStat.size > 5000);
+
+      // Verify all 30 built-in Personal Finance scenes exist + match Bengali voice lines + render animated scene + FX
+      assert.equal(BUILT_IN_FINANCE_SCENES.length, 30);
+      for (const fv of BUILT_IN_FINANCE_SCENES) {
+        assert.ok(resolveFinanceSceneAssetPath(fv.id), `Missing asset file for ${fv.id}`);
+      }
+      const rainMatch = matchFinanceSceneForText('বাইরে বৃষ্টি পড়লে ছাতা ও জরুরি সঞ্চয় কাজে লাগে', 0);
+      assert.equal(rainMatch.sceneVisualId, 'fin-29');
+      assert.equal(rainMatch.visualEffect, 'rain');
+      const bankMatch = matchFinanceSceneForText('ব্যাংকে গিয়ে এফডিআর করলে টাকা সুরক্ষিত থাকে', 1);
+      assert.ok(['fin-01', 'fin-03'].includes(bankMatch.sceneVisualId));
+
+      const comboFxMp4 = path.join(tmpDir, 'test-finance-fx.mp4');
+      await renderMotionGraphicsReel({
+        scenes: [
+          {
+            headline: 'বৃষ্টি ও ছাতা',
+            narration: 'বাইরে বৃষ্টি পড়লে আগে ছাতা রেডি রাখুন।',
+            durationSec: 1.5,
+            imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01.png'),
+            talkImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01-talk.png'),
+            sceneVisualPath: resolveFinanceSceneAssetPath('fin-29'),
+            visualEffect: 'rain',
+            imageLayout: 'mascot',
+          },
+          {
+            headline: 'বড় আর্থিক লাভ',
+            narration: 'সঠিক সঞ্চয়ে সম্পদ দ্রুত বাড়বে।',
+            durationSec: 1.5,
+            imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01.png'),
+            talkImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01-talk.png'),
+            sceneVisualPath: resolveFinanceSceneAssetPath('fin-05'),
+            visualEffect: 'money_rise',
+            imageLayout: 'mascot',
+          },
+        ],
+        audioPath: lipVoiceMp3,
+        sceneDurationsSec: [1.5, 1.5],
+        fixedCardDurationSec: 0,
+        stageMode: 'character',
+        layoutPreset: 'corner_middle',
+        outputPath: comboFxMp4,
+        tempDir: tmpDir,
+        fastPreset: true,
+      });
+      const comboFxStat = await fs.stat(comboFxMp4);
+      assert.ok(comboFxStat.size > 5000);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }

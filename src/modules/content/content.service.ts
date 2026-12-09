@@ -45,6 +45,12 @@ import {
   renderStoryMedia,
 } from './ffmpeg.service.js';
 import {
+  isBuiltInFinanceSceneId,
+  ReelSceneVisualEffect,
+  resolveFinanceSceneAssetPath,
+  VALID_SCENE_EFFECTS,
+} from './financeLibrary.js';
+import {
   generateImage,
   getAvailableImageProvider,
   ImageAspectRatio,
@@ -909,17 +915,28 @@ export async function renderMotionGraphicsReelAsset(params: {
       ),
     ]);
 
-    const resolvedScenes = params.scenes.map((sc, idx) => ({
-      ...sc,
-      imagePath: resolvedSceneImages[idx]?.imagePath,
-      halfImagePath: resolvedSceneImages[idx]?.halfImagePath,
-      talkImagePath: resolvedSceneImages[idx]?.talkImagePath,
-      imageLayout:
-        sc.imageLayout ||
-        (sc.presetCharacterId && !sc.imagePath && !sc.imageUrl && !sc.imageDataUrl
-          ? 'mascot'
-          : undefined),
-    }));
+    const resolvedScenes = params.scenes.map((sc, idx) => {
+      const sceneVisualPath = isBuiltInFinanceSceneId(sc.sceneVisualId)
+        ? resolveFinanceSceneAssetPath(sc.sceneVisualId)
+        : undefined;
+      const visualEffect: ReelSceneVisualEffect | undefined =
+        sc.visualEffect && VALID_SCENE_EFFECTS.has(sc.visualEffect)
+          ? sc.visualEffect
+          : undefined;
+      return {
+        ...sc,
+        imagePath: resolvedSceneImages[idx]?.imagePath,
+        halfImagePath: resolvedSceneImages[idx]?.halfImagePath,
+        talkImagePath: resolvedSceneImages[idx]?.talkImagePath,
+        sceneVisualPath,
+        visualEffect,
+        imageLayout:
+          sc.imageLayout ||
+          (sc.presetCharacterId && !sc.imagePath && !sc.imageUrl && !sc.imageDataUrl
+            ? 'mascot'
+            : undefined),
+      };
+    });
 
     const filename = `${jobId}.mp4`;
     const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);

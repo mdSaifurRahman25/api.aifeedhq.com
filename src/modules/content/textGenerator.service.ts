@@ -5,6 +5,13 @@ import {
   getActiveTextModels,
 } from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
+import {
+  buildFinanceScenePromptCatalog,
+  isBuiltInFinanceSceneId,
+  matchFinanceSceneForText,
+  ReelSceneVisualEffect,
+  VALID_SCENE_EFFECTS,
+} from './financeLibrary.js';
 
 export type TextProvider = 'openrouter' | 'deepseek' | 'gemini';
 
@@ -884,6 +891,8 @@ export interface MotionGraphicScenePlanItem {
   metricValue?: string;
   narration: string;
   durationSec: number;
+  sceneVisualId?: string;
+  visualEffect?: ReelSceneVisualEffect;
 }
 
 export interface ReelMotionScriptDraft {
@@ -901,38 +910,70 @@ function normalizeMotionGraphicScenes(
         metricValue?: string;
         narration?: string;
         durationSec?: number;
+        sceneVisualId?: string;
+        visualEffect?: string;
       }>
     | undefined,
   topic: string,
   fallbackNarration: string,
 ): MotionGraphicScenePlanItem[] {
+  const usedVisualIds = new Set<string>();
   const valid = (rawScenes || [])
-    .map((sc, idx) => ({
-      badge: sanitizeSocialPlainText(typeof sc.badge === 'string' && sc.badge.trim() ? sc.badge : `STEP 0${idx + 1}`),
-      headline: sanitizeSocialPlainText(
+    .map((sc, idx) => {
+      const headline = sanitizeSocialPlainText(
         typeof sc.headline === 'string' && sc.headline.trim() ? sc.headline : topic,
-      ),
-      subtext: sanitizeSocialPlainText(typeof sc.subtext === 'string' ? sc.subtext : ''),
-      metricValue:
-        typeof sc.metricValue === 'string' && sc.metricValue.trim()
-          ? sanitizeSocialPlainText(sc.metricValue)
-          : undefined,
-      narration: sanitizeSocialPlainText(typeof sc.narration === 'string' ? sc.narration : ''),
-      durationSec:
-        typeof sc.durationSec === 'number' && Number.isFinite(sc.durationSec)
-          ? Math.min(20, Math.max(3, Math.round(sc.durationSec)))
-          : 5,
-    }))
+      );
+      const subtext = sanitizeSocialPlainText(typeof sc.subtext === 'string' ? sc.subtext : '');
+      const narration = sanitizeSocialPlainText(typeof sc.narration === 'string' ? sc.narration : '');
+      const autoMatch = matchFinanceSceneForText(
+        `${narration} ${headline} ${subtext}`,
+        idx,
+        usedVisualIds,
+      );
+      const aiVisualId =
+        typeof sc.sceneVisualId === 'string' && isBuiltInFinanceSceneId(sc.sceneVisualId)
+          ? sc.sceneVisualId.trim()
+          : '';
+      const resolvedVisualId = aiVisualId || autoMatch.sceneVisualId;
+      usedVisualIds.add(resolvedVisualId);
+      const aiEffect =
+        typeof sc.visualEffect === 'string' &&
+        VALID_SCENE_EFFECTS.has(sc.visualEffect.trim() as ReelSceneVisualEffect)
+          ? (sc.visualEffect.trim() as ReelSceneVisualEffect)
+          : autoMatch.visualEffect;
+
+      return {
+        badge: sanitizeSocialPlainText(typeof sc.badge === 'string' && sc.badge.trim() ? sc.badge : `STEP 0${idx + 1}`),
+        headline,
+        subtext,
+        metricValue:
+          typeof sc.metricValue === 'string' && sc.metricValue.trim()
+            ? sanitizeSocialPlainText(sc.metricValue)
+            : undefined,
+        narration,
+        durationSec:
+          typeof sc.durationSec === 'number' && Number.isFinite(sc.durationSec)
+            ? Math.min(20, Math.max(3, Math.round(sc.durationSec)))
+            : 5,
+        sceneVisualId: resolvedVisualId,
+        visualEffect: aiEffect,
+      };
+    })
     .filter((s) => Boolean(s.headline || s.narration));
 
   if (valid.length === 0) {
+    const cleanTopic = sanitizeSocialPlainText(topic);
+    const cleanNarration = sanitizeSocialPlainText(fallbackNarration);
+    const autoMatch = matchFinanceSceneForText(`${cleanNarration} ${cleanTopic}`, 0);
     return [
       {
         badge: 'KEY POINT',
-        headline: sanitizeSocialPlainText(topic),
+        headline: cleanTopic,
         subtext: '',
-        narration: sanitizeSocialPlainText(fallbackNarration),
+        narration: cleanNarration,
         durationSec: 5,
+        sceneVisualId: autoMatch.sceneVisualId,
+        visualEffect: autoMatch.visualEffect,
       },
     ];
   }
@@ -941,7 +982,7 @@ function normalizeMotionGraphicScenes(
 
 /**
  * Generates a spoken voiceover script + structured Kinetic Motion Graphics scenes
- * (badge, big stat/metric, punchy headline, takeaway subtext, and synced narration).
+ * (badge, big stat/metric, punchy headline, takeaway subtext, and auto-matched 2D finance visuals).
  */
 export async function generateMotionGraphicsScript(params: {
   brainContent: string;
@@ -955,7 +996,7 @@ export async function generateMotionGraphicsScript(params: {
       ? Math.min(20, Math.max(2, Math.round(params.sceneCount)))
       : 8;
   const userPrompt = [
-    `Task: Design a ${count}-card rapid-paced animated Motion Graphics explainer Reel (~5 seconds per card): spoken voiceover script, clean social caption, and ordered kinetic typography cards.`,
+    `Task: Design a ${count}-card rapid-paced animated Motion Graphics explainer Reel (~5 seconds per card): spoken voiceover script, clean social caption, and ordered scenes paired with animated Central Library finance illustrations.`,
     `Post_Topic: ${params.topic.trim()}`,
     `Target Scene Count: ${count}`,
     params.instructions?.trim()
@@ -969,9 +1010,14 @@ export async function generateMotionGraphicsScript(params: {
     '  * `headline`: punchy 3-6 word animated card title (same language as voiceover, no hashtags/emojis)',
     '  * `subtext`: crisp 4-10 word takeaway line below the headline',
     '  * `narration`: the exact short spoken sentence (~5s) heard while this card animates on screen',
+    '  * `sceneVisualId`: pick the best matching ID (`fin-01`..`fin-30`) from the Central Library below matching what `narration` says',
+    '  * `visualEffect`: one of `none`, `rain`, `money_rise`, `sparkle`, `alert_pulse` fitting the emotion/meaning of `narration`',
+    '',
+    'Central 2D Finance Scene Library:',
+    buildFinanceScenePromptCatalog(),
     '',
     'Return ONLY valid JSON:',
-    '{"caption": "...", "voiceoverScript": "...", "scenes": [{"badge": "...", "metricValue": "50%", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5}]}',
+    '{"caption": "...", "voiceoverScript": "...", "scenes": [{"badge": "...", "metricValue": "50%", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5, "sceneVisualId": "fin-02", "visualEffect": "money_rise"}]}',
   ]
     .filter(Boolean)
     .join('\n');
@@ -991,6 +1037,8 @@ export async function generateMotionGraphicsScript(params: {
       metricValue?: string;
       narration?: string;
       durationSec?: number;
+      sceneVisualId?: string;
+      visualEffect?: string;
     }>;
   }>(content);
 
@@ -1010,7 +1058,7 @@ export async function generateMotionGraphicsScript(params: {
 }
 
 /**
- * Re-syncs an edited voiceover script into ordered Motion Graphics kinetic scenes.
+ * Re-syncs an edited voiceover script into ordered Motion Graphics kinetic scenes with auto-matched 2D library scenes.
  */
 export async function syncMotionGraphicsFromVoice(params: {
   brainContent: string;
@@ -1031,10 +1079,12 @@ export async function syncMotionGraphicsFromVoice(params: {
     `Target Scene Count: ${count}`,
     params.instructions?.trim() ? `Additional Direction: ${params.instructions.trim()}` : '',
     `Voiceover_Script:\n${params.voiceoverScript.trim()}`,
-    `Split the exact Voiceover_Script in order across ${count} crisp kinetic motion cards (~5s spoken per card) (\`badge\`, \`metricValue\`, \`headline\`, \`subtext\`, \`narration\`, \`durationSec\`).`,
+    `Split the exact Voiceover_Script in order across ${count} crisp kinetic motion scenes (~5s spoken per scene) (\`badge\`, \`metricValue\`, \`headline\`, \`subtext\`, \`narration\`, \`durationSec\`, \`sceneVisualId\`, \`visualEffect\`).`,
+    'Match each scene `sceneVisualId` (`fin-01`..`fin-30`) & `visualEffect` (`none`|`rain`|`money_rise`|`sparkle`|`alert_pulse`) to what the spoken `narration` says:',
+    buildFinanceScenePromptCatalog(),
     '',
     'Return ONLY valid JSON:',
-    '{"scenes": [{"badge": "...", "metricValue": "", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5}]}',
+    '{"scenes": [{"badge": "...", "metricValue": "", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5, "sceneVisualId": "fin-02", "visualEffect": "money_rise"}]}',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1052,6 +1102,8 @@ export async function syncMotionGraphicsFromVoice(params: {
       metricValue?: string;
       narration?: string;
       durationSec?: number;
+      sceneVisualId?: string;
+      visualEffect?: string;
     }>;
   }>(content);
 

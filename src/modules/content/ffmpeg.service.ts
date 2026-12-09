@@ -6,6 +6,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { getActiveOverlayFonts } from '../admin/platformSettings.service.js';
+import { ReelSceneVisualEffect } from './financeLibrary.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -230,6 +231,9 @@ export interface MotionGraphicRenderScene {
   imageDataUrl?: string;
   halfImageDataUrl?: string;
   presetCharacterId?: string;
+  sceneVisualId?: string;
+  sceneVisualPath?: string;
+  visualEffect?: ReelSceneVisualEffect;
   circleFrame?: boolean;
   imageLayout?: ReelMotionImageLayout;
 }
@@ -589,6 +593,107 @@ async function writeTransparentRgbaPng(
 }
 
 /**
+ * Generates a compact 540x960 RGBA sprite PNG for scene-synced ambient weather/motion FX
+ * ('rain', 'money_rise', 'sparkle', 'alert_pulse') in pure Node zlib (~5ms) with zero API cost.
+ */
+async function writeSceneEffectSpritePng(
+  filePath: string,
+  effect: Exclude<ReelSceneVisualEffect, 'none'>,
+): Promise<void> {
+  const width = 540;
+  const height = 960;
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+
+  const rowLen = 1 + width * 4;
+  const raw = Buffer.alloc(rowLen * height, 0);
+
+  const blendPixel = (x: number, y: number, r: number, g: number, b: number, a: number) => {
+    if (x < 0 || x >= width || y < 0 || y >= height || a <= 0) return;
+    const idx = y * rowLen + 1 + x * 4;
+    const oldA = raw[idx + 3];
+    if (a > oldA) {
+      raw[idx] = r;
+      raw[idx + 1] = g;
+      raw[idx + 2] = b;
+      raw[idx + 3] = Math.min(255, Math.round(a));
+    }
+  };
+
+  if (effect === 'rain') {
+    for (let i = 0; i < 42; i += 1) {
+      const bx = (i * 137 + 29) % (width - 20);
+      const by = (i * 211 + 47) % (height - 60);
+      const len = 34 + (i % 4) * 10;
+      for (let t = 0; t < len; t += 1) {
+        const px = Math.round(bx - t * 0.28);
+        const py = by + t;
+        const alpha = Math.round(185 * Math.sin((Math.PI * t) / len));
+        blendPixel(px, py, 125, 211, 252, alpha);
+        blendPixel(px + 1, py, 224, 242, 254, Math.round(alpha * 0.75));
+      }
+    }
+  } else if (effect === 'money_rise') {
+    for (let i = 0; i < 18; i += 1) {
+      const cx = (i * 151 + 43) % (width - 60) + 30;
+      const cy = (i * 227 + 71) % (height - 80) + 40;
+      const rad = 12 + (i % 3) * 5;
+      for (let dy = -rad; dy <= rad; dy += 1) {
+        for (let dx = -rad; dx <= rad; dx += 1) {
+          const d = Math.hypot(dx, dy);
+          if (d <= rad) {
+            const inner = d < rad * 0.65;
+            const alpha = Math.round((1 - d / rad) * 195 + (inner ? 35 : 0));
+            blendPixel(cx + dx, cy + dy, inner ? 253 : 245, inner ? 224 : 158, inner ? 71 : 11, alpha);
+          }
+        }
+      }
+    }
+  } else if (effect === 'sparkle') {
+    for (let i = 0; i < 24; i += 1) {
+      const cx = (i * 173 + 31) % (width - 40) + 20;
+      const cy = (i * 199 + 53) % (height - 40) + 20;
+      const arm = 10 + (i % 3) * 4;
+      for (let k = -arm; k <= arm; k += 1) {
+        const a = Math.round(215 * (1 - Math.abs(k) / arm));
+        blendPixel(cx + k, cy, 224, 242, 254, a);
+        blendPixel(cx, cy + k, 224, 242, 254, a);
+      }
+      for (let dy = -3; dy <= 3; dy += 1) {
+        for (let dx = -3; dx <= 3; dx += 1) {
+          blendPixel(cx + dx, cy + dy, 255, 255, 255, 230);
+        }
+      }
+    }
+  } else if (effect === 'alert_pulse') {
+    for (let y = 0; y < height; y += 1) {
+      for (let x = 0; x < width; x += 1) {
+        const ex = Math.min(x, width - 1 - x) / (width * 0.14);
+        const ey = Math.min(y, height - 1 - y) / (height * 0.1);
+        const edge = Math.min(ex, ey);
+        if (edge < 1) {
+          const alpha = Math.round((1 - edge) * (1 - edge) * 135);
+          blendPixel(x, y, 239, 68, 68, alpha);
+        }
+      }
+    }
+  }
+
+  const idatData = zlib.deflateSync(raw, { level: 1 });
+  const pngBuf = Buffer.concat([
+    sig,
+    writePngChunk('IHDR', ihdr),
+    writePngChunk('IDAT', idatData),
+    writePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  await fs.writeFile(filePath, pngBuf);
+}
+
+/**
  * Extracts frame-aligned (~66.7ms = 2 frames @ 30fps) 3-level speech intensity buckets:
  *   0 = Closed (silence / pause), 1 = Half Open (soft/mid syllables), 2 = Full Open (peak syllables)
  */
@@ -823,6 +928,7 @@ export function buildMotionGraphicsAssContent(params: {
   latinFont: string;
   stageMode?: ReelMotionStageMode;
   layoutPreset?: ReelCharacterLayoutPreset;
+  hasSceneVisuals?: boolean;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: ReelSubtitleOptions;
   hookOverlay?: ReelHookOverlayOptions;
@@ -992,6 +1098,7 @@ export function buildMotionGraphicsAssContent(params: {
     bengaliFont: params.bengaliFont,
     latinFont: params.latinFont,
     layoutPreset: stageMode === 'character' ? layoutPreset : undefined,
+    hasSceneVisuals: params.hasSceneVisuals,
     subtitleOptions: {
       ...params.subtitleOptions,
       position: resolvedSubtitlePos,
@@ -1131,6 +1238,13 @@ export async function renderMotionGraphicsReel(params: {
     });
   }
 
+  const hasAnySceneVisuals = timelineScenes.some((s) =>
+    Boolean(s.sceneVisualPath && existsSync(s.sceneVisualPath)),
+  );
+  const hasTalkingLipSync = timelineScenes.some((s) =>
+    Boolean(s.imagePath && s.talkImagePath && existsSync(s.talkImagePath)),
+  );
+
   const overlayFonts = await getActiveOverlayFonts();
   const assContent = buildMotionGraphicsAssContent({
     scenes: timelineScenes.map((s) => ({
@@ -1149,6 +1263,7 @@ export async function renderMotionGraphicsReel(params: {
     latinFont: overlayFonts.englishFont,
     stageMode,
     layoutPreset,
+    hasSceneVisuals: hasAnySceneVisuals,
     backdropTheme: params.backdropTheme,
     subtitleOptions: params.subtitleOptions,
     hookOverlay: params.hookOverlay,
@@ -1163,6 +1278,24 @@ export async function renderMotionGraphicsReel(params: {
         xExpr: 'W-w-68',
         yExpr: '1260-h+10*sin(2.6*t)',
       };
+    }
+    if (hasAnySceneVisuals && hasTalkingLipSync) {
+      if (hasCirclePortrait) {
+        if (layoutPreset === 'bottom_top') {
+          return { w: 500, h: 500, xExpr: '(W-w)/2', yExpr: 'H-h-115+6*sin(2.4*t)' };
+        }
+        if (layoutPreset === 'corner_middle') {
+          return { w: 540, h: 540, xExpr: 'W-w-36', yExpr: 'H-h-125+7*sin(2.4*t)' };
+        }
+        return { w: 480, h: 480, xExpr: '(W-w)/2', yExpr: '855+7*sin(2.4*t)' };
+      }
+      if (layoutPreset === 'bottom_top') {
+        return { w: 480, h: 572, xExpr: '(W-w)/2', yExpr: 'H-h-115+6*sin(2.4*t)' };
+      }
+      if (layoutPreset === 'corner_middle') {
+        return { w: 520, h: 620, xExpr: 'W-w-36', yExpr: 'H-h-125+7*sin(2.4*t)' };
+      }
+      return { w: 450, h: 536, xExpr: '(W-w)/2', yExpr: '830+7*sin(2.4*t)' };
     }
     if (hasCirclePortrait) {
       if (layoutPreset === 'bottom_top') {
@@ -1330,6 +1463,53 @@ export async function renderMotionGraphicsReel(params: {
     }
   }
 
+  // Deduplicated 2D Finance Scene illustrations (animated per active scene window)
+  const financeVisualWindows = new Map<string, string[]>();
+  for (const sc of timelineScenes) {
+    if (sc.sceneVisualPath && existsSync(sc.sceneVisualPath)) {
+      const list = financeVisualWindows.get(sc.sceneVisualPath) || [];
+      list.push(`between(t,${sc.startSec.toFixed(2)},${sc.endSec.toFixed(2)})`);
+      financeVisualWindows.set(sc.sceneVisualPath, list);
+    }
+  }
+  const financeVisualInputs: Array<{ inputIdx: number; enableExpr: string }> = [];
+  for (const [assetPath, windows] of financeVisualWindows.entries()) {
+    inputArgs.push('-i', assetPath);
+    financeVisualInputs.push({
+      inputIdx: imgInputCursor,
+      enableExpr: windows.join('+'),
+    });
+    imgInputCursor += 1;
+  }
+
+  // Scene-synced weather & motion particle FX sprites ('rain' | 'money_rise' | 'sparkle' | 'alert_pulse')
+  const effectWindows = new Map<Exclude<ReelSceneVisualEffect, 'none'>, string[]>();
+  for (const sc of timelineScenes) {
+    if (sc.visualEffect && sc.visualEffect !== 'none') {
+      const list = effectWindows.get(sc.visualEffect) || [];
+      list.push(`between(t,${sc.startSec.toFixed(2)},${sc.endSec.toFixed(2)})`);
+      effectWindows.set(sc.visualEffect, list);
+    }
+  }
+  const effectOverlayInputs: Array<{
+    effect: Exclude<ReelSceneVisualEffect, 'none'>;
+    inputIdx: number;
+    enableExpr: string;
+    filePath: string;
+  }> = [];
+  for (const [eff, windows] of effectWindows.entries()) {
+    const effPath = path.join(params.tempDir, `scene-fx-${eff}.png`);
+    await writeSceneEffectSpritePng(effPath, eff);
+    inputArgs.push('-i', effPath);
+    effectOverlayInputs.push({
+      effect: eff,
+      inputIdx: imgInputCursor,
+      enableExpr: windows.join('+'),
+      filePath: effPath,
+    });
+    imgInputCursor += 1;
+  }
+
   const filterParts: string[] = [
     "[1:v]format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='145*exp(-((X-320)*(X-320)+(Y-320)*(Y-320))/(2*112*112))',split=2[g1a][g1b]",
     '[g1a]loop=loop=-1:size=1:start=0[orbL1]',
@@ -1359,6 +1539,68 @@ export async function renderMotionGraphicsReel(params: {
   if (colorFilter) {
     filterParts.push(`[${videoOutLabel}]${colorFilter}[vgraded]`);
     videoOutLabel = 'vgraded';
+  }
+
+  for (let eIdx = 0; eIdx < effectOverlayInputs.length; eIdx += 1) {
+    const eff = effectOverlayInputs[eIdx];
+    const effLabel = `fxvis${eIdx}`;
+    const nextLabel = `vfx${eIdx}`;
+    if (eff.effect === 'alert_pulse') {
+      filterParts.push(
+        `[${eff.inputIdx}:v]scale=1080:1920,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${effLabel}]`,
+      );
+      filterParts.push(
+        `[${videoOutLabel}][${effLabel}]overlay=x='0':y='0':shortest=1:enable='${eff.enableExpr}'[${nextLabel}]`,
+      );
+    } else {
+      filterParts.push(
+        `[${eff.inputIdx}:v]scale=1080:1920,split=2[fxa${eIdx}][fxb${eIdx}]`,
+        `[fxa${eIdx}][fxb${eIdx}]vstack,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${effLabel}]`,
+      );
+      const xExpr = eff.effect === 'sparkle' ? `-18+18*sin(1.3*t)` : '0';
+      const yExpr =
+        eff.effect === 'rain'
+          ? `-1920+1920*(t*0.85-floor(t*0.85))`
+          : eff.effect === 'money_rise'
+            ? `0-1920*(t*0.24-floor(t*0.24))`
+            : `0-1920*(t*0.18-floor(t*0.18))`;
+      filterParts.push(
+        `[${videoOutLabel}][${effLabel}]overlay=x='${xExpr}':y='${yExpr}':shortest=1:enable='${eff.enableExpr}'[${nextLabel}]`,
+      );
+    }
+    videoOutLabel = nextLabel;
+  }
+
+  const sceneVisualPlacement = (() => {
+    if (!hasTalkingLipSync) {
+      if (layoutPreset === 'bottom_top') {
+        return { size: 540, xExpr: '(W-w)/2+10*cos(1.4*t)', yExpr: 'H-h-115+8*sin(2.1*t)' };
+      }
+      if (layoutPreset === 'corner_middle') {
+        return { size: 560, xExpr: 'W-w-36', yExpr: 'H-h-125+8*sin(2.1*t)' };
+      }
+      return { size: 760, xExpr: '(W-w)/2+12*cos(1.4*t)', yExpr: '(H-h)/2-90+10*sin(2.1*t)' };
+    }
+    if (layoutPreset === 'bottom_top') {
+      return { size: 460, xExpr: '(W-w)/2+8*cos(1.4*t)', yExpr: '155+10*sin(2.1*t)' };
+    }
+    if (layoutPreset === 'corner_middle') {
+      return { size: 500, xExpr: '(W-w)/2+8*cos(1.4*t)', yExpr: '155+10*sin(2.1*t)' };
+    }
+    return { size: 580, xExpr: '(W-w)/2+10*cos(1.4*t)', yExpr: '175+12*sin(2.1*t)' };
+  })();
+
+  for (let fvIdx = 0; fvIdx < financeVisualInputs.length; fvIdx += 1) {
+    const fv = financeVisualInputs[fvIdx];
+    const fvLabel = `fvis${fvIdx}`;
+    const nextLabel = `vfv${fvIdx}`;
+    filterParts.push(
+      `[${fv.inputIdx}:v]scale=${sceneVisualPlacement.size}:${sceneVisualPlacement.size}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${fvLabel}]`,
+    );
+    filterParts.push(
+      `[${videoOutLabel}][${fvLabel}]overlay=x='${sceneVisualPlacement.xExpr}':y='${sceneVisualPlacement.yExpr}':shortest=1:enable='${fv.enableExpr}'[${nextLabel}]`,
+    );
+    videoOutLabel = nextLabel;
   }
 
   videoOutLabel = buildWatermarkOverlayFilter({
@@ -1446,7 +1688,10 @@ export async function renderMotionGraphicsReel(params: {
       params.outputPath,
     ]);
   } finally {
-    await fs.rm(assPath, { force: true }).catch(() => undefined);
+    await Promise.all([
+      fs.rm(assPath, { force: true }).catch(() => undefined),
+      ...effectOverlayInputs.map((eff) => fs.rm(eff.filePath, { force: true }).catch(() => undefined)),
+    ]);
   }
 
   return params.outputPath;
@@ -1477,6 +1722,7 @@ export function buildReelAssContent(params: {
   bengaliFont: string;
   latinFont: string;
   layoutPreset?: ReelCharacterLayoutPreset;
+  hasSceneVisuals?: boolean;
   subtitleOptions?: ReelSubtitleOptions;
   hookOverlay?: ReelHookOverlayOptions;
 }): string {
@@ -1567,9 +1813,10 @@ export function buildReelAssContent(params: {
   if (params.layoutPreset === 'corner_middle') {
     fontSize = sizeMode === 'medium' ? 76 : 92;
     alignment = 8;
-    marginV = 640;
+    marginV = params.hasSceneVisuals ? 720 : 640;
   } else if (positionMode === 'top') {
-    fontSize = sizeMode === 'medium' ? 72 : 86;
+    fontSize = params.hasSceneVisuals ? (sizeMode === 'medium' ? 68 : 78) : sizeMode === 'medium' ? 72 : 86;
+    marginV = params.hasSceneVisuals ? 690 : 560;
   }
 
   let primaryColor = '&H00FFFFFF';
