@@ -209,6 +209,8 @@ export type ReelMotionBackdropTheme =
   | 'midnight_gold'
   | 'crimson_bold';
 
+export type ReelMotionImageLayout = 'spotlight' | 'mascot';
+
 export interface MotionGraphicRenderScene {
   badge?: string;
   headline: string;
@@ -216,6 +218,10 @@ export interface MotionGraphicRenderScene {
   metricValue?: string;
   narration: string;
   durationSec: number;
+  imagePath?: string;
+  imageUrl?: string;
+  imageDataUrl?: string;
+  imageLayout?: ReelMotionImageLayout;
 }
 
 export interface ReelHookOverlayOptions {
@@ -541,6 +547,8 @@ export function buildMotionGraphicsAssContent(params: {
     narration: string;
     startSec: number;
     endSec: number;
+    hasImage?: boolean;
+    imageLayout?: ReelMotionImageLayout;
   }>;
   totalDurationSec: number;
   bengaliFont: string;
@@ -572,6 +580,10 @@ export function buildMotionGraphicsAssContent(params: {
     const sceneEndTs = formatAssTimestamp(sc.endSec);
     const sceneMs = Math.max(600, Math.round((sc.endSec - sc.startSec) * 1000));
     const fillEndMs = Math.min(sceneMs - 150, 750);
+    const hasSpotlight = Boolean(sc.hasImage) && sc.imageLayout !== 'mascot';
+    const cardTop = hasSpotlight ? 290 : 470;
+    const cardBottom = hasSpotlight ? 1310 : 1230;
+    const barRowY = hasSpotlight ? 220 : 230;
 
     // Top step progress dots/pills
     const barW = Math.floor(880 / Math.max(1, n)) - 12;
@@ -581,18 +593,18 @@ export function buildMotionGraphicsAssContent(params: {
       const barAlpha = s < i ? '&H20&' : s === i ? '&H00&' : '&HC8&';
       const barColor = s <= i ? theme.metricAss : '&HFFFFFF&';
       dialogues.push(
-        `Dialogue: 1,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${barColor}\\alpha${barAlpha}\\p1}m ${bx1} 230 l ${bx2} 230 l ${bx2} 238 l ${bx1} 238{\\p0}`,
+        `Dialogue: 1,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${barColor}\\alpha${barAlpha}\\p1}m ${bx1} ${barRowY} l ${bx2} ${barRowY} l ${bx2} ${barRowY + 8} l ${bx1} ${barRowY + 8}{\\p0}`,
       );
     }
 
     // Floating translucent motion card rising into place
     dialogues.push(
-      `Dialogue: 1,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\move(0,48,0,0,0,320)\\fad(200,150)\\c&H1E293B&\\alpha&H48&\\bord2\\3c&HFFFFFF&\\3a&HC8&\\p1}m 76 470 l 1004 470 l 1004 1230 l 76 1230{\\p0}`,
+      `Dialogue: 1,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\move(0,48,0,0,0,320)\\fad(200,150)\\c&H1E293B&\\alpha&H48&\\bord2\\3c&HFFFFFF&\\3a&HC8&\\p1}m 76 ${cardTop} l 1004 ${cardTop} l 1004 ${cardBottom} l 76 ${cardBottom}{\\p0}`,
     );
 
     // Animated top accent line wiping left-to-right across card header
     dialogues.push(
-      `Dialogue: 2,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(76,466,80,484)\\t(60,${fillEndMs},\\clip(76,466,1004,484))\\p1}m 76 470 l 1004 470 l 1004 480 l 76 480{\\p0}`,
+      `Dialogue: 2,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(76,${cardTop - 4},80,${cardTop + 14})\\t(60,${fillEndMs},\\clip(76,${cardTop - 4},1004,${cardTop + 14}))\\p1}m 76 ${cardTop} l 1004 ${cardTop} l 1004 ${cardTop + 10} l 76 ${cardTop + 10}{\\p0}`,
     );
 
     // Spring pop badge kicker
@@ -603,8 +615,9 @@ export function buildMotionGraphicsAssContent(params: {
         params.bengaliFont,
         params.latinFont,
       );
+      const badgeY = hasSpotlight ? 360 : 560;
       dialogues.push(
-        `Dialogue: 3,${startTs},${sceneEndTs},MotionBadge,,0,0,0,,{\\an5\\pos(540,560)\\fscx70\\fscy70\\t(0,220,\\fscx110\\fscy110)\\t(220,340,\\fscx100\\fscy100)\\fad(160,120)}${badgeFormatted}`,
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionBadge,,0,0,0,,{\\an5\\pos(540,${badgeY})\\fscx70\\fscy70\\t(0,220,\\fscx110\\fscy110)\\t(220,340,\\fscx100\\fscy100)\\fad(160,120)}${badgeFormatted}`,
       );
     }
 
@@ -617,25 +630,33 @@ export function buildMotionGraphicsAssContent(params: {
         params.bengaliFont,
         params.latinFont,
       );
+      const metricY = hasSpotlight ? 810 : 700;
       dialogues.push(
-        `Dialogue: 3,${startTs},${sceneEndTs},MotionMetric,,0,0,0,,{\\an5\\pos(540,700)\\c${theme.metricAss}\\fscx55\\fscy55\\t(80,320,\\fscx114\\fscy114)\\t(320,460,\\fscx100\\fscy100)\\fad(180,140)}${metricFormatted}`,
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionMetric,,0,0,0,,{\\an5\\pos(540,${metricY})\\c${theme.metricAss}\\fscx55\\fscy55\\t(80,320,\\fscx114\\fscy114)\\t(320,460,\\fscx100\\fscy100)\\fad(180,140)}${metricFormatted}`,
       );
 
       // Animated data bar under metric
+      const dataBarY = metricY + 92;
       dialogues.push(
-        `Dialogue: 2,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c&HFFFFFF&\\alpha&HD0&\\p1}m 220 792 l 860 792 l 860 806 l 220 806{\\p0}`,
+        `Dialogue: 2,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c&HFFFFFF&\\alpha&HD0&\\p1}m 220 ${dataBarY} l 860 ${dataBarY} l 860 ${dataBarY + 14} l 220 ${dataBarY + 14}{\\p0}`,
       );
       const fillRatio = 0.55 + ((i % 3) * 0.18);
       const barEndX = Math.round(220 + 640 * Math.min(1, fillRatio));
       dialogues.push(
-        `Dialogue: 3,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(220,788,224,810)\\t(180,${Math.min(sceneMs - 100, 880)},\\clip(220,788,${barEndX},810))\\p1}m 220 792 l 860 792 l 860 806 l 220 806{\\p0}`,
+        `Dialogue: 3,${startTs},${sceneEndTs},MotionShape,,0,0,0,,{\\an7\\pos(0,0)\\c${theme.metricAss}\\clip(220,${dataBarY - 4},224,${dataBarY + 18})\\t(180,${Math.min(sceneMs - 100, 880)},\\clip(220,${dataBarY - 4},${barEndX},${dataBarY + 18}))\\p1}m 220 ${dataBarY} l 860 ${dataBarY} l 860 ${dataBarY + 14} l 220 ${dataBarY + 14}{\\p0}`,
       );
     }
 
     // Kinetic Hero Headline rising into focus
     const cleanHead = stripEmojisAndHashtags(sc.headline || '');
     if (cleanHead) {
-      const headY = hasMetric ? 935 : 810;
+      const headY = hasSpotlight
+        ? hasMetric
+          ? 1020
+          : 900
+        : hasMetric
+          ? 935
+          : 810;
       const headWrapped = wrapHeadlineLines(cleanHead, 19, 3)
         .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
         .join('\\N');
@@ -647,7 +668,13 @@ export function buildMotionGraphicsAssContent(params: {
     // Subtext / Key Takeaway
     const cleanSub = stripEmojisAndHashtags(sc.subtext || '');
     if (cleanSub) {
-      const subY = hasMetric ? 1120 : 1030;
+      const subY = hasSpotlight
+        ? hasMetric
+          ? 1195
+          : 1125
+        : hasMetric
+          ? 1120
+          : 1030;
       const subWrapped = wrapHeadlineLines(cleanSub, 26, 2)
         .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
         .join('\\N');
@@ -746,7 +773,13 @@ export async function renderMotionGraphicsReel(params: {
       : 0;
 
   let totalVideoDur = totalAudioDur;
-  let timelineScenes: Array<MotionGraphicRenderScene & { startSec: number; endSec: number }>;
+  let timelineScenes: Array<
+    MotionGraphicRenderScene & {
+      startSec: number;
+      endSec: number;
+      hasImage: boolean;
+    }
+  >;
 
   if (fixedSec > 0) {
     totalVideoDur = Math.max(totalAudioDur, fixedSec * params.scenes.length);
@@ -756,15 +789,13 @@ export async function renderMotionGraphicsReel(params: {
         idx === params.scenes.length - 1
           ? totalVideoDur
           : Math.min(totalVideoDur, (idx + 1) * fixedSec);
+      const hasImage = Boolean(sc.imagePath && existsSync(sc.imagePath));
       return {
-        badge: sc.badge,
-        headline: sc.headline,
-        subtext: sc.subtext,
-        metricValue: sc.metricValue,
-        narration: sc.narration,
+        ...sc,
         durationSec: Math.max(1, endSec - startSec),
         startSec,
         endSec,
+        hasImage,
       };
     });
   } else {
@@ -780,22 +811,30 @@ export async function renderMotionGraphicsReel(params: {
       const startSec = cursor;
       const endSec = idx === params.scenes.length - 1 ? totalAudioDur : cursor + scaledDurations[idx];
       cursor = endSec;
+      const hasImage = Boolean(sc.imagePath && existsSync(sc.imagePath));
       return {
-        badge: sc.badge,
-        headline: sc.headline,
-        subtext: sc.subtext,
-        metricValue: sc.metricValue,
-        narration: sc.narration,
+        ...sc,
         durationSec: Math.max(1, endSec - startSec),
         startSec,
         endSec,
+        hasImage,
       };
     });
   }
 
   const overlayFonts = await getActiveOverlayFonts();
   const assContent = buildMotionGraphicsAssContent({
-    scenes: timelineScenes,
+    scenes: timelineScenes.map((s) => ({
+      badge: s.badge,
+      headline: s.headline,
+      subtext: s.subtext,
+      metricValue: s.metricValue,
+      narration: s.narration,
+      startSec: s.startSec,
+      endSec: s.endSec,
+      hasImage: s.hasImage,
+      imageLayout: s.imageLayout,
+    })),
     totalDurationSec: totalVideoDur,
     bengaliFont: overlayFonts.bengaliFont,
     latinFont: overlayFonts.englishFont,
@@ -813,7 +852,7 @@ export async function renderMotionGraphicsReel(params: {
   const fps = 30;
   const durStr = totalVideoDur.toFixed(2);
 
-  // Inputs: [0]=grid base canvas, [1]=aurora orb 1, [2]=aurora orb 2, [3]=voice audio, +optional watermark/music
+  // Inputs: [0]=grid base canvas, [1]=aurora orb 1, [2]=aurora orb 2, [3]=voice audio, +optional watermark/music + card images
   const inputArgs: string[] = [
     '-f',
     'lavfi',
@@ -837,7 +876,7 @@ export async function renderMotionGraphicsReel(params: {
     params.audioPath,
   ];
   const audioInputIdx = 4;
-  const { watermarkInputIdx, musicInputIdx, hasMusic, customMusicPath } =
+  const { watermarkInputIdx, musicInputIdx, hasMusic, customMusicPath, nextInputIdx } =
     appendAudioInputsForRender({
       inputArgs,
       nextInputIdx: 5,
@@ -845,6 +884,29 @@ export async function renderMotionGraphicsReel(params: {
       watermark: params.watermark,
       audioMix: params.audioMix,
     });
+
+  let imgInputCursor = nextInputIdx;
+  const sceneOverlaySpecs: Array<{
+    sceneIdx: number;
+    inputIdx: number;
+    startSec: number;
+    endSec: number;
+    layout: ReelMotionImageLayout;
+  }> = [];
+  for (let i = 0; i < timelineScenes.length; i += 1) {
+    const sc = timelineScenes[i];
+    if (sc.hasImage && sc.imagePath) {
+      inputArgs.push('-i', sc.imagePath);
+      sceneOverlaySpecs.push({
+        sceneIdx: i,
+        inputIdx: imgInputCursor,
+        startSec: sc.startSec,
+        endSec: sc.endSec,
+        layout: sc.imageLayout === 'mascot' ? 'mascot' : 'spotlight',
+      });
+      imgInputCursor += 1;
+    }
+  }
 
   const filterParts: string[] = [
     '[1:v]format=rgba[padA]',
@@ -871,7 +933,29 @@ export async function renderMotionGraphicsReel(params: {
     filterParts,
   });
 
-  filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)},format=yuv420p[vout]`);
+  filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)}[vass]`);
+  videoOutLabel = 'vass';
+
+  for (const ov of sceneOverlaySpecs) {
+    const maxW = ov.layout === 'mascot' ? 320 : 540;
+    const maxH = ov.layout === 'mascot' ? 380 : 300;
+    const scLabel = `scimg${ov.sceneIdx}`;
+    const nextLabel = `vsc${ov.sceneIdx}`;
+    filterParts.push(
+      `[${ov.inputIdx}:v]scale=${maxW}:${maxH}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${scLabel}]`,
+    );
+    const xExpr = ov.layout === 'mascot' ? 'W-w-68' : '(W-w)/2';
+    const yExpr =
+      ov.layout === 'mascot'
+        ? `1260-h+10*sin(2.6*t)`
+        : `565-(h/2)+7*sin(2.2*t)`;
+    filterParts.push(
+      `[${videoOutLabel}][${scLabel}]overlay=x='${xExpr}':y='${yExpr}':shortest=1:enable='between(t,${ov.startSec.toFixed(2)},${ov.endSec.toFixed(2)})'[${nextLabel}]`,
+    );
+    videoOutLabel = nextLabel;
+  }
+
+  filterParts.push(`[${videoOutLabel}]format=yuv420p[vout]`);
   videoOutLabel = 'vout';
 
   const audioMapTarget = buildAudioMixFilterGraph({

@@ -789,7 +789,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       : 1;
 
   try {
-    const [audioTimeline, watermarkPath, customMusicPath] = await Promise.all([
+    const [audioTimeline, watermarkPath, customMusicPath, resolvedSceneImages] = await Promise.all([
       synthesizeReelAudioTimeline({
         cleanScript,
         items: params.scenes,
@@ -817,12 +817,31 @@ export async function renderMotionGraphicsReelAsset(params: {
             tempDir,
           })
         : Promise.resolve(null),
+      Promise.all(
+        params.scenes.map((sc, idx) =>
+          sc.imagePath || sc.imageUrl || sc.imageDataUrl
+            ? resolveManagedOrRemoteAsset({
+                localOrStoredPath: sc.imagePath,
+                url: sc.imageUrl,
+                imageDataUrl: sc.imageDataUrl,
+                fallbackExt: 'png',
+                prefix: `motion-img-${idx}`,
+                tempDir,
+              })
+            : Promise.resolve(null),
+        ),
+      ),
     ]);
+
+    const resolvedScenes = params.scenes.map((sc, idx) => ({
+      ...sc,
+      imagePath: resolvedSceneImages[idx] || undefined,
+    }));
 
     const filename = `${jobId}.mp4`;
     const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
     await renderMotionGraphicsReel({
-      scenes: params.scenes,
+      scenes: resolvedScenes,
       audioPath,
       sceneDurationsSec: audioTimeline.sceneDurationsSec,
       fixedCardDurationSec,

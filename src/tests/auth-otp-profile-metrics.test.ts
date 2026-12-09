@@ -680,6 +680,8 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             subtext: 'মাসিক বাজেটের প্রথম স্বর্ণসূত্র',
             narration: 'প্রথমত আপনার আয়ের পঞ্চাশ শতাংশ রাখুন।',
             durationSec: 2,
+            imagePath: samplePng,
+            imageLayout: 'spotlight',
           },
           {
             badge: 'ধাপ ০২',
@@ -688,6 +690,8 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             subtext: 'জরুরি ফান্ড আপনাকে সুরক্ষিত রাখবে',
             narration: 'দ্বিতীয়ত প্রতি মাসে বিশ শতাংশ সঞ্চয় করুন।',
             durationSec: 2,
+            imagePath: sample2Png,
+            imageLayout: 'mascot',
           },
         ],
         audioPath: silentAudio,
