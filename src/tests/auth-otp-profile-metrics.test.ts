@@ -35,7 +35,10 @@ import {
   RANDOM_BENGALI_OVERLAY_FONTS,
 } from '../modules/admin/platformSettings.service.js';
 import { PlatformSettings } from '../modules/admin/platformSettings.model.js';
-import { generatePostPlan } from '../modules/content/textGenerator.service.js';
+import {
+  generatePostPlan,
+  sanitizeSocialPlainText,
+} from '../modules/content/textGenerator.service.js';
 import {
   PaymentTransaction,
   Subscription,
@@ -1631,7 +1634,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
             })
           : isPostPlanCall
             ? JSON.stringify({
-                caption: 'স্মার্ট বাজেট শিরোনাম\n\nবিস্তারিত আলোচনা...\n\n#Budgeting',
+                caption: '**স্মার্ট বাজেট শিরোনাম**\\n\\n* **সুবিধা:**\\nবিস্তারিত আলোচনা...\\n\\n#Budgeting',
               })
             : '# Generated AI Brain\n1. Brand Identity: Simple Finance\n2. Audience: Young earners';
         return new Response(
@@ -1678,10 +1681,15 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(suggestRes.json.data.items.length, 2);
     assert.equal(suggestRes.json.data.items[0]?.postType, 'Text');
 
-    // Generate editable Text preview WITHOUT queuing/inserting a PostLog
+    // Generate editable Text preview WITHOUT queuing/inserting a PostLog or leaking model/provider
+    const cleanedSample = sanitizeSocialPlainText(
+      '### **১. আয়কর কেন দেবেন?**\\n\\n* **প্রয়োজনীয় কাগজপত্র:** বিস্তারিত',
+    );
+    assert.equal(cleanedSample, '১. আয়কর কেন দেবেন?\n\n• প্রয়োজনীয় কাগজপত্র: বিস্তারিত');
+
     const previewRes = await apiRequest<{
       ok: boolean;
-      data: { preview: { postType: string; topic: string; caption: string; provider: string } };
+      data: { preview: Record<string, unknown> & { postType: string; topic: string; caption: string } };
     }>('/api/v1/posts/generate-preview', {
       method: 'POST',
       cookie,
@@ -1694,7 +1702,12 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     });
     assert.equal(previewRes.status, 200, previewRes.rawText);
     assert.equal(previewRes.json.data.preview.postType, 'Text');
+    assert.equal('provider' in previewRes.json.data.preview, false);
+    assert.equal('model' in previewRes.json.data.preview, false);
     assert.ok(previewRes.json.data.preview.caption.includes('স্মার্ট বাজেট শিরোনাম'));
+    assert.ok(previewRes.json.data.preview.caption.includes('• সুবিধা:'));
+    assert.equal(previewRes.json.data.preview.caption.includes('**'), false);
+    assert.equal(previewRes.json.data.preview.caption.includes('\\n'), false);
     const previewLogsCount = await PostLog.countDocuments({
       workspaceId: ws.id,
       topic: 'Preview only topic check',
@@ -1706,7 +1719,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     const instantRes = await apiRequest<{
       ok: boolean;
       data: {
-        job: { status: string; fbPostId: string; generatedContent: string };
+        job: Record<string, unknown> & { status: string; fbPostId: string; generatedContent: string };
       };
     }>('/api/v1/posts/schedule', {
       method: 'POST',
@@ -1725,6 +1738,25 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(instantRes.json.data.job.status, 'Published');
     assert.equal(instantRes.json.data.job.fbPostId, 'fb_instant_text_123');
     assert.equal(instantRes.json.data.job.generatedContent, editedCaption);
+    assert.equal('generationCostUsd' in instantRes.json.data.job, false);
+    assert.equal('usedTextModel' in instantRes.json.data.job, false);
+
+    // Client GET /api/v1/logs/posts must strip internal model & cost telemetry
+    const clientLogsRes = await apiRequest<{
+      ok: boolean;
+      data: { logs: Array<Record<string, unknown>> };
+    }>(`/api/v1/logs/posts?workspaceId=${encodeURIComponent(ws.id)}`, {
+      cookie,
+      tenantId,
+    });
+    assert.equal(clientLogsRes.status, 200, clientLogsRes.rawText);
+    assert.ok(clientLogsRes.json.data.logs.length >= 1);
+    for (const logItem of clientLogsRes.json.data.logs) {
+      assert.equal('usedTextModel' in logItem, false);
+      assert.equal('usedImageModel' in logItem, false);
+      assert.equal('generationCostUsd' in logItem, false);
+      assert.equal('costIsEstimated' in logItem, false);
+    }
   } finally {
     globalThis.fetch = prevFetch;
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;

@@ -12,7 +12,12 @@ import {
   triggerManualPostSync,
   updateQueuedInAppPost,
 } from './posts.service.js';
-import { serializePostLogs, serializeSyncSummary } from './posts.view.js';
+import { serializePostJob, serializePostLogs, serializeSyncSummary } from './posts.view.js';
+
+function isPlatformTelemetryRole(req: Request): boolean {
+  const role = req.auth?.user.platformRole;
+  return role === 'SUPER_ADMIN' || role === 'PLATFORM_OPERATOR';
+}
 
 const VALID_TYPES = new Set<PostType>([
   'Text',
@@ -87,7 +92,14 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
     });
 
     const jobs = publishNow ? await executeInstantPostJobs(createdJobs) : createdJobs;
-    sendApiSuccess(req, res, { job: jobs[0], jobs, count: jobs.length }, 201);
+    const includeTelemetry = isPlatformTelemetryRole(req);
+    const serializedJobs = jobs.map((j) => serializePostJob(j, includeTelemetry));
+    sendApiSuccess(
+      req,
+      res,
+      { job: serializedJobs[0], jobs: serializedJobs, count: serializedJobs.length },
+      201,
+    );
   } catch (err) {
     sendControllerError(res, err, 'Failed to schedule post');
   }
@@ -143,7 +155,9 @@ export async function scheduleBulkPostsHandler(
       items: normalizedItems,
     });
 
-    sendApiSuccess(req, res, { jobs, count: jobs.length }, 201);
+    const includeTelemetry = isPlatformTelemetryRole(req);
+    const serializedJobs = jobs.map((j) => serializePostJob(j, includeTelemetry));
+    sendApiSuccess(req, res, { jobs: serializedJobs, count: serializedJobs.length }, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to bulk schedule posts');
   }
@@ -178,7 +192,14 @@ export async function generatePostPreviewHandler(
       topic: body.topic,
     });
 
-    sendApiSuccess(req, res, { preview });
+    sendApiSuccess(req, res, {
+      preview: {
+        postType: preview.postType,
+        topic: preview.topic,
+        caption: preview.caption,
+        headline: preview.headline,
+      },
+    });
   } catch (err) {
     sendControllerError(res, err, 'Failed to generate post preview');
   }
@@ -230,7 +251,7 @@ export async function updateQueuedPostHandler(req: Request, res: Response): Prom
       mediaUrl: body.mediaUrl,
       scheduledTime: parseOptionalIsoDate(body.scheduledTime),
     });
-    sendApiSuccess(req, res, { job });
+    sendApiSuccess(req, res, { job: serializePostJob(job, isPlatformTelemetryRole(req)) });
   } catch (err) {
     sendControllerError(res, err, 'Failed to update queued post');
   }
@@ -281,7 +302,7 @@ export async function getPostLogsHandler(req: Request, res: Response): Promise<v
     const channelId =
       typeof req.query.channelId === 'string' ? req.query.channelId : undefined;
     const logs = await listPostLogs(req.tenant!.id, workspaceId, channelId);
-    sendApiSuccess(req, res, serializePostLogs(logs));
+    sendApiSuccess(req, res, serializePostLogs(logs, isPlatformTelemetryRole(req)));
   } catch (err) {
     sendControllerError(res, err, 'Failed to load post logs');
   }

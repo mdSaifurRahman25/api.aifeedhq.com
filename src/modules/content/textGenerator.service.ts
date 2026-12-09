@@ -211,6 +211,41 @@ function parseJsonObject<T>(raw: string): T {
   return JSON.parse(jsonSlice) as T;
 }
 
+/**
+ * Normalizes AI-generated social post captions into clean plain text suitable for
+ * Facebook/LinkedIn/Instagram editors: unescapes literal `\n` sequences, removes
+ * Markdown asterisks (`**title**`) and `###` headings, and turns `* bullet` into `• bullet`.
+ */
+export function sanitizeSocialPlainText(raw: string): string {
+  if (!raw) return '';
+  let text = raw
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\\t/g, '  ')
+    .replace(/\r\n/g, '\n');
+
+  // Remove markdown headings (### Title -> Title)
+  text = text.replace(/^[ \t]*#{1,6}[ \t]+/gm, '');
+
+  // Convert markdown star/hyphen list markers at line start to clean bullets
+  text = text.replace(/^[ \t]*\*[ \t]+/gm, '• ');
+
+  // Remove markdown bold/underline markers (**text**, __text__, or stray **)
+  text = text
+    .replace(/\*\*([^\n*][^*\n]*?)\*\*/g, '$1')
+    .replace(/__([^\n_][^_\n]*?)__/g, '$1')
+    .replace(/\*\*/g, '');
+
+  // Remove wrapping single *emphasis* pairs while leaving spaced punctuation untouched
+  text = text.replace(/(^|\s)\*([^*\n]+?)\*(?=\s|[.,!?:;]|$)/gm, '$1$2');
+
+  // Collapse 3+ consecutive newlines and trailing line spaces
+  return text
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
 function buildSafeVisualFallbackPrompt(topic: string): string {
   const asciiOnly = topic
     .replace(/[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g, ' ')
@@ -357,12 +392,16 @@ export async function generatePostPlan(params: {
       ? ''
       : 'Important: write "imagePrompt"/"visualPrompt" purely in concise descriptive English describing a clean photograph, 3D illustration, or visual scene ONLY (no Bengali/non-Latin letters, no text, numbers, tables, charts, or watermarks inside the image). For "headline", write a punchy 4-8 word cover title in the same language as the caption (no hashtags, no emojis).';
 
+  const textFormattingRule =
+    'Formatting rule: output clean plain social text inside "caption" — NEVER use Markdown asterisks (**bold** or *bullets*), underscores (__), or ### headings. Use real paragraph breaks and clean bullets (• or ✅) or numbers (১., ২., ৩.).';
+
   const userPrompt = [
     `Post_Type: ${params.postType}`,
     `Post_Topic: ${params.topic}`,
     visualRule,
+    textFormattingRule,
     '',
-    'Return strictly valid single-line JSON (escape line breaks as \\n inside strings, no extra wrapper text):',
+    'Return valid JSON only (use standard JSON line breaks, never literal \\\\n text, no extra wrapper text):',
     schemaHintByType[params.postType],
   ]
     .filter(Boolean)
@@ -384,8 +423,17 @@ export async function generatePostPlan(params: {
     throw new Error('LLM output did not include a valid "caption" field');
   }
 
+  const cleanCaption = sanitizeSocialPlainText(parsed.caption);
+  if (!cleanCaption) {
+    throw new Error('LLM output did not include valid caption text');
+  }
+
   return {
     ...parsed,
+    caption: cleanCaption,
+    ...(typeof parsed.headline === 'string'
+      ? { headline: sanitizeSocialPlainText(parsed.headline) }
+      : {}),
     provider,
     model,
   };

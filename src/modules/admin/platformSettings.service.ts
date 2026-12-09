@@ -71,7 +71,7 @@ export const DEFAULT_GLOBAL_TEXT_BRAIN = [
   '- AUDIENCE & BRAND VOICE: Keep the language, cultural examples, and tone aligned with the Client Workspace AI Brain (authentic, helpful, human—never robotic or repetitive).',
   '- CLOSING ENGAGEMENT CTA: End the main body with a thoughtful question or gentle prompt inviting readers to share their views in the comments.',
   '- RELEVANT HASHTAGS AT BOTTOM: Leave a blank line after the closing question and finish with 4–6 concise, topic-relevant hashtags at the bottom.',
-  '- CLEAN PLAIN TEXT: Output clean social-ready plain text inside "caption" (no raw Markdown code fences or ### headers).',
+  '- CLEAN PLAIN TEXT (NO MARKDOWN STARS): Output pure social-ready plain text inside "caption" — NEVER use Markdown **asterisks**, *bullets*, __underscores__, ### headings, or raw \\n codes. Use clean line breaks, numbered steps (১., ২., ৩.), or Unicode bullets (• or ✅).',
 ].join('\n');
 
 export const DEFAULT_GLOBAL_IMAGE_BRAIN = [
