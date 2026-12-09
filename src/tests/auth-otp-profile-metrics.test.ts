@@ -58,6 +58,7 @@ import {
   renderMotionGraphicsReel,
   renderReelVideo,
   resolveFfmpegBinary,
+  trimSpeechClipAudio,
 } from '../modules/content/ffmpeg.service.js';
 import {
   BUILT_IN_FINANCE_SCENES,
@@ -797,7 +798,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         `Expected video duration (${videoDur}s) to match voice duration (${voiceDur}s) without silent tail`,
       );
 
-      // Verify all 3 character/subtitle ASS layout presets generate distinct placement styles
+      // Verify unified Character Stage ASS layout locks subtitles cleanly at Top regardless of layoutPreset
       const topAss = buildMotionGraphicsAssContent({
         scenes: [
           { headline: 'হ্যালো', narration: 'টেস্ট সাবটাইটেল উপরে', startSec: 0, endSec: 2 },
@@ -808,11 +809,11 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         stageMode: 'character',
         layoutPreset: 'bottom_top',
       });
-      assert.ok(topAss.includes(',8,68,68,560,1'));
+      assert.ok(topAss.includes(',84,') && topAss.includes(',8,68,68,155,1'));
 
       const middleAss = buildMotionGraphicsAssContent({
         scenes: [
-          { headline: 'হ্যালো', narration: 'বড় মাঝের সাবটাইটেল', startSec: 0, endSec: 2 },
+          { headline: 'হ্যালো', narration: 'বড় টপ সাবটাইটেল', startSec: 0, endSec: 2 },
         ],
         totalDurationSec: 2,
         bengaliFont: 'Noto Sans Bengali',
@@ -820,7 +821,35 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         stageMode: 'character',
         layoutPreset: 'corner_middle',
       });
-      assert.ok(middleAss.includes(',92,') && middleAss.includes(',8,68,68,640,1'));
+      assert.ok(middleAss.includes(',84,') && middleAss.includes(',8,68,68,155,1'));
+
+      // Verify trimSpeechClipAudio removes cloned-voice pause + trailing ambient speaker hallucination
+      const noisyTailRawMp3 = path.join(tmpDir, 'noisy-clone-tail-raw.mp3');
+      const noisyTailTrimmedMp3 = path.join(tmpDir, 'noisy-clone-tail-trimmed.mp3');
+      // 2.0s real loud speech + 0.8s quiet gap + 5.0s hallucinated background chatter on a 4-word line
+      await promisify(execFile)(resolveFfmpegBinary(), [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        "aevalsrc=0.45*sin(2*PI*420*t)*lt(t\\,2.0)+0.22*sin(2*PI*360*t)*gte(t\\,2.8):s=24000:d=7.8",
+        '-b:a',
+        '128k',
+        '-acodec',
+        'libmp3lame',
+        noisyTailRawMp3,
+      ]);
+      await trimSpeechClipAudio({
+        inputPath: noisyTailRawMp3,
+        outputPath: noisyTailTrimmedMp3,
+        speed: 1,
+        expectedText: 'স্মার্ট বাজেট তৈরি করুন',
+      });
+      const trimmedTailDur = await getAudioDurationSec(noisyTailTrimmedMp3);
+      assert.ok(
+        trimmedTailDur >= 1.8 && trimmedTailDur <= 2.6,
+        `Expected hallucinated trailing voice after pause to be trimmed cleanly (~2.1s), got ${trimmedTailDur}s`,
+      );
 
       // Verify vocal-spectrum lip-sync opens mouth during speech (420Hz+1250Hz) and closes during silence
       const lipVoiceMp3 = path.join(tmpDir, 'lip-voice-half.mp3');

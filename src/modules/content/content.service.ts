@@ -19,7 +19,6 @@ import {
   resolveWorkspaceBrainContent,
 } from '../workspaces/workspaces.service.js';
 import {
-  adjustAudioTempo,
   checkFfmpegAvailable,
   concatAudioClips,
   getAudioDurationSec,
@@ -43,6 +42,7 @@ import {
   renderMotionGraphicsReel,
   renderReelVideo,
   renderStoryMedia,
+  trimSpeechClipAudio,
 } from './ffmpeg.service.js';
 import {
   isBuiltInFinanceSceneId,
@@ -518,14 +518,16 @@ async function synthesizeReelAudioTimeline(params: {
       params.items.map(async (item, idx) => {
         const rawClip = path.join(params.tempDir, `slide-raw-${idx}.mp3`);
         const pacedClip = path.join(params.tempDir, `slide-paced-${idx}.mp3`);
-        await synthesizeSpeech(item.narration!.trim(), rawClip, params.voiceOverride);
-        const finalClip = await adjustAudioTempo({
+        const narration = item.narration!.trim();
+        await synthesizeSpeech(narration, rawClip, params.voiceOverride);
+        const finalClip = await trimSpeechClipAudio({
           inputPath: rawClip,
           outputPath: pacedClip,
           speed: params.voiceSpeed,
+          expectedText: narration,
         });
         const dur = await getAudioDurationSec(finalClip);
-        return { finalClip, dur, narration: item.narration!.trim() };
+        return { finalClip, dur, narration };
       }),
     );
 
@@ -550,10 +552,11 @@ async function synthesizeReelAudioTimeline(params: {
 
   const rawFull = path.join(params.tempDir, 'reel-voice-raw.mp3');
   await synthesizeSpeech(params.cleanScript, rawFull, params.voiceOverride);
-  await adjustAudioTempo({
+  await trimSpeechClipAudio({
     inputPath: rawFull,
     outputPath: params.audioPath,
     speed: params.voiceSpeed,
+    expectedText: params.cleanScript,
   });
   const totalDur = await getAudioDurationSec(params.audioPath);
   const weights = params.items.map((s) =>
@@ -946,7 +949,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       sceneDurationsSec: audioTimeline.sceneDurationsSec,
       fixedCardDurationSec,
       stageMode: params.stageMode || 'character',
-      layoutPreset: params.layoutPreset || 'center_bottom',
+      layoutPreset: params.layoutPreset || 'corner_middle',
       outputPath,
       tempDir,
       backdropTheme: params.backdropTheme || 'indigo_aurora',

@@ -280,7 +280,8 @@ export interface ReelSlideRenderSpec {
 }
 
 /**
- * Adjusts MP3 playback tempo uniformly using FFmpeg `atempo` (supports 0.85x to 1.25x).
+ * Re-encodes or adjusts MP3 playback tempo uniformly using FFmpeg (0.85x to 1.25x CBR MP3).
+ * Always re-encodes so VBR header estimates never cause duration drift in ffprobe/concat.
  */
 export async function adjustAudioTempo(params: {
   inputPath: string;
@@ -288,25 +289,171 @@ export async function adjustAudioTempo(params: {
   speed: number;
 }): Promise<string> {
   const clamped = Math.min(1.25, Math.max(0.85, params.speed));
-  if (Math.abs(clamped - 1) < 0.01) {
-    if (params.inputPath !== params.outputPath) {
-      await fs.copyFile(params.inputPath, params.outputPath);
-    }
-    return params.outputPath;
+  const needsTempo = Math.abs(clamped - 1) >= 0.01;
+  const targetSameFile = params.inputPath === params.outputPath;
+  const tmpOut = targetSameFile ? `${params.outputPath}.cbr.tmp.mp3` : params.outputPath;
+  const args = ['-y', '-i', params.inputPath];
+  if (needsTempo) {
+    args.push('-filter:a', `atempo=${clamped.toFixed(2)}`);
   }
+  args.push('-ar', '24000', '-ac', '1', '-c:a', 'libmp3lame', '-b:a', '128k', tmpOut);
+  await runFfmpeg(args);
+  if (targetSameFile) {
+    await fs.rename(tmpOut, params.outputPath);
+  }
+  return params.outputPath;
+}
+
+/**
+ * Strips leading/trailing dead air AND cloned-voice trailing breath/room-tone or hallucinated
+ * post-pause speaker chatter so spoken voice + scene duration end strictly where the text ends.
+ */
+export async function trimSpeechClipAudio(params: {
+  inputPath: string;
+  outputPath: string;
+  speed?: number;
+  expectedText?: string;
+}): Promise<string> {
+  const clampedSpeed = Math.min(1.25, Math.max(0.85, params.speed ?? 1));
+  const needsTempo = Math.abs(clampedSpeed - 1) >= 0.01;
+  const workNormPath = `${params.outputPath}.trimnorm.mp3`;
+
+  const filterChain = [
+    'silenceremove=start_periods=1:start_duration=0:start_threshold=-36dB',
+    'areverse',
+    'silenceremove=start_periods=1:start_duration=0.04:start_threshold=-34dB',
+    'areverse',
+    ...(needsTempo ? [`atempo=${clampedSpeed.toFixed(2)}`] : []),
+  ].join(',');
+
   await runFfmpeg([
     '-y',
     '-i',
     params.inputPath,
     '-filter:a',
-    `atempo=${clamped.toFixed(2)}`,
+    filterChain,
+    '-ar',
+    '24000',
+    '-ac',
+    '1',
     '-c:a',
     'libmp3lame',
     '-b:a',
     '128k',
-    params.outputPath,
+    workNormPath,
   ]);
-  return params.outputPath;
+
+  try {
+    const bucketSec = 0.05;
+    const { rmsValues, durationSec } = await extractSpeechRmsBuckets(workNormPath, bucketSec);
+    if (rmsValues.length === 0 || durationSec <= 0.35) {
+      await fs.rename(workNormPath, params.outputPath);
+      return params.outputPath;
+    }
+
+    const sortedActive = rmsValues.filter((r) => r > 0.008).sort((a, b) => a - b);
+    const p90Peak =
+      sortedActive.length > 0
+        ? sortedActive[Math.min(sortedActive.length - 1, Math.floor(sortedActive.length * 0.9))]
+        : 0;
+
+    if (p90Peak < 0.012) {
+      await fs.rename(workNormPath, params.outputPath);
+      return params.outputPath;
+    }
+
+    const noiseFloor = Math.max(0.016, p90Peak * 0.16);
+    const cleanText = stripEmojisAndHashtags(params.expectedText || '');
+    const words = cleanText.split(/\s+/).filter(Boolean).length;
+    const chars = cleanText.replace(/\s+/g, '').length;
+
+    // Last index with real spoken vocal energy (cuts trailing cloned breath/ambient speaker murmur)
+    let lastActiveIdx = -1;
+    for (let i = rmsValues.length - 1; i >= 0; i -= 1) {
+      if (rmsValues[i] > noiseFloor) {
+        lastActiveIdx = i;
+        break;
+      }
+    }
+    let trimEndSec = lastActiveIdx >= 0 ? (lastActiveIdx + 1) * bucketSec + 0.12 : durationSec;
+
+    // If voice clone paused then kept speaking / hallucinating past the natural text length, stop at the pause
+    if (words > 0) {
+      const textExpectedMaxSec = Math.max(
+        2.2,
+        (Math.max(words * 0.72, chars * 0.16) + 1.35) / clampedSpeed,
+      );
+      const minPlausibleEndSec = Math.max(
+        0.95,
+        (Math.max(words * 0.26, chars * 0.06) + 0.25) / clampedSpeed,
+      );
+      if (trimEndSec > textExpectedMaxSec) {
+        const minIdx = Math.min(rmsValues.length - 1, Math.floor(minPlausibleEndSec / bucketSec));
+        const maxSearchIdx = Math.min(
+          rmsValues.length - 1,
+          Math.ceil((textExpectedMaxSec * 1.15) / bucketSec),
+        );
+        const minGapBuckets = Math.max(8, Math.round(0.45 / bucketSec));
+        let quietStreak = 0;
+        let gapStartIdx = -1;
+        for (let i = minIdx; i <= maxSearchIdx; i += 1) {
+          if (rmsValues[i] <= noiseFloor) {
+            if (quietStreak === 0) gapStartIdx = i;
+            quietStreak += 1;
+            if (quietStreak >= minGapBuckets) {
+              trimEndSec = Math.max(minPlausibleEndSec, gapStartIdx * bucketSec + 0.08);
+              break;
+            }
+          } else {
+            quietStreak = 0;
+            gapStartIdx = -1;
+          }
+        }
+        // Hard safety guard for runaway non-stop low murmur tails beyond 1.45x generous speaking window
+        const hardCapSec = textExpectedMaxSec * 1.45;
+        if (trimEndSec > hardCapSec) {
+          trimEndSec = hardCapSec;
+        }
+      }
+    }
+
+    trimEndSec = Math.min(durationSec, Math.max(0.4, trimEndSec));
+    if (trimEndSec < durationSec - 0.14) {
+      const fadeLen = Math.min(0.05, trimEndSec * 0.1);
+      const fadeStart = Math.max(0, trimEndSec - fadeLen).toFixed(3);
+      await runFfmpeg([
+        '-y',
+        '-i',
+        workNormPath,
+        '-t',
+        trimEndSec.toFixed(3),
+        '-af',
+        `afade=t=out:st=${fadeStart}:d=${fadeLen.toFixed(3)}`,
+        '-ar',
+        '24000',
+        '-ac',
+        '1',
+        '-c:a',
+        'libmp3lame',
+        '-b:a',
+        '128k',
+        params.outputPath,
+      ]);
+      await fs.rm(workNormPath, { force: true }).catch(() => undefined);
+      return params.outputPath;
+    }
+
+    await fs.rename(workNormPath, params.outputPath);
+    return params.outputPath;
+  } catch {
+    if (existsSync(workNormPath)) {
+      await fs.rename(workNormPath, params.outputPath).catch(async () => {
+        await fs.copyFile(workNormPath, params.outputPath);
+      });
+      await fs.rm(workNormPath, { force: true }).catch(() => undefined);
+    }
+    return params.outputPath;
+  }
 }
 
 /**
@@ -694,13 +841,12 @@ async function writeSceneEffectSpritePng(
 }
 
 /**
- * Extracts frame-aligned (~66.7ms = 2 frames @ 30fps) 3-level speech intensity buckets:
- *   0 = Closed (silence / pause), 1 = Half Open (soft/mid syllables), 2 = Full Open (peak syllables)
+ * Extracts raw 4.5kHz RMS energy buckets for any audio clip without spawning ffprobe.
  */
-export async function extractSpeechPoseLevels(
+async function extractSpeechRmsBuckets(
   audioPath: string,
-  bucketSec = 2 / 30,
-): Promise<Array<0 | 1 | 2>> {
+  bucketSec = 0.05,
+): Promise<{ rmsValues: number[]; globalMax: number; durationSec: number }> {
   try {
     const sampleRate = 4500;
     const { stdout } = await execFileAsync(
@@ -709,7 +855,9 @@ export async function extractSpeechPoseLevels(
       { encoding: 'buffer', maxBuffer: 24 * 1024 * 1024, timeout: 15_000 },
     );
     const totalSamples = Math.floor(stdout.length / 2);
-    if (totalSamples <= 0) return [];
+    if (totalSamples <= 0) {
+      return { rmsValues: [], globalMax: 0, durationSec: 0 };
+    }
 
     const samplesPerBucket = Math.max(8, Math.round(sampleRate * bucketSec));
     const rmsValues: number[] = [];
@@ -726,36 +874,54 @@ export async function extractSpeechPoseLevels(
       if (rms > globalMax) globalMax = rms;
     }
 
-    if (globalMax < 0.012) {
-      return rmsValues.map(() => 0);
-    }
-
-    const thresholdLow = Math.max(0.012, globalMax * 0.12);
-    const activeSorted = rmsValues.filter((r) => r > thresholdLow).sort((a, b) => a - b);
-    const midHigh =
-      activeSorted.length > 0
-        ? activeSorted[Math.min(activeSorted.length - 1, Math.floor(activeSorted.length * 0.55))]
-        : globalMax * 0.45;
-    const thresholdHigh = Math.max(thresholdLow * 1.75, midHigh);
-
-    let openStreak = 0;
-    return rmsValues.map((rms) => {
-      if (rms <= thresholdLow) {
-        openStreak = 0;
-        return 0;
-      }
-      openStreak += 1;
-      const beat = openStreak % 4;
-      if (rms >= thresholdHigh) {
-        // Emphasized vocal syllable: stay primarily full-open, touch half on syllable cadence
-        return beat === 0 ? 1 : 2;
-      }
-      // Moderate syllable: pivot gently around half-open with brief transitions
-      return beat === 0 ? 0 : beat === 3 ? 2 : 1;
-    });
+    return {
+      rmsValues,
+      globalMax,
+      durationSec: totalSamples / sampleRate,
+    };
   } catch {
-    return [];
+    return { rmsValues: [], globalMax: 0, durationSec: 0 };
   }
+}
+
+/**
+ * Extracts frame-aligned (~66.7ms = 2 frames @ 30fps) 3-level speech intensity buckets:
+ *   0 = Closed (silence / pause), 1 = Half Open (soft/mid syllables), 2 = Full Open (peak syllables)
+ */
+export async function extractSpeechPoseLevels(
+  audioPath: string,
+  bucketSec = 2 / 30,
+): Promise<Array<0 | 1 | 2>> {
+  const { rmsValues, globalMax } = await extractSpeechRmsBuckets(audioPath, bucketSec);
+  if (rmsValues.length === 0) return [];
+
+  if (globalMax < 0.012) {
+    return rmsValues.map(() => 0);
+  }
+
+  const thresholdLow = Math.max(0.012, globalMax * 0.12);
+  const activeSorted = rmsValues.filter((r) => r > thresholdLow).sort((a, b) => a - b);
+  const midHigh =
+    activeSorted.length > 0
+      ? activeSorted[Math.min(activeSorted.length - 1, Math.floor(activeSorted.length * 0.55))]
+      : globalMax * 0.45;
+  const thresholdHigh = Math.max(thresholdLow * 1.75, midHigh);
+
+  let openStreak = 0;
+  return rmsValues.map((rms) => {
+    if (rms <= thresholdLow) {
+      openStreak = 0;
+      return 0;
+    }
+    openStreak += 1;
+    const beat = openStreak % 4;
+    if (rms >= thresholdHigh) {
+      // Emphasized vocal syllable: stay primarily full-open, touch half on syllable cadence
+      return beat === 0 ? 1 : 2;
+    }
+    // Moderate syllable: pivot gently around half-open with brief transitions
+    return beat === 0 ? 0 : beat === 3 ? 2 : 1;
+  });
 }
 
 export async function extractSpeechSpeakingBuckets(
@@ -961,9 +1127,7 @@ export function buildMotionGraphicsAssContent(params: {
     const hasSpotlight = Boolean(sc.hasImage) && sc.imageLayout !== 'mascot';
     const barRowY =
       stageMode === 'character'
-        ? layoutPreset === 'bottom_top'
-          ? 96
-          : 120
+        ? 92
         : hasSpotlight
           ? 220
           : 230;
@@ -1085,11 +1249,7 @@ export function buildMotionGraphicsAssContent(params: {
 
   const resolvedSubtitlePos: ReelSubtitlePosition =
     stageMode === 'character'
-      ? layoutPreset === 'bottom_top'
-        ? 'top'
-        : layoutPreset === 'corner_middle'
-          ? 'center'
-          : 'bottom'
+      ? 'top'
       : params.subtitleOptions?.position || 'bottom';
 
   const captionAss = buildReelAssContent({
@@ -1279,69 +1439,21 @@ export async function renderMotionGraphicsReel(params: {
         yExpr: '1260-h+10*sin(2.6*t)',
       };
     }
-    if (hasAnySceneVisuals && hasTalkingLipSync) {
-      if (hasCirclePortrait) {
-        if (layoutPreset === 'bottom_top') {
-          return { w: 500, h: 500, xExpr: '(W-w)/2', yExpr: 'H-h-115+6*sin(2.4*t)' };
-        }
-        if (layoutPreset === 'corner_middle') {
-          return { w: 540, h: 540, xExpr: 'W-w-36', yExpr: 'H-h-125+7*sin(2.4*t)' };
-        }
-        return { w: 480, h: 480, xExpr: '(W-w)/2', yExpr: '855+7*sin(2.4*t)' };
-      }
-      if (layoutPreset === 'bottom_top') {
-        return { w: 480, h: 572, xExpr: '(W-w)/2', yExpr: 'H-h-115+6*sin(2.4*t)' };
-      }
-      if (layoutPreset === 'corner_middle') {
-        return { w: 520, h: 620, xExpr: 'W-w-36', yExpr: 'H-h-125+7*sin(2.4*t)' };
-      }
-      return { w: 450, h: 536, xExpr: '(W-w)/2', yExpr: '830+7*sin(2.4*t)' };
-    }
+    // Single unified Character Stage layout:
+    // Top subtitles, Centered finance visual, Bottom-right presenter shrunk 15% on both W & H
     if (hasCirclePortrait) {
-      if (layoutPreset === 'bottom_top') {
-        return {
-          w: 540,
-          h: 540,
-          xExpr: '(W-w)/2',
-          yExpr: 'H-h-115+6*sin(2.4*t)',
-        };
-      }
-      if (layoutPreset === 'corner_middle') {
-        return {
-          w: 580,
-          h: 580,
-          xExpr: 'W-w-36',
-          yExpr: 'H-h-125+7*sin(2.4*t)',
-        };
-      }
       return {
-        w: 800,
-        h: 800,
-        xExpr: '(W-w)/2',
-        yExpr: '(H-h)/2-90+8*sin(2.4*t)',
-      };
-    }
-    if (layoutPreset === 'bottom_top') {
-      return {
-        w: 520,
-        h: 620,
-        xExpr: '(W-w)/2',
+        w: 460,
+        h: 460,
+        xExpr: 'W-w-36',
         yExpr: 'H-h-115+6*sin(2.4*t)',
       };
     }
-    if (layoutPreset === 'corner_middle') {
-      return {
-        w: 560,
-        h: 668,
-        xExpr: 'W-w-36',
-        yExpr: 'H-h-120+8*sin(2.4*t)',
-      };
-    }
     return {
-      w: 760,
-      h: 906,
-      xExpr: '(W-w)/2',
-      yExpr: '(H-h)/2-70+10*sin(2.4*t)',
+      w: 440,
+      h: 525,
+      xExpr: 'W-w-36',
+      yExpr: 'H-h-115+6*sin(2.4*t)',
     };
   })();
 
@@ -1573,21 +1685,9 @@ export async function renderMotionGraphicsReel(params: {
 
   const sceneVisualPlacement = (() => {
     if (!hasTalkingLipSync) {
-      if (layoutPreset === 'bottom_top') {
-        return { size: 540, xExpr: '(W-w)/2+10*cos(1.4*t)', yExpr: 'H-h-115+8*sin(2.1*t)' };
-      }
-      if (layoutPreset === 'corner_middle') {
-        return { size: 560, xExpr: 'W-w-36', yExpr: 'H-h-125+8*sin(2.1*t)' };
-      }
-      return { size: 760, xExpr: '(W-w)/2+12*cos(1.4*t)', yExpr: '(H-h)/2-90+10*sin(2.1*t)' };
+      return { size: 700, xExpr: '(W-w)/2+10*cos(1.4*t)', yExpr: '(H-h)/2-40+10*sin(2.1*t)' };
     }
-    if (layoutPreset === 'bottom_top') {
-      return { size: 460, xExpr: '(W-w)/2+8*cos(1.4*t)', yExpr: '155+10*sin(2.1*t)' };
-    }
-    if (layoutPreset === 'corner_middle') {
-      return { size: 500, xExpr: '(W-w)/2+8*cos(1.4*t)', yExpr: '155+10*sin(2.1*t)' };
-    }
-    return { size: 580, xExpr: '(W-w)/2+10*cos(1.4*t)', yExpr: '175+12*sin(2.1*t)' };
+    return { size: 620, xExpr: '(W-w)/2+10*cos(1.4*t)', yExpr: '(H-h)/2-40+11*sin(2.1*t)' };
   })();
 
   for (let fvIdx = 0; fvIdx < financeVisualInputs.length; fvIdx += 1) {
@@ -1808,15 +1908,16 @@ export function buildReelAssContent(params: {
 
   let fontSize = sizeMode === 'medium' ? 68 : 82;
   let alignment = positionMode === 'center' ? 5 : positionMode === 'top' ? 8 : 2;
-  let marginV = positionMode === 'center' ? 0 : positionMode === 'top' ? 560 : 250;
+  let marginV = positionMode === 'center' ? 0 : positionMode === 'top' ? 155 : 250;
 
-  if (params.layoutPreset === 'corner_middle') {
-    fontSize = sizeMode === 'medium' ? 76 : 92;
+  if (params.layoutPreset) {
+    // Unified Character Stage: subtitles fixed cleanly at top above centered finance illustration
+    fontSize = sizeMode === 'medium' ? 72 : 84;
     alignment = 8;
-    marginV = params.hasSceneVisuals ? 720 : 640;
+    marginV = 155;
   } else if (positionMode === 'top') {
     fontSize = params.hasSceneVisuals ? (sizeMode === 'medium' ? 68 : 78) : sizeMode === 'medium' ? 72 : 86;
-    marginV = params.hasSceneVisuals ? 690 : 560;
+    marginV = params.hasSceneVisuals ? 155 : 560;
   }
 
   let primaryColor = '&H00FFFFFF';
