@@ -794,7 +794,7 @@ async function writeSceneEffectSpritePng(
           const d = Math.hypot(dx, dy);
           if (d <= rad) {
             const inner = d < rad * 0.65;
-            const alpha = Math.round((1 - d / rad) * 195 + (inner ? 35 : 0));
+            const alpha = Math.round(((1 - d / rad) * 195 + (inner ? 35 : 0)) * 0.30);
             blendPixel(cx + dx, cy + dy, inner ? 253 : 245, inner ? 224 : 158, inner ? 71 : 11, alpha);
           }
         }
@@ -1908,16 +1908,16 @@ export function buildReelAssContent(params: {
 
   let fontSize = sizeMode === 'medium' ? 68 : 82;
   let alignment = positionMode === 'center' ? 5 : positionMode === 'top' ? 8 : 2;
-  let marginV = positionMode === 'center' ? 0 : positionMode === 'top' ? 155 : 250;
+  let marginV = positionMode === 'center' ? 0 : positionMode === 'top' ? 290 : 250;
 
   if (params.layoutPreset) {
-    // Unified Character Stage: subtitles fixed cleanly at top above centered finance illustration
+    // Unified Character Stage: subtitles fixed cleanly in upper stage above centered finance illustration
     fontSize = sizeMode === 'medium' ? 72 : 84;
     alignment = 8;
-    marginV = 155;
+    marginV = 290;
   } else if (positionMode === 'top') {
     fontSize = params.hasSceneVisuals ? (sizeMode === 'medium' ? 68 : 78) : sizeMode === 'medium' ? 72 : 86;
-    marginV = params.hasSceneVisuals ? 155 : 560;
+    marginV = params.hasSceneVisuals ? 290 : 560;
   }
 
   let primaryColor = '&H00FFFFFF';

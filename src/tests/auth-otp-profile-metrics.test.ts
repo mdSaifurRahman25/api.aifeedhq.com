@@ -833,7 +833,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         stageMode: 'character',
         layoutPreset: 'bottom_top',
       });
-      assert.ok(topAss.includes(',84,') && topAss.includes(',8,68,68,155,1'));
+      assert.ok(topAss.includes(',84,') && topAss.includes(',8,68,68,290,1'));
 
       const middleAss = buildMotionGraphicsAssContent({
         scenes: [
@@ -845,7 +845,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         stageMode: 'character',
         layoutPreset: 'corner_middle',
       });
-      assert.ok(middleAss.includes(',84,') && middleAss.includes(',8,68,68,155,1'));
+      assert.ok(middleAss.includes(',84,') && middleAss.includes(',8,68,68,290,1'));
 
       // Verify trimSpeechClipAudio removes cloned-voice pause + trailing ambient speaker hallucination
       const noisyTailRawMp3 = path.join(tmpDir, 'noisy-clone-tail-raw.mp3');
