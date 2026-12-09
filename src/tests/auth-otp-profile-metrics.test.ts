@@ -1615,10 +1615,13 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
   const prevFetch = globalThis.fetch;
   const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
   const prevAiProvider = process.env.AI_TEXT_PROVIDER;
+  const prevRunwareKey = process.env.RUNWARE_API_KEY;
   const prevZeoToolKey = process.env.ZEOTOOL_API_KEY;
+  let uploadedStudioMediaPath = '';
   try {
     process.env.AI_TEXT_PROVIDER = 'openrouter';
     process.env.OPENROUTER_API_KEY = 'or-mock-key';
+    process.env.RUNWARE_API_KEY = 'rw-mock-studio-key';
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === 'string' ? input : input.toString();
       if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
@@ -1635,6 +1638,8 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
           : isPostPlanCall
             ? JSON.stringify({
                 caption: '**স্মার্ট বাজেট শিরোনাম**\\n\\n* **সুবিধা:**\\nবিস্তারিত আলোচনা...\\n\\n#Budgeting',
+                headline: 'বাজেট করার সহজ নিয়ম',
+                imagePrompt: 'Warm editorial workspace with coffee and notebook, no text',
               })
             : '# Generated AI Brain\n1. Brand Identity: Simple Finance\n2. Audience: Young earners';
         return new Response(
@@ -1642,8 +1647,28 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
+      if (urlStr === 'https://api.runware.ai/v1') {
+        return new Response(
+          JSON.stringify({
+            data: [{ imageURL: 'https://cdn.runware.mock/studio-draft.png', cost: 0.02 }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (urlStr === 'https://cdn.runware.mock/studio-draft.png') {
+        return new Response(Buffer.from('mock-studio-base-png', 'utf8'), {
+          status: 200,
+          headers: { 'Content-Type': 'image/png' },
+        });
+      }
       if (urlStr.startsWith('https://graph.facebook.com/') && urlStr.includes('/feed')) {
         return new Response(JSON.stringify({ id: 'fb_instant_text_123' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr.startsWith('https://graph.facebook.com/') && urlStr.includes('/photos')) {
+        return new Response(JSON.stringify({ id: 'fb_photo_123', post_id: 'fb_instant_img_456' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
         });
@@ -1757,12 +1782,93 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       assert.equal('generationCostUsd' in logItem, false);
       assert.equal('costIsEstimated' in logItem, false);
     }
+
+    // Generate Runware Image draft preview without persisting a PostLog
+    const imgPreviewRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        preview: Record<string, unknown> & {
+          postType: string;
+          topic: string;
+          caption: string;
+          headline: string;
+          aspectRatio: string;
+          imageDataUrl: string;
+        };
+      };
+    }>('/api/v1/posts/generate-preview', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        postType: 'Image',
+        topic: 'Image studio test topic',
+        instructions: 'Warm desk setting with golden morning light',
+        visualStyle: 'Editorial Photo',
+        aspectRatio: '1:1',
+      },
+    });
+    assert.equal(imgPreviewRes.status, 200, imgPreviewRes.rawText);
+    assert.equal(imgPreviewRes.json.data.preview.postType, 'Image');
+    assert.equal(imgPreviewRes.json.data.preview.aspectRatio, '1:1');
+    assert.equal(imgPreviewRes.json.data.preview.headline, 'বাজেট করার সহজ নিয়ম');
+    assert.ok(imgPreviewRes.json.data.preview.imageDataUrl.startsWith('data:image/png;base64,'));
+    assert.equal('provider' in imgPreviewRes.json.data.preview, false);
+    assert.equal('model' in imgPreviewRes.json.data.preview, false);
+
+    // Upload finalized edited studio image and publish immediately
+    const uploadRes = await apiRequest<{
+      ok: boolean;
+      data: { mediaUrl: string; mediaPath: string };
+    }>('/api/v1/posts/media/upload', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        postType: 'Image',
+        dataUrl: imgPreviewRes.json.data.preview.imageDataUrl,
+      },
+    });
+    assert.equal(uploadRes.status, 201, uploadRes.rawText);
+    assert.ok(uploadRes.json.data.mediaUrl);
+    uploadedStudioMediaPath = uploadRes.json.data.mediaPath || '';
+
+    const instantImgRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        job: Record<string, unknown> & { status: string; fbPostId: string; mediaUrl: string };
+      };
+    }>('/api/v1/posts/schedule', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        channelIds: [fbChId],
+        postType: 'Image',
+        topic: 'Edited studio image publish topic',
+        caption: 'ফাইনাল এডিটেড ইমেজ ক্যাপশন',
+        mediaUrl: uploadRes.json.data.mediaUrl,
+        mediaPath: uploadRes.json.data.mediaPath,
+        publishNow: true,
+      },
+    });
+    assert.equal(instantImgRes.status, 201, instantImgRes.rawText);
+    assert.equal(instantImgRes.json.data.job.status, 'Published');
+    assert.equal(instantImgRes.json.data.job.fbPostId, 'fb_instant_img_456');
   } finally {
     globalThis.fetch = prevFetch;
+    if (uploadedStudioMediaPath) {
+      await fs.rm(uploadedStudioMediaPath, { force: true }).catch(() => undefined);
+    }
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
     else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
     if (prevAiProvider === undefined) delete process.env.AI_TEXT_PROVIDER;
     else process.env.AI_TEXT_PROVIDER = prevAiProvider;
+    if (prevRunwareKey === undefined) delete process.env.RUNWARE_API_KEY;
+    else process.env.RUNWARE_API_KEY = prevRunwareKey;
   }
 
   // Bulk schedule 2 items across 2 channels (= 4 QUEUED jobs)

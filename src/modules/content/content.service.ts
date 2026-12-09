@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { AppError } from '../../core/errors.js';
 import {
   isObjectStorageConfigured,
   uploadMediaToObjectStorage,
@@ -25,6 +26,7 @@ import {
 import {
   generateImage,
   getAvailableImageProvider,
+  ImageAspectRatio,
 } from './imageGenerator.service.js';
 import {
   GeneratedPostPlan,
@@ -154,6 +156,133 @@ export async function resolveBrainContentForGeneration(params: {
     tenantId: params.tenantId,
   });
   return brain.content;
+}
+
+export interface ImageDraftAssetOutput {
+  postType: PostType;
+  topic: string;
+  caption: string;
+  headline: string;
+  imagePrompt: string;
+  aspectRatio: ImageAspectRatio;
+  imageDataUrl: string;
+}
+
+/**
+ * Generates an editable social image draft (base Runware artwork + suggested headline + caption)
+ * without baking static overlay text onto the background so users can customize it interactively.
+ */
+export async function generateImageDraftAsset(params: {
+  postType: PostType;
+  topic: string;
+  brainContent: string;
+  instructions?: string;
+  visualStyle?: string;
+  aspectRatio?: ImageAspectRatio;
+  regenerateImageOnly?: boolean;
+  existingCaption?: string;
+  existingHeadline?: string;
+}): Promise<ImageDraftAssetOutput> {
+  const aspectRatio: ImageAspectRatio =
+    params.aspectRatio === '1:1' || params.aspectRatio === '9:16' || params.aspectRatio === '16:9'
+      ? params.aspectRatio
+      : params.postType === 'Story'
+        ? '9:16'
+        : '1:1';
+
+  const plan = await generatePostPlan({
+    brainContent: params.brainContent,
+    postType: params.postType,
+    topic: params.topic,
+    instructions: params.instructions,
+    visualStyle: params.visualStyle,
+  });
+
+  const prompt = plan.imagePrompt?.trim() || params.topic;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-img-draft-'));
+  const rawPath = path.join(tempDir, 'draft.png');
+
+  try {
+    await generateImage({
+      prompt,
+      aspectRatio,
+      outputFilePath: rawPath,
+    });
+    const buffer = await fs.readFile(rawPath);
+    const imageDataUrl = `data:image/png;base64,${buffer.toString('base64')}`;
+
+    const useExistingCaption =
+      params.regenerateImageOnly && typeof params.existingCaption === 'string' && params.existingCaption.trim().length > 0;
+    const useExistingHeadline =
+      params.regenerateImageOnly && typeof params.existingHeadline === 'string' && params.existingHeadline.trim().length > 0;
+
+    return {
+      postType: params.postType,
+      topic: params.topic,
+      caption: useExistingCaption ? params.existingCaption!.trim() : plan.caption,
+      headline: useExistingHeadline
+        ? params.existingHeadline!.trim()
+        : plan.headline?.trim() || params.topic,
+      imagePrompt: prompt,
+      aspectRatio,
+      imageDataUrl,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/**
+ * Validates and persists a finalized studio-rendered image (`data:image/...;base64,...`)
+ * to R2 / local managed storage for scheduling or instant publishing.
+ */
+export async function saveUploadedStudioMedia(params: {
+  dataUrl: string;
+  postType?: PostType;
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  const match = params.dataUrl
+    .trim()
+    .match(/^data:image\/(png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) {
+    throw new AppError(
+      'Invalid image payload. Expected PNG, JPEG, or WebP base64 data URL.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const rawSubtype = match[1].toLowerCase();
+  const ext = rawSubtype === 'jpeg' || rawSubtype === 'jpg' ? 'jpg' : rawSubtype;
+  const contentType = `image/${rawSubtype === 'jpg' ? 'jpeg' : rawSubtype}`;
+  const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+
+  if (buffer.byteLength === 0 || buffer.byteLength > 10 * 1024 * 1024) {
+    throw new AppError(
+      'Uploaded studio image must be between 1 byte and 10 MB.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const isStory = params.postType === 'Story';
+  const targetDir = isStory ? UPLOADS_STORIES_DIR : UPLOADS_IMAGES_DIR;
+  const subKey = isStory ? 'stories' : 'images';
+  const filename = `studio-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
+  const filePath = path.join(targetDir, filename);
+
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, buffer);
+
+  const stored = await uploadMediaToObjectStorage({
+    filePath,
+    key: `${subKey}/${filename}`,
+    contentType,
+  });
+
+  return {
+    mediaUrl: stored.url,
+    mediaPath: stored.filePath,
+  };
 }
 
 /**

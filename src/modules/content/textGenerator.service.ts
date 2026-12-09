@@ -343,6 +343,8 @@ export async function generatePostPlan(params: {
   brainContent: string;
   postType: PostType;
   topic: string;
+  instructions?: string;
+  visualStyle?: string;
 }): Promise<GeneratedPostPlan> {
   const baseBrainPrompt = buildSystemPrompt(params.brainContent);
   const rawGlobalTextBrain =
@@ -395,9 +397,18 @@ export async function generatePostPlan(params: {
   const textFormattingRule =
     'Formatting rule: output clean plain social text inside "caption" — NEVER use Markdown asterisks (**bold** or *bullets*), underscores (__), or ### headings. Use real paragraph breaks and clean bullets (• or ✅) or numbers (১., ২., ৩.).';
 
+  const extraInstructions = params.instructions?.trim()
+    ? `Additional User Visual/Content Instructions: ${params.instructions.trim()}`
+    : '';
+  const styleLine = params.visualStyle?.trim()
+    ? `Preferred Visual Style: ${params.visualStyle.trim()}`
+    : '';
+
   const userPrompt = [
     `Post_Type: ${params.postType}`,
     `Post_Topic: ${params.topic}`,
+    extraInstructions,
+    styleLine,
     visualRule,
     textFormattingRule,
     '',

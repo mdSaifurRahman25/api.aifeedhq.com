@@ -11,7 +11,9 @@ import {
   suggestWorkspaceTopics,
   triggerManualPostSync,
   updateQueuedInAppPost,
+  uploadStudioMediaAsset,
 } from './posts.service.js';
+import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import { serializePostJob, serializePostLogs, serializeSyncSummary } from './posts.view.js';
 
 function isPlatformTelemetryRole(req: Request): boolean {
@@ -172,6 +174,12 @@ export async function generatePostPreviewHandler(
       workspaceId?: string;
       postType?: PostType;
       topic?: string;
+      instructions?: string;
+      visualStyle?: string;
+      aspectRatio?: ImageAspectRatio;
+      regenerateImageOnly?: boolean;
+      existingCaption?: string;
+      existingHeadline?: string;
     };
 
     if (!body.workspaceId || !body.topic?.trim()) {
@@ -190,18 +198,48 @@ export async function generatePostPreviewHandler(
       workspaceId: body.workspaceId,
       postType,
       topic: body.topic,
+      instructions: body.instructions,
+      visualStyle: body.visualStyle,
+      aspectRatio: body.aspectRatio,
+      regenerateImageOnly: body.regenerateImageOnly,
+      existingCaption: body.existingCaption,
+      existingHeadline: body.existingHeadline,
     });
 
-    sendApiSuccess(req, res, {
-      preview: {
-        postType: preview.postType,
-        topic: preview.topic,
-        caption: preview.caption,
-        headline: preview.headline,
-      },
-    });
+    sendApiSuccess(req, res, { preview });
   } catch (err) {
     sendControllerError(res, err, 'Failed to generate post preview');
+  }
+}
+
+export async function uploadPostMediaHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      dataUrl?: string;
+      postType?: PostType;
+    };
+
+    if (!body.dataUrl?.trim()) {
+      throw new AppError('dataUrl image payload is required', 400, 'VALIDATION_ERROR');
+    }
+
+    const postType =
+      body.postType && VALID_TYPES.has(body.postType) ? body.postType : 'Image';
+
+    const uploaded = await uploadStudioMediaAsset({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      dataUrl: body.dataUrl,
+      postType,
+    });
+
+    sendApiSuccess(req, res, uploaded, 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to upload finalized studio media');
   }
 }
 

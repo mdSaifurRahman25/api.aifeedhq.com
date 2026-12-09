@@ -52,6 +52,10 @@ export function createApp(): Express {
     ['/api/v1/workspaces/:id/voice', '/api/workspaces/:id/voice'],
     express.json({ limit: '16mb' }),
   );
+  app.post(
+    ['/api/v1/posts/media/upload', '/api/posts/media/upload'],
+    express.json({ limit: '16mb' }),
+  );
   app.use(
     express.json({
       verify: (req, _res, buf) => {

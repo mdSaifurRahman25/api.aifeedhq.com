@@ -12,6 +12,7 @@ import {
   suggestTopicsHandler,
   syncPostsHandler,
   updateQueuedPostHandler,
+  uploadPostMediaHandler,
 } from './posts.controller.js';
 
 export const postsRouter = Router();
@@ -26,6 +27,11 @@ postsRouter.post(
   '/generate-preview',
   rateLimitByTenant({ keyPrefix: 'posts-generate-preview', limit: 30, windowSeconds: 60 }),
   generatePostPreviewHandler,
+);
+postsRouter.post(
+  '/media/upload',
+  rateLimitByTenant({ keyPrefix: 'posts-media-upload', limit: 30, windowSeconds: 60 }),
+  uploadPostMediaHandler,
 );
 postsRouter.post(
   '/schedule',

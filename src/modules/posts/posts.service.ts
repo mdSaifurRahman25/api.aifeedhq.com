@@ -21,7 +21,10 @@ import {
 import {
   GeneratedContentOutput,
   generateContentForPost,
+  generateImageDraftAsset,
+  saveUploadedStudioMedia,
 } from '../content/content.service.js';
+import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import {
   generatePostPlan,
   generateTopicSuggestionsFromBrain,
@@ -240,18 +243,26 @@ export interface PostDraftPreview {
   topic: string;
   caption: string;
   headline: string;
-  provider: string;
-  model: string;
+  aspectRatio?: ImageAspectRatio;
+  imageDataUrl?: string;
+  imagePrompt?: string;
 }
 
 /**
  * Generates an editable AI draft preview without creating a PostLog or queuing/publishing yet.
+ * Supports Text drafts as well as base Runware artwork drafts for Image & Story posts.
  */
 export async function generateInAppPostPreview(params: {
   tenantId: string;
   workspaceId: string;
   postType: PostType;
   topic: string;
+  instructions?: string;
+  visualStyle?: string;
+  aspectRatio?: ImageAspectRatio;
+  regenerateImageOnly?: boolean;
+  existingCaption?: string;
+  existingHeadline?: string;
 }): Promise<PostDraftPreview> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
     throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
@@ -272,10 +283,36 @@ export async function generateInAppPostPreview(params: {
   const brain = await resolveWorkspaceBrainContent(workspace, {
     tenantId: params.tenantId,
   });
+
+  if (params.postType === 'Image' || params.postType === 'Story') {
+    const draft = await generateImageDraftAsset({
+      postType: params.postType,
+      topic: cleanTopic,
+      brainContent: brain.content,
+      instructions: params.instructions,
+      visualStyle: params.visualStyle,
+      aspectRatio: params.aspectRatio,
+      regenerateImageOnly: params.regenerateImageOnly,
+      existingCaption: params.existingCaption,
+      existingHeadline: params.existingHeadline,
+    });
+    return {
+      postType: draft.postType,
+      topic: draft.topic,
+      caption: draft.caption,
+      headline: draft.headline,
+      aspectRatio: draft.aspectRatio,
+      imageDataUrl: draft.imageDataUrl,
+      imagePrompt: draft.imagePrompt,
+    };
+  }
+
   const plan = await generatePostPlan({
     brainContent: brain.content,
     postType: params.postType,
     topic: cleanTopic,
+    instructions: params.instructions,
+    visualStyle: params.visualStyle,
   });
 
   return {
@@ -283,9 +320,31 @@ export async function generateInAppPostPreview(params: {
     topic: cleanTopic,
     caption: plan.caption,
     headline: plan.headline || '',
-    provider: plan.provider,
-    model: plan.model || '',
   };
+}
+
+export async function uploadStudioMediaAsset(params: {
+  tenantId: string;
+  workspaceId?: string;
+  dataUrl: string;
+  postType?: PostType;
+}): Promise<{ mediaUrl: string; mediaPath: string }> {
+  if (params.workspaceId) {
+    if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+      throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+    }
+    const ws = await WorkspaceConfig.findOne({
+      _id: params.workspaceId,
+      tenantId: params.tenantId,
+    }).select('_id');
+    if (!ws) {
+      throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+    }
+  }
+  return saveUploadedStudioMedia({
+    dataUrl: params.dataUrl,
+    postType: params.postType,
+  });
 }
 
 /**
