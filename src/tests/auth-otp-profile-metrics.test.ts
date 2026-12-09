@@ -1627,7 +1627,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
         const bodyText = String(init?.body || '');
         const isTopicCall = bodyText.includes('Allowed postType values');
-        const isReelVoiceCall = bodyText.includes('Step 1 of a short vertical Reel');
+        const isReelVoiceCall = bodyText.includes('short vertical Reel');
         const isReelSlidesCall = bodyText.includes('Voiceover_Script:');
         const isPostPlanCall = bodyText.includes('Post_Topic:');
         const mockContent = isTopicCall
@@ -1641,6 +1641,18 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
             ? JSON.stringify({
                 caption: 'স্মার্ট বাজেটের সহজ কৌশল #FinanceBD',
                 voiceoverScript: 'প্রথমত আপনার আয় ভাগ করুন। দ্বিতীয়ত জরুরি তহবিল গড়ুন।',
+                scenes: [
+                  {
+                    narration: 'প্রথমত আপনার আয় ভাগ করুন।',
+                    visualPrompt: 'Man organizing notebook and calculator on oak desk, vertical 9:16, no text',
+                    durationSec: 5,
+                  },
+                  {
+                    narration: 'দ্বিতীয়ত জরুরি তহবিল গড়ুন।',
+                    visualPrompt: 'Clear glass coin jar filled with gold savings coins in soft morning light, vertical 9:16, no text',
+                    durationSec: 6,
+                  },
+                ],
               })
             : isReelSlidesCall
               ? JSON.stringify({
@@ -1881,11 +1893,16 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(instantImgRes.json.data.job.status, 'Published');
     assert.equal(instantImgRes.json.data.job.fbPostId, 'fb_instant_img_456');
 
-    // Reel Studio Step 1 (voice script) -> Step 2 (slide scripts synced to voice) -> Step 3 (slide image)
+    // Reel Studio Step 1 (one-shot voice + slide scripts) -> Step 2 (re-sync) -> Step 3 (slide JPG)
     const reelPreviewRes = await apiRequest<{
       ok: boolean;
       data: {
-        preview: { postType: string; caption: string; voiceoverScript?: string };
+        preview: {
+          postType: string;
+          caption: string;
+          voiceoverScript?: string;
+          scenes?: Array<{ narration: string; visualPrompt: string; durationSec: number }>;
+        };
       };
     }>('/api/v1/posts/generate-preview', {
       method: 'POST',
@@ -1900,6 +1917,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(reelPreviewRes.status, 200, reelPreviewRes.rawText);
     assert.equal(reelPreviewRes.json.data.preview.postType, 'Reel');
     assert.ok(reelPreviewRes.json.data.preview.voiceoverScript?.includes('আয় ভাগ করুন'));
+    assert.equal(reelPreviewRes.json.data.preview.scenes?.length, 2);
 
     const slideScriptsRes = await apiRequest<{
       ok: boolean;
@@ -1921,7 +1939,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
 
     const slideImageRes = await apiRequest<{
       ok: boolean;
-      data: { imageDataUrl: string };
+      data: { imageUrl: string; imagePath: string; imageDataUrl?: string };
     }>('/api/v1/posts/reel/slide-image', {
       method: 'POST',
       cookie,
@@ -1932,7 +1950,11 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       },
     });
     assert.equal(slideImageRes.status, 200, slideImageRes.rawText);
-    assert.ok(slideImageRes.json.data.imageDataUrl.startsWith('data:image/png;base64,'));
+    assert.ok(slideImageRes.json.data.imageUrl);
+    assert.ok(slideImageRes.json.data.imageDataUrl?.startsWith('data:image/jpeg;base64,'));
+    if (slideImageRes.json.data.imagePath && !slideImageRes.json.data.imagePath.startsWith('r2:')) {
+      await fs.rm(slideImageRes.json.data.imagePath, { force: true }).catch(() => undefined);
+    }
   } finally {
     globalThis.fetch = prevFetch;
     if (uploadedStudioMediaPath) {

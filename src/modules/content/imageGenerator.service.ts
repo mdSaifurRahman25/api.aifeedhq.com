@@ -13,6 +13,7 @@ import { AiConfigError } from './textGenerator.service.js';
 
 export type ImageProvider = 'runware' | 'gemini';
 export type ImageAspectRatio = '1:1' | '9:16' | '16:9';
+export type ImageOutputFormat = 'PNG' | 'JPG' | 'WEBP';
 
 export interface GeneratedImageResult {
   filePath: string;
@@ -143,6 +144,7 @@ async function callSingleRunwareModel(params: {
   prompt: string;
   width: number;
   height: number;
+  outputFormat?: ImageOutputFormat;
 }): Promise<{ buffer: Buffer; costUsd: number; costIsEstimated: boolean }> {
   const defaults = MODEL_DEFAULTS_BY_ID.get(params.model);
   const effectiveSteps = params.steps ?? defaults?.steps;
@@ -157,7 +159,7 @@ async function callSingleRunwareModel(params: {
     height: params.height,
     numberResults: 1,
     outputType: 'URL',
-    outputFormat: 'PNG',
+    outputFormat: params.outputFormat || 'PNG',
     includeCost: true,
   };
 
@@ -235,6 +237,7 @@ async function callSingleRunwareModel(params: {
 async function generateWithRunware(
   prompt: string,
   aspectRatio: ImageAspectRatio,
+  outputFormat: ImageOutputFormat = 'PNG',
 ): Promise<{
   buffer: Buffer;
   model: string;
@@ -257,6 +260,7 @@ async function generateWithRunware(
         prompt,
         width,
         height,
+        outputFormat,
       });
       return {
         buffer: res.buffer,
@@ -329,6 +333,7 @@ export async function generateImage(params: {
   prompt: string;
   aspectRatio?: ImageAspectRatio;
   outputFilePath?: string;
+  outputFormat?: ImageOutputFormat;
 }): Promise<GeneratedImageResult> {
   const provider = getAvailableImageProvider();
   if (!provider) {
@@ -339,7 +344,9 @@ export async function generateImage(params: {
   }
 
   const aspectRatio = params.aspectRatio || '1:1';
+  const requestedFormat: ImageOutputFormat = params.outputFormat || 'PNG';
   let activeProvider: ImageProvider = provider;
+  let actualFormat: ImageOutputFormat = provider === 'runware' ? requestedFormat : 'PNG';
   let usedModel: string | undefined;
   let costUsd = 0;
   let costIsEstimated = true;
@@ -347,7 +354,7 @@ export async function generateImage(params: {
 
   if (provider === 'runware') {
     try {
-      const res = await generateWithRunware(params.prompt, aspectRatio);
+      const res = await generateWithRunware(params.prompt, aspectRatio, requestedFormat);
       imageBuffer = res.buffer;
       usedModel = res.model;
       costUsd = res.costUsd;
@@ -356,6 +363,7 @@ export async function generateImage(params: {
       if (process.env.GEMINI_API_KEY?.trim()) {
         console.warn('[image] Runware failed; falling back to Gemini Imagen');
         activeProvider = 'gemini';
+        actualFormat = 'PNG';
         usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
         imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
         costUsd = 0.03;
@@ -365,13 +373,21 @@ export async function generateImage(params: {
       }
     }
   } else {
+    actualFormat = 'PNG';
     usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
     imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
     costUsd = 0.03;
     costIsEstimated = true;
   }
 
-  const filename = `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.png`;
+  const ext = actualFormat === 'JPG' ? 'jpg' : actualFormat === 'WEBP' ? 'webp' : 'png';
+  const contentType =
+    actualFormat === 'JPG'
+      ? 'image/jpeg'
+      : actualFormat === 'WEBP'
+        ? 'image/webp'
+        : 'image/png';
+  const filename = `img-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
   const filePath =
     params.outputFilePath || path.join(UPLOADS_IMAGES_DIR, filename);
 
@@ -393,7 +409,7 @@ export async function generateImage(params: {
     filePath,
     buffer: imageBuffer,
     key: `images/${filename}`,
-    contentType: 'image/png',
+    contentType,
   });
 
   return {

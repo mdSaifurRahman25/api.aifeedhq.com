@@ -266,6 +266,7 @@ export async function renderReelVideo(params: {
   outputPath: string;
   tempDir: string;
   sceneDurationsSec?: number[];
+  fastPreset?: boolean;
 }): Promise<string> {
   if (params.imagePaths.length === 0) {
     throw new Error('At least one image is required to render a Reel');
@@ -324,7 +325,7 @@ export async function renderReelVideo(params: {
       '-c:v',
       'libx264',
       '-preset',
-      'veryfast',
+      params.fastPreset ? 'ultrafast' : 'veryfast',
       '-c:a',
       'aac',
       '-b:a',

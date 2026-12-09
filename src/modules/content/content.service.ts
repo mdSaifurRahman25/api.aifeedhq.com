@@ -4,7 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { AppError } from '../../core/errors.js';
 import {
+  getObjectStorageConfig,
   isObjectStorageConfigured,
+  resolveManagedMediaLocalPath,
   uploadMediaToObjectStorage,
 } from '../../core/storage.js';
 import {
@@ -294,41 +296,90 @@ export async function saveUploadedStudioMedia(params: {
   };
 }
 
+function isAllowedManagedSlideUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    const objCfg = getObjectStorageConfig();
+    if (objCfg?.publicBaseUrl && rawUrl.startsWith(objCfg.publicBaseUrl)) {
+      return true;
+    }
+    if (parsed.pathname.includes('/uploads/')) {
+      const publicOrigin = (
+        process.env.PUBLIC_BASE_URL ||
+        process.env.BACKEND_URL ||
+        process.env.BETTER_AUTH_URL ||
+        ''
+      ).trim();
+      if (publicOrigin) {
+        try {
+          if (new URL(publicOrigin).origin === parsed.origin) return true;
+        } catch {
+          // ignore invalid env URL
+        }
+      }
+      if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1') {
+        return true;
+      }
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 /**
- * Generates a single 9:16 Runware slide image data URL for Reel Studio preview/regeneration.
+ * Generates a lightweight 9:16 Runware slide JPEG stored on managed storage (/uploads or R2)
+ * so Step 3 previews load quickly and Step 4 rendering needs zero base64 re-upload.
  */
 export async function generateReelSlideImageAsset(params: {
   visualPrompt: string;
   aspectRatio?: ImageAspectRatio;
-}): Promise<{ imageDataUrl: string }> {
+}): Promise<{ imageUrl: string; imagePath: string; imageDataUrl?: string }> {
   const prompt = params.visualPrompt.trim();
   if (!prompt) {
     throw new AppError('visualPrompt is required to generate a slide image', 400, 'VALIDATION_ERROR');
   }
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-reel-slide-'));
-  const rawPath = path.join(tempDir, 'slide.png');
-  try {
-    await generateImage({
-      prompt,
-      aspectRatio: params.aspectRatio || '9:16',
-      outputFilePath: rawPath,
-    });
-    const buffer = await fs.readFile(rawPath);
-    return {
-      imageDataUrl: `data:image/png;base64,${buffer.toString('base64')}`,
-    };
-  } finally {
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  const img = await generateImage({
+    prompt,
+    aspectRatio: params.aspectRatio || '9:16',
+    outputFormat: 'JPG',
+  });
+
+  let imageDataUrl: string | undefined;
+  const localPath = resolveManagedMediaLocalPath(img.filePath, img.publicUrl);
+  if (localPath) {
+    try {
+      const buf = await fs.readFile(localPath);
+      if (buf.byteLength > 0 && buf.byteLength <= 1_500_000) {
+        imageDataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
+      }
+    } catch {
+      // Non-fatal: `imageUrl` still serves the generated image
+    }
   }
+
+  return {
+    imageUrl: img.publicUrl,
+    imagePath: img.filePath,
+    ...(imageDataUrl ? { imageDataUrl } : {}),
+  };
 }
 
 /**
- * Synthesizes voiceover MP3 + renders synced 9:16 Reel MP4 from user-approved slide images & scripts.
+ * Synthesizes voiceover MP3 in parallel with slide asset prep + renders synced 9:16 Reel MP4
+ * using fast encoding preset so studio preview completes quickly.
  */
 export async function renderReelPreviewAsset(params: {
   voiceoverScript: string;
   voiceOverride?: TtsOverrideConfig;
-  slides: Array<{ imageDataUrl: string; narration?: string; durationSec?: number }>;
+  slides: Array<{
+    imagePath?: string;
+    imageUrl?: string;
+    imageDataUrl?: string;
+    narration?: string;
+    durationSec?: number;
+  }>;
 }): Promise<{ mediaUrl: string; mediaPath: string }> {
   const cleanScript = params.voiceoverScript.trim();
   if (!cleanScript) {
@@ -343,16 +394,10 @@ export async function renderReelPreviewAsset(params: {
   const audioPath = path.join(tempDir, 'reel-voice.mp3');
 
   try {
-    const imagePaths: string[] = [];
-    const sceneWeights: number[] = [];
-
-    for (let i = 0; i < params.slides.length; i += 1) {
-      const slide = params.slides[i];
-      const { ext, buffer } = decodeImageDataUrl(slide.imageDataUrl);
-      const framePath = path.join(tempDir, `slide-${i}.${ext}`);
-      await fs.writeFile(framePath, buffer);
-      imagePaths.push(framePath);
-
+    const resolveSlideFrame = async (
+      slide: (typeof params.slides)[number],
+      index: number,
+    ): Promise<{ imagePath: string; weight: number }> => {
       const narrationWords = slide.narration?.trim()
         ? slide.narration.trim().split(/\s+/).length
         : 0;
@@ -362,10 +407,48 @@ export async function renderReelPreviewAsset(params: {
           : typeof slide.durationSec === 'number' && slide.durationSec > 0
             ? slide.durationSec
             : 5;
-      sceneWeights.push(weight);
-    }
 
-    await synthesizeSpeech(cleanScript, audioPath, params.voiceOverride);
+      const localPath = resolveManagedMediaLocalPath(slide.imagePath, slide.imageUrl);
+      if (localPath) {
+        try {
+          const stat = await fs.stat(localPath);
+          if (stat.isFile() && stat.size > 0) {
+            return { imagePath: localPath, weight };
+          }
+        } catch {
+          // Fallback to URL fetch or dataUrl decode below
+        }
+      }
+
+      if (slide.imageUrl?.trim() && isAllowedManagedSlideUrl(slide.imageUrl.trim())) {
+        const res = await fetch(slide.imageUrl.trim(), { signal: AbortSignal.timeout(20_000) });
+        if (res.ok) {
+          const buf = Buffer.from(await res.arrayBuffer());
+          if (buf.byteLength > 0) {
+            const framePath = path.join(tempDir, `slide-${index}.jpg`);
+            await fs.writeFile(framePath, buf);
+            return { imagePath: framePath, weight };
+          }
+        }
+      }
+
+      if (slide.imageDataUrl?.trim()) {
+        const { ext, buffer } = decodeImageDataUrl(slide.imageDataUrl);
+        const framePath = path.join(tempDir, `slide-${index}.${ext}`);
+        await fs.writeFile(framePath, buffer);
+        return { imagePath: framePath, weight };
+      }
+
+      throw new AppError(`Slide ${index + 1} image could not be resolved`, 400, 'VALIDATION_ERROR');
+    };
+
+    const [resolvedFrames] = await Promise.all([
+      Promise.all(params.slides.map((slide, idx) => resolveSlideFrame(slide, idx))),
+      synthesizeSpeech(cleanScript, audioPath, params.voiceOverride),
+    ]);
+
+    const imagePaths = resolvedFrames.map((r) => r.imagePath);
+    const sceneWeights = resolvedFrames.map((r) => r.weight);
 
     const filename = `${jobId}.mp4`;
     const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
@@ -376,6 +459,7 @@ export async function renderReelPreviewAsset(params: {
       outputPath,
       tempDir,
       sceneDurationsSec: sceneWeights,
+      fastPreset: true,
     });
 
     const stored = await uploadMediaToObjectStorage({

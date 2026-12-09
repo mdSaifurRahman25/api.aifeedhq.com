@@ -314,7 +314,13 @@ export async function renderReelPreviewHandler(
     const body = (req.body || {}) as {
       workspaceId?: string;
       voiceoverScript?: string;
-      slides?: Array<{ imageDataUrl: string; narration?: string; durationSec?: number }>;
+      slides?: Array<{
+        imagePath?: string;
+        imageUrl?: string;
+        imageDataUrl?: string;
+        narration?: string;
+        durationSec?: number;
+      }>;
     };
     if (!body.workspaceId || !body.voiceoverScript?.trim() || !Array.isArray(body.slides)) {
       throw new AppError(

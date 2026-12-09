@@ -249,6 +249,7 @@ export interface PostDraftPreview {
   caption: string;
   headline: string;
   voiceoverScript?: string;
+  scenes?: ReelSlideScriptItem[];
   aspectRatio?: ImageAspectRatio;
   imageDataUrl?: string;
   imagePrompt?: string;
@@ -325,6 +326,7 @@ export async function generateInAppPostPreview(params: {
       caption: reelDraft.caption,
       headline: cleanTopic,
       voiceoverScript: reelDraft.voiceoverScript,
+      scenes: reelDraft.scenes,
     };
   }
 
@@ -379,7 +381,7 @@ export async function generateReelSlideImageInApp(params: {
   tenantId: string;
   workspaceId: string;
   visualPrompt: string;
-}): Promise<{ imageDataUrl: string }> {
+}): Promise<{ imageUrl: string; imagePath: string; imageDataUrl?: string }> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
     throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
   }
@@ -400,7 +402,13 @@ export async function renderReelStudioVideoInApp(params: {
   tenantId: string;
   workspaceId: string;
   voiceoverScript: string;
-  slides: Array<{ imageDataUrl: string; narration?: string; durationSec?: number }>;
+  slides: Array<{
+    imagePath?: string;
+    imageUrl?: string;
+    imageDataUrl?: string;
+    narration?: string;
+    durationSec?: number;
+  }>;
 }): Promise<{ mediaUrl: string; mediaPath: string }> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
     throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
