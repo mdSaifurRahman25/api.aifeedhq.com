@@ -584,50 +584,50 @@ async function writeTransparentRgbaPng(
 }
 
 /**
- * Extracts coarse 75ms speech loudness buckets from an MP3 file using FFmpeg PCM pipe
- * so 2D characters open/close their mouths dynamically in sync with real spoken syllables.
+ * Extracts frame-aligned (~66.7ms = 2 frames @ 30fps) RMS speech loudness buckets from an MP3 file
+ * using a 4.5kHz FFmpeg PCM pipe so vocal frequencies (200Hz-2.2kHz) trigger exact mouth sync.
  */
-async function extractSpeechSpeakingBuckets(
+export async function extractSpeechSpeakingBuckets(
   audioPath: string,
-  bucketSec = 0.075,
+  bucketSec = 2 / 30,
 ): Promise<boolean[]> {
   try {
-    const sampleRate = 200;
+    const sampleRate = 4500;
     const { stdout } = await execFileAsync(
       resolveFfmpegBinary(),
       ['-v', 'error', '-i', audioPath, '-vn', '-f', 's16le', '-ac', '1', '-ar', String(sampleRate), 'pipe:1'],
-      { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024, timeout: 15_000 },
+      { encoding: 'buffer', maxBuffer: 24 * 1024 * 1024, timeout: 15_000 },
     );
     const totalSamples = Math.floor(stdout.length / 2);
     if (totalSamples <= 0) return [];
 
-    const samplesPerBucket = Math.max(4, Math.round(sampleRate * bucketSec));
-    const peaks: number[] = [];
+    const samplesPerBucket = Math.max(8, Math.round(sampleRate * bucketSec));
+    const rmsValues: number[] = [];
     let globalMax = 0;
     for (let offset = 0; offset < totalSamples; offset += samplesPerBucket) {
       const end = Math.min(totalSamples, offset + samplesPerBucket);
-      let sumAbs = 0;
+      let sumSq = 0;
       for (let i = offset; i < end; i += 1) {
-        const val = Math.abs(stdout.readInt16LE(i * 2)) / 32768;
-        sumAbs += val;
+        const val = stdout.readInt16LE(i * 2) / 32768;
+        sumSq += val * val;
       }
-      const meanAmp = sumAbs / Math.max(1, end - offset);
-      peaks.push(meanAmp);
-      if (meanAmp > globalMax) globalMax = meanAmp;
+      const rms = Math.sqrt(sumSq / Math.max(1, end - offset));
+      rmsValues.push(rms);
+      if (rms > globalMax) globalMax = rms;
     }
 
-    if (globalMax < 0.008) {
-      return peaks.map(() => false);
+    if (globalMax < 0.012) {
+      return rmsValues.map(() => false);
     }
 
-    const threshold = Math.max(0.015, globalMax * 0.14);
+    const threshold = Math.max(0.012, globalMax * 0.12);
     let openStreak = 0;
-    return peaks.map((amp) => {
-      if (amp <= threshold) {
+    return rmsValues.map((rms) => {
+      if (rms <= threshold) {
         openStreak = 0;
         return false;
       }
-      // Cycle naturally on continuous speech (~150ms open / ~75ms closed syllable beat)
+      // Natural syllable flap while speaking (~133ms open / ~67ms closed), snaps shut on pauses
       openStreak += 1;
       return openStreak % 3 !== 0;
     });
@@ -653,23 +653,35 @@ async function buildVoiceSyncedCharacterConcatFile(params: {
   );
   if (!hasAnyTalking) return null;
 
-  const bucketSec = 0.075;
+  const fps = 30;
+  const stepFrames = 2;
+  const bucketSec = stepFrames / fps;
   const speechBuckets = await extractSpeechSpeakingBuckets(params.audioPath, bucketSec);
   const blankPng = path.join(params.tempDir, 'char-blank-520x620.png');
   await writeTransparentRgbaPng(blankPng, 520, 620);
 
-  const entries: Array<{ file: string; duration: number }> = [];
-  const pushEntry = (file: string, duration: number) => {
-    if (duration <= 0.01) return;
+  const entries: Array<{ file: string; frames: number }> = [];
+  const pushEntry = (file: string, frames: number) => {
+    if (frames <= 0) return;
     const prev = entries[entries.length - 1];
     if (prev && prev.file === file) {
-      prev.duration += duration;
+      prev.frames += frames;
     } else {
-      entries.push({ file, duration });
+      entries.push({ file, frames });
     }
   };
 
-  for (const sc of params.timelineScenes) {
+  const totalVideoFrames = Math.max(1, Math.round(params.totalVideoDur * fps));
+  let frameCursor = 0;
+
+  for (let sIdx = 0; sIdx < params.timelineScenes.length; sIdx += 1) {
+    const sc = params.timelineScenes[sIdx];
+    const sceneEndFrame =
+      sIdx === params.timelineScenes.length - 1
+        ? totalVideoFrames
+        : Math.min(totalVideoFrames, Math.max(frameCursor, Math.round(sc.endSec * fps)));
+    if (sceneEndFrame <= frameCursor) continue;
+
     const canTalk = Boolean(
       sc.imagePath &&
         sc.talkImagePath &&
@@ -677,21 +689,22 @@ async function buildVoiceSyncedCharacterConcatFile(params: {
         existsSync(sc.talkImagePath),
     );
     if (!canTalk || !sc.imagePath || !sc.talkImagePath) {
-      pushEntry(blankPng, Math.max(0.05, sc.endSec - sc.startSec));
+      pushEntry(blankPng, sceneEndFrame - frameCursor);
+      frameCursor = sceneEndFrame;
       continue;
     }
 
-    let t = sc.startSec;
-    while (t < sc.endSec - 0.005) {
-      const step = Math.min(bucketSec, sc.endSec - t);
-      const bucketIdx = Math.floor(t / bucketSec);
-      const isMouthOpen =
-        t < params.totalAudioDur - 0.04 &&
-        (speechBuckets.length > 0
-          ? Boolean(speechBuckets[bucketIdx])
-          : Math.floor(t / 0.14) % 3 !== 0);
-      pushEntry(isMouthOpen ? sc.talkImagePath : sc.imagePath, step);
-      t += step;
+    while (frameCursor < sceneEndFrame) {
+      const sliceFrames = Math.min(stepFrames, sceneEndFrame - frameCursor);
+      const midSec = (frameCursor + sliceFrames / 2) / fps;
+      const bucketIdx = Math.floor(midSec / bucketSec);
+      const hasVoiceEnergy =
+        speechBuckets.length > 0
+          ? Boolean(speechBuckets[Math.min(speechBuckets.length - 1, Math.max(0, bucketIdx))])
+          : Math.floor(midSec / 0.133) % 3 !== 0;
+      const isMouthOpen = midSec < params.totalAudioDur - 0.04 && hasVoiceEnergy;
+      pushEntry(isMouthOpen ? sc.talkImagePath : sc.imagePath, sliceFrames);
+      frameCursor += sliceFrames;
     }
   }
 
@@ -701,7 +714,7 @@ async function buildVoiceSyncedCharacterConcatFile(params: {
   for (const e of entries) {
     const safePath = e.file.replace(/\\/g, '/').replace(/'/g, "'\\''");
     lines.push(`file '${safePath}'`);
-    lines.push(`duration ${e.duration.toFixed(3)}`);
+    lines.push(`duration ${(e.frames / fps).toFixed(6)}`);
   }
   const lastSafe = entries[entries.length - 1].file.replace(/\\/g, '/').replace(/'/g, "'\\''");
   lines.push(`file '${lastSafe}'`);

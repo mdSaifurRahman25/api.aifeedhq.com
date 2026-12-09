@@ -50,6 +50,7 @@ import {
   buildMotionGraphicsAssContent,
   buildReelAssContent,
   checkFfmpegAvailable,
+  extractSpeechSpeakingBuckets,
   formatAssLineWithLanguageFonts,
   getAudioDurationSec,
   renderImageWithHeadlineOverlay,
@@ -768,6 +769,27 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         layoutPreset: 'corner_middle',
       });
       assert.ok(middleAss.includes(',92,') && middleAss.includes(',8,68,68,640,1'));
+
+      // Verify vocal-spectrum lip-sync opens mouth during speech (420Hz+1250Hz) and closes during silence
+      const lipVoiceMp3 = path.join(tmpDir, 'lip-voice-half.mp3');
+      await promisify(execFile)(resolveFfmpegBinary(), [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        "aevalsrc=0.25*(sin(2*PI*420*t)+0.6*sin(2*PI*1250*t))*lt(t\\,1.5):s=24000:d=3.0",
+        '-q:a',
+        '9',
+        '-acodec',
+        'libmp3lame',
+        lipVoiceMp3,
+      ]);
+      const buckets = await extractSpeechSpeakingBuckets(lipVoiceMp3);
+      assert.ok(buckets.length >= 40);
+      const activeSpeechOpens = buckets.slice(3, 20).filter(Boolean).length;
+      const silentTailOpens = buckets.slice(26, 42).filter(Boolean).length;
+      assert.ok(activeSpeechOpens >= 8, `Expected mouth to open during active speech, got ${activeSpeechOpens}`);
+      assert.equal(silentTailOpens, 0, 'Expected mouth to remain shut during silence');
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
