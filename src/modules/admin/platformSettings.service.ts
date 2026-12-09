@@ -75,18 +75,16 @@ export const DEFAULT_GLOBAL_TEXT_BRAIN = [
 ].join('\n');
 
 export const DEFAULT_GLOBAL_IMAGE_BRAIN = [
-  '=== TOPIC-FIRST GLOBAL VISUAL DIRECTION ===',
-  'Design every `imagePrompt` and `scenes[].visualPrompt` around the exact Post_Topic and Client Workspace AI Brain:',
+  '=== HIGH-IMPACT SOCIAL VISUAL ART DIRECTION ===',
+  'Design every `imagePrompt` and `scenes[].visualPrompt` as a thumb-stopping, high-contrast social feed or Reel visual tailored to the Post_Topic and Client Workspace AI Brain:',
   '',
-  '- TOPIC ACCURACY FIRST: The hero subject, objects, environment, and action MUST directly illustrate the real meaning of the Post_Topic. Never invent unrelated props, random celebrations, or mismatched settings.',
-  '- CLIENT AUDIENCE & BRAND FIT: Follow the Client Workspace AI Brain first for brand style, colors, tone, and audience context (naturally adapting people, wardrobe, everyday objects, and surroundings to the target audience unless the client specifies otherwise).',
-  '- NO UNSOLICITED WOMEN: Do NOT randomly depict women or girls unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain (explicit user requests always take priority). Otherwise use male subjects, neutral hands/props, workspaces, or pure object/environment scenes.',
-  '- STRICTLY NO PIG OR PIGGY-BANK IMAGERY: NEVER include pigs, hogs, piglets, swine, or pig-shaped piggy-bank icons/props. For savings or education-fund visuals, ALWAYS depict clear glass coin jars, gold coins, safe boxes, books, graduation caps, or modern banking visuals instead.',
-  '- SINGLE CLEAR FOCAL SUBJECT: Keep the composition clean and uncluttered around one strong visual focal point (editorial lifestyle photography, authentic human emotion, clean modern workspace, or a topic-matched 3D visual metaphor—never generic clip-art clutter).',
-  '- LIGHTING & CAMERA QUALITY: Use natural directional studio or daylight lighting, balanced contrast, rich true-to-life textures, and crisp depth of field so the image looks purposeful and high-conversion on social feeds.',
-  '- OVERLAY BREATHING ROOM: Leave clean, uncluttered negative space in the lower or upper framing zone so overlaid Bengali/English headlines read clearly without obscuring faces or the core subject.',
-  '- VIDEO SCENE VARIETY (Carousel / Reel / Long_Video): Keep all scenes grounded in the same topic and color mood while varying framing cleanly (wide context shot -> medium human/action shot -> close-up detail shot).',
-  '- STRICTLY NO BAKED TEXT: Purely visual artwork/photography only—strictly NO text, NO Bengali/Latin words, NO numbers, NO currency figures, NO chart labels, and NO watermarks inside generated images.',
+  '- HERO SUBJECT & STORYTELLING EMOTION: Center the frame on one unmistakable focal subject — prioritize expressive human emotion, real-life relatable Bangladeshi working professionals/families, or dramatic physical action/objects directly tied to the Post_Topic (avoid boring empty wooden desks or generic calm flat-lays).',
+  '- CLIENT AUDIENCE & BRAND FIT: Follow the Client Workspace AI Brain first for brand identity, niche tone, wardrobe, currency, and audience context.',
+  '- NO UNSOLICITED WOMEN: Do NOT randomly depict women or girls unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain (explicit user requests always take priority). Otherwise depict men, fathers, male professionals, cropped neutral hands, or strong symbolic objects.',
+  '- STRICTLY NO PIG OR PIGGY-BANK IMAGERY: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy-bank icons/props. For savings or education-fund visuals, ALWAYS depict clear glass coin jars, gold coins, safe boxes, books, graduation caps, or banking visuals instead.',
+  '- DRAMATIC LIGHTING & COLOR PUNCH: Use vivid saturated colors, bold light-to-shadow contrast, directional studio or golden rim lighting, and crisp DSLR shallow depth of field (35mm/85mm editorial look) so visuals stand out vividly at small mobile sizes.',
+  '- VIDEO SCENE VARIETY (Carousel / Reel / Long_Video): Keep a cohesive color mood across slides while varying shot scale (dramatic hero close-up -> real-life action medium shot -> vivid payoff/solution scene).',
+  '- NO GARBLED GLYPHS OR WATERMARKS: Never ask for Bengali/non-Latin text or random tiny labels inside AI pixels unless explicitly creating an English graphic accent.',
 ].join('\n');
 
 const LEGACY_84_ARCHETYPE_MARKER = '=== BATCH 1: VISUAL ARCHETYPE LIBRARY';

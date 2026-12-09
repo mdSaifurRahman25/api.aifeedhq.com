@@ -1669,6 +1669,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
   const prevRunwareKey = process.env.RUNWARE_API_KEY;
   const prevZeoToolKey = process.env.ZEOTOOL_API_KEY;
   let uploadedStudioMediaPath = '';
+  const capturedRunwarePayloads: Array<Record<string, unknown>> = [];
   try {
     process.env.AI_TEXT_PROVIDER = 'openrouter';
     process.env.OPENROUTER_API_KEY = 'or-mock-key';
@@ -1733,6 +1734,8 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
         );
       }
       if (urlStr === 'https://api.runware.ai/v1') {
+        const reqArr = JSON.parse(String(init?.body || '[]')) as Array<Record<string, unknown>>;
+        if (reqArr[0]) capturedRunwarePayloads.push(reqArr[0]);
         return new Response(
           JSON.stringify({
             data: [{ imageURL: 'https://cdn.runware.mock/studio-draft.png', cost: 0.02 }],
@@ -1878,6 +1881,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
           caption: string;
           headline: string;
           aspectRatio: string;
+          imagePrompt?: string;
           imageDataUrl: string;
         };
       };
@@ -1890,7 +1894,10 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
         postType: 'Image',
         topic: 'Image studio test topic',
         instructions: 'Warm desk setting with golden morning light',
-        visualStyle: 'Editorial Photo',
+        visualStyle: 'Bold & Graphic',
+        colorMood: 'vibrant',
+        headlineMode: 'clean',
+        referenceImages: ['data:image/jpeg;base64,bW9ja3JlZg=='],
         aspectRatio: '1:1',
       },
     });
@@ -1898,7 +1905,16 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(imgPreviewRes.json.data.preview.postType, 'Image');
     assert.equal(imgPreviewRes.json.data.preview.aspectRatio, '1:1');
     assert.equal(imgPreviewRes.json.data.preview.headline, 'বাজেট করার সহজ নিয়ম');
+    assert.ok(imgPreviewRes.json.data.preview.imagePrompt?.includes('vibrant energetic colors'));
     assert.ok(imgPreviewRes.json.data.preview.imageDataUrl.startsWith('data:image/png;base64,'));
+    assert.deepEqual(
+      (
+        capturedRunwarePayloads[capturedRunwarePayloads.length - 1]?.inputs as
+          | { referenceImages?: string[] }
+          | undefined
+      )?.referenceImages,
+      ['data:image/jpeg;base64,bW9ja3JlZg=='],
+    );
     assert.equal('provider' in imgPreviewRes.json.data.preview, false);
     assert.equal('model' in imgPreviewRes.json.data.preview, false);
 
@@ -2240,7 +2256,7 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
 
   // 5. SUPER_ADMIN can read/update Global Image & Global Text AI Brains (Title + 300+ words + Hashtags) without overwriting client rules
   assert.ok(DEFAULT_GLOBAL_TEXT_BRAIN.includes('300 words'));
-  assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('TOPIC ACCURACY FIRST'));
+  assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('HERO SUBJECT & STORYTELLING EMOTION'));
   assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('NO UNSOLICITED WOMEN'));
   assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('STRICTLY NO PIG OR PIGGY-BANK IMAGERY'));
   assert.ok(!DEFAULT_GLOBAL_IMAGE_BRAIN.includes('84. GLASS BELL-JAR CONTAINMENT'));

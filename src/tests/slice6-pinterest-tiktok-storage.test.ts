@@ -644,7 +644,9 @@ test('Slice 6: Cloudflare R2 SigV4 object storage, all 6 SocialChannel platforms
     });
     assert.deepEqual(triedModels, expectedChain);
     assert.equal(
-      capturedPrompts.every((p) => !/[\u0980-\u09FF]/.test(p) && /no text/i.test(p)),
+      capturedPrompts.every(
+        (p) => !/[\u0980-\u09FF]/.test(p) && /text-free|no text|free of text captions/i.test(p),
+      ),
       true,
     );
     assert.equal(

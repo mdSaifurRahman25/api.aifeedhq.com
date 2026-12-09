@@ -335,6 +335,77 @@ function buildSystemPrompt(brainContent: string): string {
   return trimmed;
 }
 
+const SOCIAL_STYLE_DIRECTIONS: Record<string, string> = {
+  'Bold & Graphic':
+    'high-impact graphic social composition with dramatic directional lighting, bold contrast, expressive emotion, crisp focus, and thumb-stopping visual punch',
+  'Editorial Photoreal':
+    'editorial DSLR photography with dramatic natural lighting, shallow 85mm depth of field, authentic textures, and strong human expression',
+  '3D & Illustrated':
+    'vibrant stylized 3D visual craft with bold volumetric lighting, glossy depth, vivid color contrast, and expressive composition',
+  'Tech & Futuristic':
+    'sleek modern futuristic visual atmosphere with clean glowing accents, holographic light depth, and dramatic rim contrast',
+  'Warm Lifestyle':
+    'authentic golden-hour lifestyle photography with rich emotional warmth, vivid natural colors, and shallow bokeh',
+  'Minimal Studio':
+    'striking minimalist studio composition with crisp architectural light, bold foreground subject, and strong visual silhouette',
+};
+
+const SOCIAL_COLOR_MOODS: Record<string, string> = {
+  vibrant: 'vibrant energetic colors with rich saturation and high-contrast pop',
+  golden: 'warm golden-amber and sunset coral tones with rich dramatic warmth',
+  ocean: 'crisp ocean blue and deep teal color palette with luminous contrast',
+  emerald: 'rich emerald green and brushed gold palette with crisp financial clarity',
+  indigo: 'deep royal indigo and electric violet highlights with strong dark-to-light separation',
+  monochrome: 'dramatic high-contrast monochrome lighting with razor-sharp tonal depth',
+  pastel: 'bright airy pastel tones with crisp clean modern luminosity',
+};
+
+export function enhanceVisualPromptWithArtDirection(params: {
+  basePrompt: string;
+  visualStyle?: string;
+  colorMood?: string;
+  headlineMode?: 'clean' | 'ai_text';
+  headlineText?: string;
+  referenceImagesCount?: number;
+}): string {
+  const parts: string[] = [params.basePrompt.trim()];
+
+  const styleDir =
+    params.visualStyle && SOCIAL_STYLE_DIRECTIONS[params.visualStyle.trim()]
+      ? SOCIAL_STYLE_DIRECTIONS[params.visualStyle.trim()]
+      : 'eye-catching high-contrast visual composition with expressive emotion, dramatic directional lighting, crisp focus, and rich saturated color';
+  parts.push(`Art direction: ${styleDir}`);
+
+  const moodKey = (params.colorMood || '').trim().toLowerCase();
+  if (moodKey && SOCIAL_COLOR_MOODS[moodKey]) {
+    parts.push(`Color mood: ${SOCIAL_COLOR_MOODS[moodKey]}`);
+  } else {
+    parts.push('Color mood: vivid high-contrast lighting optimized for mobile feed attention');
+  }
+
+  if (params.referenceImagesCount && params.referenceImagesCount > 0) {
+    parts.push(
+      `Use the ${params.referenceImagesCount} supplied reference image(s) as primary guidance for subject identity, facial likeness, clothing, or product details inside one unified balanced frame (never a collage or split panel).`,
+    );
+  }
+
+  if (params.headlineMode === 'ai_text') {
+    const asciiHeadline = (params.headlineText || '')
+      .replace(/[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (asciiHeadline.length >= 3) {
+      parts.push(
+        `Include one large, bold, high-contrast English graphic headline "${asciiHeadline}" cleanly integrated in the design; avoid extra random small text.`,
+      );
+    } else {
+      parts.push('Create a dramatic graphic hero poster composition with bold visual typography energy.');
+    }
+  }
+
+  return parts.filter(Boolean).join('. ');
+}
+
 /**
  * Generates structured Facebook post content (caption, image prompt, and/or video scenes)
  * strictly governed by the live Workspace AI Brain.
@@ -345,6 +416,9 @@ export async function generatePostPlan(params: {
   topic: string;
   instructions?: string;
   visualStyle?: string;
+  colorMood?: string;
+  headlineMode?: 'clean' | 'ai_text';
+  referenceImagesCount?: number;
 }): Promise<GeneratedPostPlan> {
   const baseBrainPrompt = buildSystemPrompt(params.brainContent);
   const rawGlobalTextBrain =
@@ -359,12 +433,12 @@ export async function generatePostPlan(params: {
         baseBrainPrompt,
         '',
         '---',
-        'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (ASSISTIVE TOPIC-FIRST BASELINE):',
+        'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (HIGH-IMPACT TOPIC-FIRST DIRECTION):',
         '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
         '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions.',
-        '- TOPIC-FIRST RULE: Ground every single visual scene directly in the exact Post_Topic. Choose props, people, emotion, lighting, and setting that genuinely match that topic rather than inventing unrelated objects.',
-        '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain (explicit user/client instructions always take priority). Otherwise use men, cropped neutral hands/props, or pure object/workspace compositions.',
-        '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy-bank icons/illustrations. For saving money or education funds, depict glass coin jars, gold coins, safe boxes, books, graduation caps, or banking visuals instead.',
+        '- STORYTELLING & EMOTION RULE: Never generate boring empty wooden desks or generic calm flat-lays unless specifically asked. Feature a strong unmistakable hero subject with expressive emotion, action, dramatic directional lighting, and high visual contrast.',
+        '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain (explicit user/client instructions always take priority). Otherwise depict men, fathers, male professionals, neutral hands, or powerful symbolic visuals.',
+        '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy-bank icons/illustrations. For saving money or education funds, depict clear glass coin jars, gold coins, safe boxes, books, graduation caps, or banking visuals instead.',
         '- AUDIENCE FIT RULE: Whenever the scene includes people, currency, clothing, or everyday settings, naturally adapt them to the Client Workspace AI Brain target audience (unless client rules state otherwise).',
         globalImageBrain,
       ].join('\n')
@@ -394,7 +468,7 @@ export async function generatePostPlan(params: {
   const visualRule =
     params.postType === 'Text'
       ? ''
-      : 'Important: write "imagePrompt"/"visualPrompt" purely in concise descriptive English describing a clean photograph, 3D illustration, or visual scene ONLY (no Bengali/non-Latin letters, no text, numbers, tables, charts, or watermarks inside the image). Strictly avoid any pig or piggy-bank icons (use glass coin jars, gold coins, safe boxes, or books for savings), and do NOT include women or girls unless explicitly requested by the user/topic. For "headline", write a punchy 4-8 word cover title in the same language as the caption (no hashtags, no emojis).';
+      : 'Important: write "imagePrompt"/"visualPrompt" purely in vivid descriptive English illustrating one high-impact visual hero scene with expressive lighting, crisp depth of field, and vibrant color (never Bengali/non-Latin letters inside the image, and avoid any pig/piggy-bank icons or random unsolicited women). For "headline", write a punchy 4-8 word cover title in the same language as the caption (no hashtags, no emojis).';
 
   const textFormattingRule =
     'Formatting rule: output clean plain social text inside "caption" — NEVER use Markdown asterisks (**bold** or *bullets*), underscores (__), or ### headings. Use real paragraph breaks and clean bullets (• or ✅) or numbers (১., ২., ৩.).';
@@ -405,12 +479,17 @@ export async function generatePostPlan(params: {
   const styleLine = params.visualStyle?.trim()
     ? `Preferred Visual Style: ${params.visualStyle.trim()}`
     : '';
+  const moodLine =
+    params.colorMood?.trim() && params.colorMood !== 'auto'
+      ? `Color Mood Palette: ${SOCIAL_COLOR_MOODS[params.colorMood.trim().toLowerCase()] || params.colorMood.trim()}`
+      : '';
 
   const userPrompt = [
     `Post_Type: ${params.postType}`,
     `Post_Topic: ${params.topic}`,
     extraInstructions,
     styleLine,
+    moodLine,
     visualRule,
     textFormattingRule,
     '',
@@ -441,9 +520,38 @@ export async function generatePostPlan(params: {
     throw new Error('LLM output did not include valid caption text');
   }
 
+  const enhancedImagePrompt =
+    typeof parsed.imagePrompt === 'string' && parsed.imagePrompt.trim()
+      ? enhanceVisualPromptWithArtDirection({
+          basePrompt: parsed.imagePrompt.trim(),
+          visualStyle: params.visualStyle,
+          colorMood: params.colorMood,
+          headlineMode: params.headlineMode,
+          headlineText:
+            typeof parsed.headline === 'string' ? parsed.headline : params.topic,
+          referenceImagesCount: params.referenceImagesCount,
+        })
+      : undefined;
+
+  const enhancedScenes = Array.isArray(parsed.scenes)
+    ? parsed.scenes.map((scene) => ({
+        ...scene,
+        visualPrompt: enhanceVisualPromptWithArtDirection({
+          basePrompt:
+            typeof scene.visualPrompt === 'string' && scene.visualPrompt.trim()
+              ? scene.visualPrompt.trim()
+              : buildSafeVisualFallbackPrompt(params.topic),
+          visualStyle: params.visualStyle,
+          colorMood: params.colorMood,
+        }),
+      }))
+    : undefined;
+
   return {
     ...parsed,
     caption: cleanCaption,
+    ...(enhancedImagePrompt ? { imagePrompt: enhancedImagePrompt } : {}),
+    ...(enhancedScenes ? { scenes: enhancedScenes } : {}),
     ...(typeof parsed.headline === 'string'
       ? { headline: sanitizeSocialPlainText(parsed.headline) }
       : {}),
@@ -580,26 +688,38 @@ function normalizeReelScenes(
   rawScenes: Array<{ narration?: string; visualPrompt?: string; durationSec?: number }> | undefined,
   topic: string,
   fallbackNarration: string,
+  options?: { visualStyle?: string; colorMood?: string },
 ): ReelSlideScriptItem[] {
   const validScenes = (rawScenes || [])
-    .map((s) => ({
-      narration: sanitizeSocialPlainText(typeof s.narration === 'string' ? s.narration : ''),
-      visualPrompt:
+    .map((s) => {
+      const rawPrompt =
         typeof s.visualPrompt === 'string' && s.visualPrompt.trim()
           ? s.visualPrompt.trim()
-          : buildSafeVisualFallbackPrompt(topic),
-      durationSec:
-        typeof s.durationSec === 'number' && Number.isFinite(s.durationSec)
-          ? Math.min(20, Math.max(3, Math.round(s.durationSec)))
-          : 6,
-    }))
+          : buildSafeVisualFallbackPrompt(topic);
+      return {
+        narration: sanitizeSocialPlainText(typeof s.narration === 'string' ? s.narration : ''),
+        visualPrompt: enhanceVisualPromptWithArtDirection({
+          basePrompt: rawPrompt,
+          visualStyle: options?.visualStyle,
+          colorMood: options?.colorMood,
+        }),
+        durationSec:
+          typeof s.durationSec === 'number' && Number.isFinite(s.durationSec)
+            ? Math.min(20, Math.max(3, Math.round(s.durationSec)))
+            : 6,
+      };
+    })
     .filter((s) => Boolean(s.visualPrompt));
 
   if (validScenes.length === 0) {
     return [
       {
         narration: sanitizeSocialPlainText(fallbackNarration),
-        visualPrompt: buildSafeVisualFallbackPrompt(topic),
+        visualPrompt: enhanceVisualPromptWithArtDirection({
+          basePrompt: buildSafeVisualFallbackPrompt(topic),
+          visualStyle: options?.visualStyle,
+          colorMood: options?.colorMood,
+        }),
         durationSec: 8,
       },
     ];
@@ -621,10 +741,10 @@ async function buildReelStoryboardSystemPrompt(brainContent: string): Promise<st
     '---',
     'REEL VISUAL STORYBOARD RULES:',
     '- STRICT PRIORITY RULE: Client Workspace AI Brain always takes priority.',
-    '- VOICE-SYNCED SLIDES: Split `voiceoverScript` sequentially into ordered slides so every slide visual directly illustrates the exact spoken lines during that slide.',
+    '- VOICE-SYNCED SLIDES: Split `voiceoverScript` sequentially into ordered slides so every slide visual directly illustrates the exact spoken lines during that slide with vivid, dramatic storytelling energy (never dull flat desks or empty objects when people/action fit).',
     '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain.',
     '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER output pigs, hogs, piglets, or piggy-bank icons. For savings or education funds, use clear glass coin jars, gold coins, safe boxes, graduation caps, or banking visuals.',
-    '- ENGLISH VISUAL PROMPT ONLY: Write each `visualPrompt` purely in concise descriptive English for a vertical 9:16 image (strictly no text, no letters, no numbers, no watermarks inside the artwork).',
+    '- ENGLISH VISUAL PROMPT ONLY: Write each `visualPrompt` purely in concise descriptive English for a vertical 9:16 image (clean visual artwork without Bengali text or watermarks).',
     ...(globalImageBrain ? [globalImageBrain] : []),
   ].join('\n');
 }
@@ -637,10 +757,19 @@ export async function generateReelVoiceScript(params: {
   brainContent: string;
   topic: string;
   instructions?: string;
+  visualStyle?: string;
+  colorMood?: string;
   slideCount?: number;
 }): Promise<ReelVoiceScriptDraft> {
   const systemPrompt = await buildReelStoryboardSystemPrompt(params.brainContent);
   const count = Math.min(8, Math.max(2, Math.round(params.slideCount || 4)));
+  const styleNote = params.visualStyle?.trim()
+    ? `Preferred Visual Style: ${params.visualStyle.trim()}`
+    : '';
+  const moodNote =
+    params.colorMood?.trim() && params.colorMood !== 'auto'
+      ? `Preferred Color Mood: ${SOCIAL_COLOR_MOODS[params.colorMood.trim().toLowerCase()] || params.colorMood.trim()}`
+      : '';
   const userPrompt = [
     `Task: Write a short vertical Reel video (25-40 seconds spoken, ${count} visual slides): the spoken voiceover script, clean social caption, and ordered sequential slides.`,
     `Post_Topic: ${params.topic.trim()}`,
@@ -648,9 +777,11 @@ export async function generateReelVoiceScript(params: {
     params.instructions?.trim()
       ? `Additional User Instructions: ${params.instructions.trim()}`
       : '',
+    styleNote,
+    moodNote,
     '- VOICEOVER RULES: Write `voiceoverScript` in natural spoken language matching the Client Workspace AI Brain (smooth conversational rhythm, crisp short sentences, strictly NO hashtags, NO emojis, NO bullet stars, and NO markdown formatting).',
     '- CAPTION RULES: Write clean plain-text `caption` (with 4-6 relevant hashtags at bottom, NO markdown **asterisks**).',
-    `- SCENES RULES: Break \`voiceoverScript\` in exact spoken order across ${count} slides; concatenate cleanly back to the voiceover with a matching English \`visualPrompt\` per slide.`,
+    `- SCENES RULES: Break \`voiceoverScript\` in exact spoken order across ${count} slides; concatenate cleanly back to the voiceover with a vibrant, high-contrast English \`visualPrompt\` per slide.`,
     '',
     'Return valid JSON only:',
     '{"caption": "...", "voiceoverScript": "...", "scenes": [{"narration": "...", "visualPrompt": "...", "durationSec": 7}]}',
@@ -690,7 +821,10 @@ export async function generateReelVoiceScript(params: {
   return {
     caption,
     voiceoverScript,
-    scenes: normalizeReelScenes(parsed.scenes, params.topic, voiceoverScript),
+    scenes: normalizeReelScenes(parsed.scenes, params.topic, voiceoverScript, {
+      visualStyle: params.visualStyle,
+      colorMood: params.colorMood,
+    }),
   };
 }
 
@@ -704,6 +838,8 @@ export async function generateReelSlidePlanFromVoice(params: {
   voiceoverScript: string;
   slideCount?: number;
   instructions?: string;
+  visualStyle?: string;
+  colorMood?: string;
 }): Promise<ReelSlideScriptItem[]> {
   const systemPrompt = await buildReelStoryboardSystemPrompt(params.brainContent);
 
@@ -713,6 +849,10 @@ export async function generateReelSlidePlanFromVoice(params: {
     `Target Slide Count: ${count}`,
     params.instructions?.trim()
       ? `Additional Visual Instructions: ${params.instructions.trim()}`
+      : '',
+    params.visualStyle?.trim() ? `Preferred Visual Style: ${params.visualStyle.trim()}` : '',
+    params.colorMood?.trim() && params.colorMood !== 'auto'
+      ? `Preferred Color Mood: ${SOCIAL_COLOR_MOODS[params.colorMood.trim().toLowerCase()] || params.colorMood.trim()}`
       : '',
     `Voiceover_Script:\n${params.voiceoverScript.trim()}`,
     '',
@@ -731,7 +871,10 @@ export async function generateReelSlidePlanFromVoice(params: {
     scenes?: Array<{ narration?: string; visualPrompt?: string; durationSec?: number }>;
   }>(content);
 
-  return normalizeReelScenes(parsed.scenes, params.topic, params.voiceoverScript);
+  return normalizeReelScenes(parsed.scenes, params.topic, params.voiceoverScript, {
+    visualStyle: params.visualStyle,
+    colorMood: params.colorMood,
+  });
 }
 
 export interface SuggestedTopicItem {

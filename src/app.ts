@@ -53,6 +53,10 @@ export function createApp(): Express {
     express.json({ limit: '16mb' }),
   );
   app.post(
+    ['/api/v1/posts/generate-preview', '/api/posts/generate-preview'],
+    express.json({ limit: '18mb' }),
+  );
+  app.post(
     ['/api/v1/posts/media/upload', '/api/posts/media/upload'],
     express.json({ limit: '16mb' }),
   );

@@ -277,6 +277,9 @@ export async function generateInAppPostPreview(params: {
   topic: string;
   instructions?: string;
   visualStyle?: string;
+  colorMood?: string;
+  headlineMode?: 'clean' | 'ai_text';
+  referenceImages?: string[];
   aspectRatio?: ImageAspectRatio;
   regenerateImageOnly?: boolean;
   existingCaption?: string;
@@ -309,6 +312,9 @@ export async function generateInAppPostPreview(params: {
       brainContent: brain.content,
       instructions: params.instructions,
       visualStyle: params.visualStyle,
+      colorMood: params.colorMood,
+      headlineMode: params.headlineMode,
+      referenceImages: params.referenceImages,
       aspectRatio: params.aspectRatio,
       regenerateImageOnly: params.regenerateImageOnly,
       existingCaption: params.existingCaption,
@@ -330,6 +336,8 @@ export async function generateInAppPostPreview(params: {
       brainContent: brain.content,
       topic: cleanTopic,
       instructions: params.instructions,
+      visualStyle: params.visualStyle,
+      colorMood: params.colorMood,
     });
     return {
       postType: 'Reel',
@@ -364,6 +372,8 @@ export async function generateReelSlideScriptsInApp(params: {
   voiceoverScript: string;
   slideCount?: number;
   instructions?: string;
+  visualStyle?: string;
+  colorMood?: string;
 }): Promise<ReelSlideScriptItem[]> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
     throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
@@ -385,6 +395,8 @@ export async function generateReelSlideScriptsInApp(params: {
     voiceoverScript: params.voiceoverScript,
     slideCount: params.slideCount,
     instructions: params.instructions,
+    visualStyle: params.visualStyle,
+    colorMood: params.colorMood,
   });
 }
 

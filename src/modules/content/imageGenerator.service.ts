@@ -15,6 +15,11 @@ export type ImageProvider = 'runware' | 'gemini';
 export type ImageAspectRatio = '1:1' | '9:16' | '16:9';
 export type ImageOutputFormat = 'PNG' | 'JPG' | 'WEBP';
 
+export interface PromptSanitizeOptions {
+  isProprietary?: boolean;
+  allowText?: boolean;
+}
+
 export interface GeneratedImageResult {
   filePath: string;
   publicUrl: string;
@@ -113,9 +118,13 @@ function dimensionsForAspect(
 
 /**
  * Strips non-Latin scripts (such as Bengali/Devanagari/Arabic) that diffusion models
- * render as unreadable gibberish, and enforces a clean, text-free visual composition.
+ * render as unreadable gibberish, and sanitizes banned pig imagery without smothering
+ * instruction-following models with excessive negative-list clutter.
  */
-export function sanitizeImagePromptForDiffusion(rawPrompt: string): string {
+export function sanitizeImagePromptForDiffusion(
+  rawPrompt: string,
+  options?: PromptSanitizeOptions,
+): string {
   const cleaned = rawPrompt
     .replace(/[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g, ' ')
     .replace(/\bpiggy[\s-]*banks?\b/gi, 'clear glass savings jar with gold coins')
@@ -126,13 +135,32 @@ export function sanitizeImagePromptForDiffusion(rawPrompt: string): string {
   const base =
     cleaned.length >= 10
       ? cleaned
-      : 'Clean modern editorial photography and minimal 3D visual composition, soft studio lighting, crisp focus';
+      : 'Dramatic high-contrast editorial visual scene, vivid saturated colors, expressive lighting, crisp 85mm depth of field';
+
+  if (options?.allowText) {
+    return base;
+  }
+
+  if (options?.isProprietary) {
+    return /\btext-free|no text\b/i.test(base)
+      ? base
+      : `${base}, clean visual artwork free of text captions or watermarks`;
+  }
 
   if (/\bno text\b/i.test(base) && /\bno letters\b/i.test(base)) {
     return `${base}, no pigs, no piggy banks`;
   }
 
   return `${base}, purely visual scene, strictly no text, no words, no letters, no numbers, no tables, no charts, no watermark, no pigs, no piggy banks`;
+}
+
+function supportsRunwareReferenceImages(modelId: string): boolean {
+  const lower = modelId.trim().toLowerCase();
+  return (
+    lower.startsWith('bytedance:seedream') ||
+    lower.startsWith('openai:') ||
+    lower.startsWith('google:')
+  );
 }
 
 async function callSingleRunwareModel(params: {
@@ -145,11 +173,18 @@ async function callSingleRunwareModel(params: {
   width: number;
   height: number;
   outputFormat?: ImageOutputFormat;
+  allowText?: boolean;
+  referenceImages?: string[];
 }): Promise<{ buffer: Buffer; costUsd: number; costIsEstimated: boolean }> {
   const defaults = MODEL_DEFAULTS_BY_ID.get(params.model);
   const effectiveSteps = params.steps ?? defaults?.steps;
   const effectiveCfgScale = params.cfgScale ?? defaults?.CFGScale;
-  const safePrompt = sanitizeImagePromptForDiffusion(params.prompt);
+  const proprietary = isProprietaryRunwareModel(params.model);
+  const safePrompt = sanitizeImagePromptForDiffusion(params.prompt, {
+    isProprietary: proprietary,
+    allowText: params.allowText,
+  });
+  const refs = (params.referenceImages || []).filter((r) => Boolean(r?.trim())).slice(0, 3);
   const taskPayload: Record<string, unknown> = {
     taskType: 'imageInference',
     taskUUID: crypto.randomUUID(),
@@ -163,7 +198,10 @@ async function callSingleRunwareModel(params: {
     includeCost: true,
   };
 
-  const proprietary = isProprietaryRunwareModel(params.model);
+  if (refs.length > 0 && supportsRunwareReferenceImages(params.model)) {
+    taskPayload.inputs = { referenceImages: refs };
+  }
+
   if (!proprietary) {
     if (typeof effectiveSteps === 'number') {
       taskPayload.steps = effectiveSteps;
@@ -238,6 +276,7 @@ async function generateWithRunware(
   prompt: string,
   aspectRatio: ImageAspectRatio,
   outputFormat: ImageOutputFormat = 'PNG',
+  options?: { allowText?: boolean; referenceImages?: string[] },
 ): Promise<{
   buffer: Buffer;
   model: string;
@@ -246,9 +285,16 @@ async function generateWithRunware(
 }> {
   const apiKey = process.env.RUNWARE_API_KEY!.trim();
   const configuredModels = await getActiveRunwareModels();
+  const orderedModels =
+    options?.referenceImages && options.referenceImages.length > 0
+      ? [
+          ...configuredModels.filter((m) => supportsRunwareReferenceImages(m.id)),
+          ...configuredModels.filter((m) => !supportsRunwareReferenceImages(m.id)),
+        ]
+      : configuredModels;
   const failures: string[] = [];
 
-  for (const modelCfg of configuredModels) {
+  for (const modelCfg of orderedModels) {
     try {
       const { width, height } = dimensionsForAspect(aspectRatio, modelCfg.id);
       const res = await callSingleRunwareModel({
@@ -261,6 +307,8 @@ async function generateWithRunware(
         width,
         height,
         outputFormat,
+        allowText: options?.allowText,
+        referenceImages: options?.referenceImages,
       });
       return {
         buffer: res.buffer,
@@ -334,6 +382,8 @@ export async function generateImage(params: {
   aspectRatio?: ImageAspectRatio;
   outputFilePath?: string;
   outputFormat?: ImageOutputFormat;
+  allowText?: boolean;
+  referenceImages?: string[];
 }): Promise<GeneratedImageResult> {
   const provider = getAvailableImageProvider();
   if (!provider) {
@@ -354,7 +404,10 @@ export async function generateImage(params: {
 
   if (provider === 'runware') {
     try {
-      const res = await generateWithRunware(params.prompt, aspectRatio, requestedFormat);
+      const res = await generateWithRunware(params.prompt, aspectRatio, requestedFormat, {
+        allowText: params.allowText,
+        referenceImages: params.referenceImages,
+      });
       imageBuffer = res.buffer;
       usedModel = res.model;
       costUsd = res.costUsd;

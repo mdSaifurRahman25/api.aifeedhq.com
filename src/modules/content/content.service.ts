@@ -195,6 +195,9 @@ export async function generateImageDraftAsset(params: {
   brainContent: string;
   instructions?: string;
   visualStyle?: string;
+  colorMood?: string;
+  headlineMode?: 'clean' | 'ai_text';
+  referenceImages?: string[];
   aspectRatio?: ImageAspectRatio;
   regenerateImageOnly?: boolean;
   existingCaption?: string;
@@ -207,12 +210,19 @@ export async function generateImageDraftAsset(params: {
         ? '9:16'
         : '1:1';
 
+  const refs = (params.referenceImages || [])
+    .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+    .slice(0, 3);
+
   const plan = await generatePostPlan({
     brainContent: params.brainContent,
     postType: params.postType,
     topic: params.topic,
     instructions: params.instructions,
     visualStyle: params.visualStyle,
+    colorMood: params.colorMood,
+    headlineMode: params.headlineMode,
+    referenceImagesCount: refs.length,
   });
 
   const prompt = plan.imagePrompt?.trim() || params.topic;
@@ -224,6 +234,8 @@ export async function generateImageDraftAsset(params: {
       prompt,
       aspectRatio,
       outputFilePath: rawPath,
+      allowText: params.headlineMode === 'ai_text',
+      referenceImages: refs.length > 0 ? refs : undefined,
     });
     const buffer = await fs.readFile(rawPath);
     const imageDataUrl = `data:image/png;base64,${buffer.toString('base64')}`;

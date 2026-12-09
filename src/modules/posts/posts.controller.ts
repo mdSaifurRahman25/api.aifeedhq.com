@@ -190,6 +190,9 @@ export async function generatePostPreviewHandler(
       topic?: string;
       instructions?: string;
       visualStyle?: string;
+      colorMood?: string;
+      headlineMode?: 'clean' | 'ai_text';
+      referenceImages?: string[];
       aspectRatio?: ImageAspectRatio;
       regenerateImageOnly?: boolean;
       existingCaption?: string;
@@ -214,6 +217,9 @@ export async function generatePostPreviewHandler(
       topic: body.topic,
       instructions: body.instructions,
       visualStyle: body.visualStyle,
+      colorMood: body.colorMood,
+      headlineMode: body.headlineMode,
+      referenceImages: body.referenceImages,
       aspectRatio: body.aspectRatio,
       regenerateImageOnly: body.regenerateImageOnly,
       existingCaption: body.existingCaption,
@@ -268,6 +274,8 @@ export async function generateReelSlideScriptsHandler(
       voiceoverScript?: string;
       slideCount?: number;
       instructions?: string;
+      visualStyle?: string;
+      colorMood?: string;
     };
     if (!body.workspaceId || !body.topic?.trim() || !body.voiceoverScript?.trim()) {
       throw new AppError(
@@ -283,6 +291,8 @@ export async function generateReelSlideScriptsHandler(
       voiceoverScript: body.voiceoverScript,
       slideCount: body.slideCount,
       instructions: body.instructions,
+      visualStyle: body.visualStyle,
+      colorMood: body.colorMood,
     });
     sendApiSuccess(req, res, { scenes });
   } catch (err) {
