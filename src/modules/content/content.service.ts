@@ -25,6 +25,7 @@ import {
   getAudioDurationSec,
   MotionGraphicRenderScene,
   ReelAudioMixOptions,
+  ReelCharacterLayoutPreset,
   ReelColorLook,
   ReelFitMode,
   ReelHookOverlayOptions,
@@ -765,6 +766,7 @@ export async function renderMotionGraphicsReelAsset(params: {
   voiceSpeed?: number;
   fixedCardDurationSec?: number;
   stageMode?: ReelMotionStageMode;
+  layoutPreset?: ReelCharacterLayoutPreset;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
@@ -797,7 +799,7 @@ export async function renderMotionGraphicsReelAsset(params: {
   const fixedCardDurationSec =
     typeof params.fixedCardDurationSec === 'number' && Number.isFinite(params.fixedCardDurationSec)
       ? params.fixedCardDurationSec
-      : 5;
+      : 0;
 
   const jobId = `studio-motion-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
@@ -893,6 +895,7 @@ export async function renderMotionGraphicsReelAsset(params: {
       sceneDurationsSec: audioTimeline.sceneDurationsSec,
       fixedCardDurationSec,
       stageMode: params.stageMode || 'character',
+      layoutPreset: params.layoutPreset || 'center_bottom',
       outputPath,
       tempDir,
       backdropTheme: params.backdropTheme || 'indigo_aurora',

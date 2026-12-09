@@ -47,9 +47,11 @@ import {
 import { SocialChannel } from '../modules/channels/channels.model.js';
 import { markChannelTokenExpiredIfAuthError } from '../modules/channels/channels.service.js';
 import {
+  buildMotionGraphicsAssContent,
   buildReelAssContent,
   checkFfmpegAvailable,
   formatAssLineWithLanguageFonts,
+  getAudioDurationSec,
   renderImageWithHeadlineOverlay,
   renderMotionGraphicsReel,
   renderReelVideo,
@@ -711,6 +713,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         sceneDurationsSec: [2, 2],
         fixedCardDurationSec: 5,
         stageMode: 'character',
+        layoutPreset: 'corner_middle',
         outputPath: motionMp4,
         tempDir: tmpDir,
         backdropTheme: 'indigo_aurora',
@@ -732,6 +735,39 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       });
       const motionStat = await fs.stat(motionMp4);
       assert.ok(motionStat.size > 5000);
+
+      // Verify rendered video strictly stops when spoken voice finishes (no trailing silent video)
+      const voiceDur = await getAudioDurationSec(speechPulseAudio);
+      const videoDur = await getAudioDurationSec(motionMp4);
+      assert.ok(
+        Math.abs(videoDur - voiceDur) < 0.45,
+        `Expected video duration (${videoDur}s) to match voice duration (${voiceDur}s) without silent tail`,
+      );
+
+      // Verify all 3 character/subtitle ASS layout presets generate distinct placement styles
+      const topAss = buildMotionGraphicsAssContent({
+        scenes: [
+          { headline: 'হ্যালো', narration: 'টেস্ট সাবটাইটেল উপরে', startSec: 0, endSec: 2 },
+        ],
+        totalDurationSec: 2,
+        bengaliFont: 'Noto Sans Bengali',
+        latinFont: 'Noto Sans',
+        stageMode: 'character',
+        layoutPreset: 'bottom_top',
+      });
+      assert.ok(topAss.includes(',8,68,68,210,1'));
+
+      const middleAss = buildMotionGraphicsAssContent({
+        scenes: [
+          { headline: 'হ্যালো', narration: 'বড় মাঝের সাবটাইটেল', startSec: 0, endSec: 2 },
+        ],
+        totalDurationSec: 2,
+        bengaliFont: 'Noto Sans Bengali',
+        latinFont: 'Noto Sans',
+        stageMode: 'character',
+        layoutPreset: 'corner_middle',
+      });
+      assert.ok(middleAss.includes(',92,') && middleAss.includes(',8,68,68,640,1'));
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }

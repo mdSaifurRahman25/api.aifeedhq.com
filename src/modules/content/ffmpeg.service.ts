@@ -199,7 +199,7 @@ export type ReelMotionEffect =
 export type ReelTransitionType = 'fade' | 'slideleft' | 'wipeleft' | 'dissolve' | 'none';
 export type ReelFitMode = 'cover' | 'blur-fit';
 export type ReelSubtitleSize = 'medium' | 'large';
-export type ReelSubtitlePosition = 'bottom' | 'center';
+export type ReelSubtitlePosition = 'bottom' | 'center' | 'top';
 export type ReelSubtitleStyle = 'pill' | 'outline' | 'yellow';
 
 export type ReelColorLook = 'original' | 'warm' | 'crisp' | 'cinematic' | 'vibrant';
@@ -212,6 +212,7 @@ export type ReelMotionBackdropTheme =
 
 export type ReelMotionImageLayout = 'spotlight' | 'mascot';
 export type ReelMotionStageMode = 'character' | 'cards';
+export type ReelCharacterLayoutPreset = 'center_bottom' | 'bottom_top' | 'corner_middle';
 
 export interface MotionGraphicRenderScene {
   badge?: string;
@@ -730,6 +731,7 @@ export function buildMotionGraphicsAssContent(params: {
   bengaliFont: string;
   latinFont: string;
   stageMode?: ReelMotionStageMode;
+  layoutPreset?: ReelCharacterLayoutPreset;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: ReelSubtitleOptions;
   hookOverlay?: ReelHookOverlayOptions;
@@ -738,6 +740,7 @@ export function buildMotionGraphicsAssContent(params: {
     MOTION_BACKDROP_PALETTES[params.backdropTheme || 'indigo_aurora'] ||
     MOTION_BACKDROP_PALETTES.indigo_aurora;
   const stageMode: ReelMotionStageMode = params.stageMode || 'character';
+  const layoutPreset: ReelCharacterLayoutPreset = params.layoutPreset || 'center_bottom';
   const dialogues: string[] = [];
   const n = params.scenes.length;
 
@@ -759,7 +762,14 @@ export function buildMotionGraphicsAssContent(params: {
     const sceneMs = Math.max(600, Math.round((sc.endSec - sc.startSec) * 1000));
     const fillEndMs = Math.min(sceneMs - 150, 750);
     const hasSpotlight = Boolean(sc.hasImage) && sc.imageLayout !== 'mascot';
-    const barRowY = stageMode === 'character' ? 120 : hasSpotlight ? 220 : 230;
+    const barRowY =
+      stageMode === 'character'
+        ? layoutPreset === 'bottom_top'
+          ? 96
+          : 120
+        : hasSpotlight
+          ? 220
+          : 230;
 
     // Top step progress pills
     const barW = Math.floor(880 / Math.max(1, n)) - 12;
@@ -876,13 +886,24 @@ export function buildMotionGraphicsAssContent(params: {
           .filter((s) => s.narration.trim() && s.endSec > s.startSec)
           .map((s) => ({ text: s.narration, startSec: s.startSec, endSec: s.endSec }));
 
+  const resolvedSubtitlePos: ReelSubtitlePosition =
+    stageMode === 'character'
+      ? layoutPreset === 'bottom_top'
+        ? 'top'
+        : layoutPreset === 'corner_middle'
+          ? 'center'
+          : 'bottom'
+      : params.subtitleOptions?.position || 'bottom';
+
   const captionAss = buildReelAssContent({
     scriptText: params.scenes.map((s) => s.narration).join(' '),
     durationSec: params.totalDurationSec,
     bengaliFont: params.bengaliFont,
     latinFont: params.latinFont,
+    layoutPreset: stageMode === 'character' ? layoutPreset : undefined,
     subtitleOptions: {
       ...params.subtitleOptions,
+      position: resolvedSubtitlePos,
       segments: syncedSegments,
     },
     hookOverlay: params.hookOverlay,
@@ -940,6 +961,7 @@ export async function renderMotionGraphicsReel(params: {
   sceneDurationsSec: number[];
   fixedCardDurationSec?: number;
   stageMode?: ReelMotionStageMode;
+  layoutPreset?: ReelCharacterLayoutPreset;
   outputPath: string;
   tempDir: string;
   backdropTheme?: ReelMotionBackdropTheme;
@@ -955,6 +977,7 @@ export async function renderMotionGraphicsReel(params: {
   }
 
   const stageMode: ReelMotionStageMode = params.stageMode || 'character';
+  const layoutPreset: ReelCharacterLayoutPreset = params.layoutPreset || 'center_bottom';
   const totalAudioDur = await getAudioDurationSec(params.audioPath);
   const fixedSec =
     typeof params.fixedCardDurationSec === 'number' &&
@@ -963,7 +986,8 @@ export async function renderMotionGraphicsReel(params: {
       ? Math.min(12, Math.max(2, params.fixedCardDurationSec))
       : 0;
 
-  let totalVideoDur = totalAudioDur;
+  // Video length ALWAYS tracks the exact spoken voice length (zero silent trailing seconds)
+  const totalVideoDur = totalAudioDur;
   let timelineScenes: Array<
     MotionGraphicRenderScene & {
       startSec: number;
@@ -973,17 +997,20 @@ export async function renderMotionGraphicsReel(params: {
   >;
 
   if (fixedSec > 0) {
-    totalVideoDur = Math.max(totalAudioDur, fixedSec * params.scenes.length);
+    const cappedFixedSec =
+      fixedSec * params.scenes.length > totalVideoDur
+        ? totalVideoDur / params.scenes.length
+        : fixedSec;
     timelineScenes = params.scenes.map((sc, idx) => {
-      const startSec = idx * fixedSec;
+      const startSec = idx * cappedFixedSec;
       const endSec =
         idx === params.scenes.length - 1
           ? totalVideoDur
-          : Math.min(totalVideoDur, (idx + 1) * fixedSec);
+          : Math.min(totalVideoDur, (idx + 1) * cappedFixedSec);
       const hasImage = Boolean(sc.imagePath && existsSync(sc.imagePath));
       return {
         ...sc,
-        durationSec: Math.max(1, endSec - startSec),
+        durationSec: Math.max(0.25, endSec - startSec),
         startSec,
         endSec,
         hasImage,
@@ -1005,7 +1032,7 @@ export async function renderMotionGraphicsReel(params: {
       const hasImage = Boolean(sc.imagePath && existsSync(sc.imagePath));
       return {
         ...sc,
-        durationSec: Math.max(1, endSec - startSec),
+        durationSec: Math.max(0.25, endSec - startSec),
         startSec,
         endSec,
         hasImage,
@@ -1030,6 +1057,7 @@ export async function renderMotionGraphicsReel(params: {
     bengaliFont: overlayFonts.bengaliFont,
     latinFont: overlayFonts.englishFont,
     stageMode,
+    layoutPreset,
     backdropTheme: params.backdropTheme,
     subtitleOptions: params.subtitleOptions,
     hookOverlay: params.hookOverlay,
@@ -1138,38 +1166,68 @@ export async function renderMotionGraphicsReel(params: {
   filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)}[vass]`);
   videoOutLabel = 'vass';
 
+  const characterPlacement = (() => {
+    if (stageMode !== 'character') {
+      return {
+        w: 320,
+        h: 380,
+        xExpr: 'W-w-68',
+        yExpr: '1260-h+10*sin(2.6*t)',
+      };
+    }
+    if (layoutPreset === 'bottom_top') {
+      return {
+        w: 740,
+        h: 882,
+        xExpr: '(W-w)/2',
+        yExpr: 'H-h-145+9*sin(2.4*t)',
+      };
+    }
+    if (layoutPreset === 'corner_middle') {
+      return {
+        w: 560,
+        h: 668,
+        xExpr: 'W-w-36',
+        yExpr: 'H-h-120+8*sin(2.4*t)',
+      };
+    }
+    return {
+      w: 760,
+      h: 906,
+      xExpr: '(W-w)/2',
+      yExpr: '(H-h)/2-70+10*sin(2.4*t)',
+    };
+  })();
+
   if (lipSyncInputIdx >= 0) {
-    const heroW = stageMode === 'character' ? 760 : 320;
-    const heroH = stageMode === 'character' ? 906 : 380;
-    const xExpr = stageMode === 'character' ? '(W-w)/2' : 'W-w-68';
-    const yExpr =
-      stageMode === 'character'
-        ? `(H-h)/2-70+10*sin(2.4*t)`
-        : `1260-h+10*sin(2.6*t)`;
     filterParts.push(
-      `[${lipSyncInputIdx}:v]format=rgba,scale=${heroW}:${heroH}:force_original_aspect_ratio=decrease,fps=${fps}[charstream]`,
+      `[${lipSyncInputIdx}:v]format=rgba,scale=${characterPlacement.w}:${characterPlacement.h}:force_original_aspect_ratio=decrease,fps=${fps}[charstream]`,
     );
     filterParts.push(
-      `[${videoOutLabel}][charstream]overlay=x='${xExpr}':y='${yExpr}':shortest=1[vchar]`,
+      `[${videoOutLabel}][charstream]overlay=x='${characterPlacement.xExpr}':y='${characterPlacement.yExpr}':shortest=1[vchar]`,
     );
     videoOutLabel = 'vchar';
   }
 
   for (const ov of sceneOverlaySpecs) {
     const isHero = stageMode === 'character';
-    const maxW = isHero ? 740 : ov.layout === 'mascot' ? 320 : 540;
-    const maxH = isHero ? 880 : ov.layout === 'mascot' ? 380 : 300;
+    const maxW = isHero ? characterPlacement.w : ov.layout === 'mascot' ? 320 : 540;
+    const maxH = isHero ? characterPlacement.h : ov.layout === 'mascot' ? 380 : 300;
     const scLabel = `scimg${ov.sceneIdx}`;
     const nextLabel = `vsc${ov.sceneIdx}`;
     filterParts.push(
       `[${ov.inputIdx}:v]scale=${maxW}:${maxH}:force_original_aspect_ratio=decrease,format=rgba,loop=loop=-1:size=1:start=0,fps=${fps}[${scLabel}]`,
     );
-    const xExpr = isHero ? '(W-w)/2' : ov.layout === 'mascot' ? 'W-w-68' : '(W-w)/2';
-    const yExpr = isHero
-      ? `(H-h)/2-70+9*sin(2.3*t)`
+    const xExpr = isHero
+      ? characterPlacement.xExpr
       : ov.layout === 'mascot'
-        ? `1260-h+10*sin(2.6*t)`
-        : `565-(h/2)+7*sin(2.2*t)`;
+        ? 'W-w-68'
+        : '(W-w)/2';
+    const yExpr = isHero
+      ? characterPlacement.yExpr
+      : ov.layout === 'mascot'
+        ? '1260-h+10*sin(2.6*t)'
+        : '565-(h/2)+7*sin(2.2*t)';
     filterParts.push(
       `[${videoOutLabel}][${scLabel}]overlay=x='${xExpr}':y='${yExpr}':shortest=1:enable='between(t,${ov.startSec.toFixed(2)},${ov.endSec.toFixed(2)})'[${nextLabel}]`,
     );
@@ -1246,6 +1304,7 @@ export function buildReelAssContent(params: {
   durationSec: number;
   bengaliFont: string;
   latinFont: string;
+  layoutPreset?: ReelCharacterLayoutPreset;
   subtitleOptions?: ReelSubtitleOptions;
   hookOverlay?: ReelHookOverlayOptions;
 }): string {
@@ -1329,9 +1388,17 @@ export function buildReelAssContent(params: {
   const positionMode = params.subtitleOptions?.position || 'bottom';
   const styleMode = params.subtitleOptions?.style || 'pill';
 
-  const fontSize = sizeMode === 'medium' ? 68 : 82;
-  const alignment = positionMode === 'center' ? 5 : 2;
-  const marginV = positionMode === 'center' ? 0 : 250;
+  let fontSize = sizeMode === 'medium' ? 68 : 82;
+  let alignment = positionMode === 'center' ? 5 : positionMode === 'top' ? 8 : 2;
+  let marginV = positionMode === 'center' ? 0 : positionMode === 'top' ? 210 : 250;
+
+  if (params.layoutPreset === 'corner_middle') {
+    fontSize = sizeMode === 'medium' ? 76 : 92;
+    alignment = 8;
+    marginV = 640;
+  } else if (positionMode === 'top') {
+    fontSize = sizeMode === 'medium' ? 70 : 84;
+  }
 
   let primaryColor = '&H00FFFFFF';
   let outlineColor = '&H000B1120';

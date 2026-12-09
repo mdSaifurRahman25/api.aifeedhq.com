@@ -30,6 +30,7 @@ import {
 } from '../content/content.service.js';
 import {
   MotionGraphicRenderScene,
+  ReelCharacterLayoutPreset,
   ReelColorLook,
   ReelFitMode,
   ReelHookOverlayOptions,
@@ -548,6 +549,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
   voiceSpeed?: number;
   fixedCardDurationSec?: number;
   stageMode?: ReelMotionStageMode;
+  layoutPreset?: ReelCharacterLayoutPreset;
   backdropTheme?: ReelMotionBackdropTheme;
   subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   hookOverlay?: ReelHookOverlayOptions;
@@ -586,6 +588,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
     voiceSpeed: params.voiceSpeed,
     fixedCardDurationSec: params.fixedCardDurationSec,
     stageMode: params.stageMode,
+    layoutPreset: params.layoutPreset,
     backdropTheme: params.backdropTheme,
     subtitleOptions: params.subtitleOptions,
     hookOverlay: params.hookOverlay,

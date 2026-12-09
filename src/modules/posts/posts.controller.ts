@@ -21,6 +21,7 @@ import {
 } from './posts.service.js';
 import {
   MotionGraphicRenderScene,
+  ReelCharacterLayoutPreset,
   ReelColorLook,
   ReelFitMode,
   ReelHookOverlayOptions,
@@ -444,6 +445,7 @@ export async function renderMotionReelPreviewHandler(
       voiceSpeed?: number;
       fixedCardDurationSec?: number;
       stageMode?: ReelMotionStageMode;
+      layoutPreset?: ReelCharacterLayoutPreset;
       backdropTheme?: ReelMotionBackdropTheme;
       subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
       hookOverlay?: ReelHookOverlayOptions;
@@ -479,6 +481,7 @@ export async function renderMotionReelPreviewHandler(
       voiceSpeed: body.voiceSpeed,
       fixedCardDurationSec: body.fixedCardDurationSec,
       stageMode: body.stageMode,
+      layoutPreset: body.layoutPreset,
       backdropTheme: body.backdropTheme,
       subtitleOptions: body.subtitleOptions,
       hookOverlay: body.hookOverlay,
