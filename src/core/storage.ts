@@ -90,16 +90,19 @@ export function isObjectStorageConfigured(): boolean {
   return Boolean(getObjectStorageConfig());
 }
 
-export function buildLocalPublicUploadUrl(filePath: string): string {
-  const uploadsRoot = path.resolve(process.cwd(), 'uploads');
-  const relative = path.relative(uploadsRoot, filePath).split(path.sep).join('/');
-  const baseUrl = (
+export function getPublicBaseUrl(): string {
+  return (
     process.env.PUBLIC_BASE_URL?.trim() ||
     process.env.BACKEND_URL?.trim() ||
     process.env.BETTER_AUTH_URL?.trim() ||
     `http://localhost:${Number(process.env.PORT) || 5000}`
   ).replace(/\/+$/, '');
-  return `${baseUrl}/uploads/${relative}`;
+}
+
+export function buildLocalPublicUploadUrl(filePath: string): string {
+  const uploadsRoot = path.resolve(process.cwd(), 'uploads');
+  const relative = path.relative(uploadsRoot, filePath).split(path.sep).join('/');
+  return `${getPublicBaseUrl()}/uploads/${relative}`;
 }
 
 const CLEANABLE_UPLOAD_SUBDIRS = new Set(['images', 'videos', 'stories', 'audios']);

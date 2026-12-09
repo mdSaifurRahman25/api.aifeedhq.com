@@ -12,7 +12,7 @@ import {
 } from '../../core/storage.js';
 import { PlatformRole } from '../../core/userLookup.js';
 import { PostLog } from '../posts/posts.model.js';
-import { UserProfile } from '../profile/profile.model.js';
+import { ITalkingCharacter, UserProfile } from '../profile/profile.model.js';
 import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import { AuditLog } from './auditLog.model.js';
 import { getActiveMediaRetentionPolicy } from './platformSettings.service.js';
@@ -391,13 +391,25 @@ export async function runMediaRetentionCleanup(options: {
       ...(eligibleIds.length > 0 ? { _id: { $nin: eligibleIds } } : {}),
       ...nonEmptyMediaFilter(),
     };
-    const [remainingPosts, profilesWithAvatar, workspacesWithVoice] = await Promise.all([
+    const [remainingPosts, profilesWithMedia, workspacesWithVoice] = await Promise.all([
       PostLog.find(remainingQuery)
         .select('mediaPath mediaUrl')
         .lean<Array<{ mediaPath?: string; mediaUrl?: string }>>(),
-      UserProfile.find({ avatarUrl: { $exists: true, $ne: '' } })
-        .select('avatarUrl')
-        .lean<Array<{ avatarUrl?: string }>>(),
+      UserProfile.find({
+        $or: [
+          { avatarUrl: { $exists: true, $ne: '' } },
+          { 'talkingCharacter.closedUrl': { $exists: true, $ne: '' } },
+          { 'talkingCharacter.halfUrl': { $exists: true, $ne: '' } },
+          { 'talkingCharacter.openUrl': { $exists: true, $ne: '' } },
+          { 'talkingCharacter.closedPath': { $exists: true, $ne: '' } },
+          { 'talkingCharacter.halfPath': { $exists: true, $ne: '' } },
+          { 'talkingCharacter.openPath': { $exists: true, $ne: '' } },
+        ],
+      })
+        .select(
+          'avatarUrl talkingCharacter.closedUrl talkingCharacter.closedPath talkingCharacter.halfUrl talkingCharacter.halfPath talkingCharacter.openUrl talkingCharacter.openPath',
+        )
+        .lean<Array<{ avatarUrl?: string; talkingCharacter?: ITalkingCharacter }>>(),
       WorkspaceConfig.find({ voiceSampleUrl: { $exists: true, $ne: '' } })
         .select('voiceSampleUrl')
         .lean<Array<{ voiceSampleUrl?: string }>>(),
@@ -410,12 +422,27 @@ export async function runMediaRetentionCleanup(options: {
       if (local) protectedLocalPaths.add(local);
       if (p.mediaUrl?.trim()) protectedUrls.add(p.mediaUrl.trim());
     }
-    for (const profile of profilesWithAvatar) {
+    for (const profile of profilesWithMedia) {
       const url = profile.avatarUrl?.trim();
-      if (!url) continue;
-      protectedUrls.add(url);
-      const local = resolveManagedMediaLocalPath(undefined, url);
-      if (local) protectedLocalPaths.add(local);
+      if (url) {
+        protectedUrls.add(url);
+        const local = resolveManagedMediaLocalPath(undefined, url);
+        if (local) protectedLocalPaths.add(local);
+      }
+      const tc = profile.talkingCharacter;
+      if (tc) {
+        const poseRefs: Array<{ url?: string; path?: string }> = [
+          { url: tc.closedUrl, path: tc.closedPath },
+          { url: tc.halfUrl, path: tc.halfPath },
+          { url: tc.openUrl, path: tc.openPath },
+        ];
+        for (const ref of poseRefs) {
+          const cleanUrl = ref.url?.trim();
+          if (cleanUrl) protectedUrls.add(cleanUrl);
+          const local = resolveManagedMediaLocalPath(ref.path, ref.url);
+          if (local) protectedLocalPaths.add(local);
+        }
+      }
     }
     for (const ws of workspacesWithVoice) {
       const url = ws.voiceSampleUrl?.trim();

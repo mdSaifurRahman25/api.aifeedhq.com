@@ -1,15 +1,121 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
 import { AppError } from '../../core/errors.js';
 import { isSmtpConfigured } from '../../core/mailer.js';
+import {
+  getPublicBaseUrl,
+  isObjectStorageConfigured,
+  resolveManagedMediaLocalPath,
+  uploadMediaToObjectStorage,
+} from '../../core/storage.js';
 import { isValidIanaTimeZone, normalizeTimeZone } from '../../core/timezone.js';
 import {
   findPlatformUserById,
   updatePlatformUserName,
 } from '../../core/userLookup.js';
 import { AuthenticatedUser } from '../../middleware/requireAuth.js';
-import { saveUploadedStudioMedia } from '../content/content.service.js';
-import { ISocialLinks, IUserProfile, UserProfile } from './profile.model.js';
+import { decodeImageDataUrl } from '../content/content.service.js';
+import {
+  extractTalkingCharacterPoseBinary,
+  ISocialLinks,
+  ITalkingCharacter,
+  IUserProfile,
+  TalkingCharacterPose,
+  UserProfile,
+} from './profile.model.js';
 
-export type TalkingCharacterPose = 'closed' | 'half' | 'open';
+export type { TalkingCharacterPose };
+
+const VALID_POSES = new Set<TalkingCharacterPose>(['closed', 'half', 'open']);
+
+function resolvePoseBaseUrl(originHint?: string): string {
+  const configured = getPublicBaseUrl();
+  if (
+    originHint &&
+    (configured.includes('localhost') || configured.includes('127.0.0.1')) &&
+    !originHint.includes('localhost') &&
+    !originHint.includes('127.0.0.1')
+  ) {
+    return originHint.replace(/\/+$/, '');
+  }
+  return configured;
+}
+
+function buildPersistentPosePublicUrl(
+  userId: string,
+  pose: TalkingCharacterPose,
+  originHint?: string,
+  version = Date.now(),
+): string {
+  const base = resolvePoseBaseUrl(originHint);
+  return `${base}/api/v1/profile/character-pose/${encodeURIComponent(userId)}/${pose}?v=${version}`;
+}
+
+function inferImageContentTypeFromPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  if (ext === '.webp') return 'image/webp';
+  return 'image/png';
+}
+
+async function migrateLegacyLocalPosePosesIfPresent(
+  profile: IUserProfile,
+  originHint?: string,
+): Promise<void> {
+  const tc = profile.talkingCharacter;
+  if (!tc) return;
+
+  const updates: Record<string, unknown> = {};
+  for (const pose of ['closed', 'half', 'open'] as const) {
+    const existingBin = extractTalkingCharacterPoseBinary(tc, pose);
+    const currentUrl =
+      pose === 'closed' ? tc.closedUrl : pose === 'half' ? tc.halfUrl : tc.openUrl;
+    const currentPath =
+      pose === 'closed' ? tc.closedPath : pose === 'half' ? tc.halfPath : tc.openPath;
+
+    if (existingBin) {
+      if (currentUrl && currentUrl.includes('/uploads/')) {
+        updates[`talkingCharacter.${pose}Url`] = buildPersistentPosePublicUrl(
+          profile.userId,
+          pose,
+          originHint,
+        );
+        updates[`talkingCharacter.${pose}Path`] = '';
+      }
+      continue;
+    }
+
+    const localPath = resolveManagedMediaLocalPath(currentPath, currentUrl);
+    if (!localPath) continue;
+    try {
+      const buf = await fs.readFile(localPath);
+      if (buf.byteLength > 0 && buf.byteLength <= 3 * 1024 * 1024) {
+        const contentType = inferImageContentTypeFromPath(localPath);
+        updates[`talkingCharacter.${pose}Data`] = buf;
+        updates[`talkingCharacter.${pose}ContentType`] = contentType;
+        updates[`talkingCharacter.${pose}Url`] = buildPersistentPosePublicUrl(
+          profile.userId,
+          pose,
+          originHint,
+        );
+        updates[`talkingCharacter.${pose}Path`] = '';
+      }
+    } catch {
+      // Legacy local file already removed on ephemeral container disk
+    }
+  }
+
+  if (Object.keys(updates).length > 0) {
+    await UserProfile.updateOne({ userId: profile.userId }, { $set: updates });
+    for (const pose of ['closed', 'half', 'open'] as const) {
+      const nextUrl = updates[`talkingCharacter.${pose}Url`];
+      if (typeof nextUrl === 'string') {
+        (profile.talkingCharacter as Record<string, unknown>)[`${pose}Url`] = nextUrl;
+        (profile.talkingCharacter as Record<string, unknown>)[`${pose}Path`] = '';
+      }
+    }
+  }
+}
 
 export interface UpdateProfileInput {
   name?: string;
@@ -63,6 +169,7 @@ export async function ensureUserProfile(
 export async function getUserProfile(
   authUser: AuthenticatedUser,
   detectedTimeZone?: string,
+  originHint?: string,
 ): Promise<{
   user: AuthenticatedUser;
   profile: IUserProfile;
@@ -72,6 +179,7 @@ export async function getUserProfile(
     findPlatformUserById(authUser.id),
     ensureUserProfile(authUser.id, detectedTimeZone),
   ]);
+  await migrateLegacyLocalPosePosesIfPresent(profile, originHint);
 
   return {
     user: freshUser
@@ -131,10 +239,16 @@ export async function updateUserProfile(
   if (input.clearTalkingCharacter === true) {
     updateFields['talkingCharacter.closedUrl'] = '';
     updateFields['talkingCharacter.closedPath'] = '';
+    updateFields['talkingCharacter.closedData'] = Buffer.alloc(0);
+    updateFields['talkingCharacter.closedContentType'] = '';
     updateFields['talkingCharacter.halfUrl'] = '';
     updateFields['talkingCharacter.halfPath'] = '';
+    updateFields['talkingCharacter.halfData'] = Buffer.alloc(0);
+    updateFields['talkingCharacter.halfContentType'] = '';
     updateFields['talkingCharacter.openUrl'] = '';
     updateFields['talkingCharacter.openPath'] = '';
+    updateFields['talkingCharacter.openData'] = Buffer.alloc(0);
+    updateFields['talkingCharacter.openContentType'] = '';
   }
 
   if (Object.keys(updateFields).length > 0) {
@@ -148,29 +262,113 @@ export async function updateUserProfile(
   return getUserProfile(authUser);
 }
 
-const VALID_POSES = new Set<TalkingCharacterPose>(['closed', 'half', 'open']);
-
 export async function uploadTalkingCharacterPose(
   authUser: AuthenticatedUser,
-  params: { pose: TalkingCharacterPose; dataUrl: string },
+  params: { pose: TalkingCharacterPose; dataUrl: string; originHint?: string },
 ) {
   if (!VALID_POSES.has(params.pose)) {
     throw new AppError('pose must be one of closed, half, or open', 400, 'VALIDATION_ERROR');
   }
-  const saved = await saveUploadedStudioMedia({
-    dataUrl: params.dataUrl,
-    postType: 'Image',
-  });
+  const { ext, contentType, buffer } = decodeImageDataUrl(params.dataUrl);
+  if (buffer.byteLength > 3 * 1024 * 1024) {
+    throw new AppError(
+      'Presenter pose photo must be 3 MB or less so it loads reliably on mobile.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  let persistedUrl = buildPersistentPosePublicUrl(
+    authUser.id,
+    params.pose,
+    params.originHint,
+  );
+  if (isObjectStorageConfigured()) {
+    const stored = await uploadMediaToObjectStorage({
+      buffer,
+      key: `profile-characters/${authUser.id}-${params.pose}-${Date.now()}.${ext}`,
+      contentType,
+    });
+    if (stored.provider === 'r2' && stored.url) {
+      persistedUrl = stored.url;
+    }
+  }
+
   await UserProfile.findOneAndUpdate(
     { userId: authUser.id },
     {
       $set: {
-        [`talkingCharacter.${params.pose}Url`]: saved.mediaUrl,
-        [`talkingCharacter.${params.pose}Path`]: saved.mediaPath,
+        [`talkingCharacter.${params.pose}Url`]: persistedUrl,
+        [`talkingCharacter.${params.pose}Path`]: '',
+        [`talkingCharacter.${params.pose}Data`]: buffer,
+        [`talkingCharacter.${params.pose}ContentType`]: contentType,
       },
       $setOnInsert: { userId: authUser.id },
     },
     { upsert: true, returnDocument: 'after' },
   );
-  return getUserProfile(authUser);
+  return getUserProfile(authUser, undefined, params.originHint);
+}
+
+export async function getTalkingCharacterPoseBinary(params: {
+  userId: string;
+  pose: TalkingCharacterPose;
+}): Promise<{ buffer: Buffer; contentType: string }> {
+  if (!VALID_POSES.has(params.pose)) {
+    throw new AppError('Invalid character pose', 400, 'VALIDATION_ERROR');
+  }
+  const cleanUserId = params.userId.trim();
+  if (!cleanUserId) {
+    throw new AppError('userId is required', 400, 'VALIDATION_ERROR');
+  }
+
+  const profile = await UserProfile.findOne({ userId: cleanUserId })
+    .select('talkingCharacter')
+    .lean<{ talkingCharacter?: ITalkingCharacter }>();
+  if (!profile?.talkingCharacter) {
+    throw new AppError('Presenter pose photo not found', 404, 'NOT_FOUND');
+  }
+
+  const stored = extractTalkingCharacterPoseBinary(profile.talkingCharacter, params.pose);
+  if (stored) {
+    return stored;
+  }
+
+  // Fallback for legacy pre-fix local uploads if still on disk
+  const poseUrl =
+    params.pose === 'closed'
+      ? profile.talkingCharacter.closedUrl
+      : params.pose === 'half'
+        ? profile.talkingCharacter.halfUrl
+        : profile.talkingCharacter.openUrl;
+  const posePath =
+    params.pose === 'closed'
+      ? profile.talkingCharacter.closedPath
+      : params.pose === 'half'
+        ? profile.talkingCharacter.halfPath
+        : profile.talkingCharacter.openPath;
+  const localPath = resolveManagedMediaLocalPath(posePath, poseUrl);
+  if (localPath) {
+    try {
+      const buf = await fs.readFile(localPath);
+      if (buf.byteLength > 0) {
+        const contentType = inferImageContentTypeFromPath(localPath);
+        await UserProfile.updateOne(
+          { userId: cleanUserId },
+          {
+            $set: {
+              [`talkingCharacter.${params.pose}Data`]: buf,
+              [`talkingCharacter.${params.pose}ContentType`]: contentType,
+              [`talkingCharacter.${params.pose}Path`]: '',
+            },
+          },
+        ).catch(() => undefined);
+        return { buffer: buf, contentType };
+      }
+    } catch {
+      // Legacy local file already removed
+    }
+  }
+
+  throw new AppError('Presenter pose photo not found', 404, 'NOT_FOUND');
 }

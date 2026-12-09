@@ -14,10 +14,16 @@ export interface ISocialLinks {
 export interface ITalkingCharacter {
   closedUrl?: string;
   closedPath?: string;
+  closedData?: Buffer;
+  closedContentType?: string;
   halfUrl?: string;
   halfPath?: string;
+  halfData?: Buffer;
+  halfContentType?: string;
   openUrl?: string;
   openPath?: string;
+  openData?: Buffer;
+  openContentType?: string;
 }
 
 export interface IUserProfile extends Document {
@@ -50,13 +56,46 @@ const talkingCharacterSchema = new Schema<ITalkingCharacter>(
   {
     closedUrl: { type: String, default: '' },
     closedPath: { type: String, default: '' },
+    closedData: { type: Buffer },
+    closedContentType: { type: String, default: '' },
     halfUrl: { type: String, default: '' },
     halfPath: { type: String, default: '' },
+    halfData: { type: Buffer },
+    halfContentType: { type: String, default: '' },
     openUrl: { type: String, default: '' },
     openPath: { type: String, default: '' },
+    openData: { type: Buffer },
+    openContentType: { type: String, default: '' },
   },
   { _id: false },
 );
+
+export type TalkingCharacterPose = 'closed' | 'half' | 'open';
+
+export function extractTalkingCharacterPoseBinary(
+  tc: ITalkingCharacter | undefined | null,
+  pose: TalkingCharacterPose,
+): { buffer: Buffer; contentType: string } | null {
+  if (!tc) return null;
+  const rawData: unknown =
+    pose === 'closed' ? tc.closedData : pose === 'half' ? tc.halfData : tc.openData;
+  if (!rawData) return null;
+  const buffer = Buffer.isBuffer(rawData)
+    ? rawData
+    : rawData instanceof Uint8Array
+      ? Buffer.from(rawData)
+      : (rawData as unknown as { buffer?: Buffer | Uint8Array }).buffer
+        ? Buffer.from((rawData as unknown as { buffer: Uint8Array }).buffer)
+        : Buffer.alloc(0);
+  if (buffer.byteLength === 0) return null;
+  const contentType =
+    (pose === 'closed'
+      ? tc.closedContentType
+      : pose === 'half'
+        ? tc.halfContentType
+        : tc.openContentType) || 'image/png';
+  return { buffer, contentType };
+}
 
 const userProfileSchema = new Schema<IUserProfile>(
   {

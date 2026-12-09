@@ -15,6 +15,12 @@ import {
 } from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
 import {
+  extractTalkingCharacterPoseBinary,
+  ITalkingCharacter,
+  TalkingCharacterPose,
+  UserProfile,
+} from '../profile/profile.model.js';
+import {
   resolveTenantWorkspace,
   resolveWorkspaceBrainContent,
 } from '../workspaces/workspaces.service.js';
@@ -272,7 +278,7 @@ export async function generateImageDraftAsset(params: {
   }
 }
 
-function decodeImageDataUrl(dataUrl: string): {
+export function decodeImageDataUrl(dataUrl: string): {
   ext: string;
   contentType: string;
   buffer: Buffer;
@@ -409,6 +415,30 @@ async function resolveManagedOrRemoteAsset(params: {
     }
   }
 
+  if (params.url?.trim()) {
+    const poseMatch = params.url
+      .trim()
+      .match(/\/api\/(?:v1\/)?profile\/character-pose\/([^/?#]+)\/(closed|half|open)(?:$|[?#])/i);
+    if (poseMatch) {
+      const poseUserId = decodeURIComponent(poseMatch[1]);
+      const poseKey = poseMatch[2].toLowerCase() as TalkingCharacterPose;
+      const profileDoc = await UserProfile.findOne({ userId: poseUserId })
+        .select('talkingCharacter')
+        .lean<{ talkingCharacter?: ITalkingCharacter }>();
+      const storedPose = extractTalkingCharacterPoseBinary(profileDoc?.talkingCharacter, poseKey);
+      if (storedPose) {
+        const ext = storedPose.contentType.includes('jpeg')
+          ? 'jpg'
+          : storedPose.contentType.includes('webp')
+            ? 'webp'
+            : 'png';
+        const destPath = path.join(params.tempDir, `${params.prefix}.${ext}`);
+        await fs.writeFile(destPath, storedPose.buffer);
+        return destPath;
+      }
+    }
+  }
+
   if (params.url?.trim() && isAllowedManagedSlideUrl(params.url.trim())) {
     const res = await fetch(params.url.trim(), { signal: AbortSignal.timeout(20_000) });
     if (res.ok) {
@@ -439,7 +469,11 @@ function isAllowedManagedSlideUrl(rawUrl: string): boolean {
     if (objCfg?.publicBaseUrl && rawUrl.startsWith(objCfg.publicBaseUrl)) {
       return true;
     }
-    if (parsed.pathname.includes('/uploads/')) {
+    if (
+      parsed.pathname.includes('/uploads/') ||
+      parsed.pathname.includes('/api/v1/profile/character-pose/') ||
+      parsed.pathname.includes('/api/profile/character-pose/')
+    ) {
       const publicOrigin = (
         process.env.PUBLIC_BASE_URL ||
         process.env.BACKEND_URL ||

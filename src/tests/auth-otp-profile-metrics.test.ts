@@ -343,7 +343,28 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
     assert.equal(poseRes.status, 201, poseRes.rawText);
     const tc = poseRes.json.data.profile.talkingCharacter;
     assert.ok(tc?.[`${pose}Url`], `Expected ${pose}Url to be saved`);
+    if (pose === 'closed') {
+      const savedUrl = new URL(tc.closedUrl!);
+      assert.ok(
+        savedUrl.pathname.includes('/api/v1/profile/character-pose/'),
+        `Expected persistent DB-backed character-pose route, got ${tc.closedUrl}`,
+      );
+      const serveRes = await fetch(`${baseUrl}${savedUrl.pathname}${savedUrl.search}`);
+      assert.equal(serveRes.status, 200);
+      assert.equal(serveRes.headers.get('content-type'), 'image/png');
+      const servedBuf = Buffer.from(await serveRes.arrayBuffer());
+      assert.equal(servedBuf.byteLength, largeSampleBuf.byteLength);
+    }
   }
+  // Verify serving remains available after profile GET reload without any ephemeral upload files
+  const reloadProfileRes = await apiRequest<{
+    ok: boolean;
+    data: { profile: { talkingCharacter?: { closedUrl?: string } } };
+  }>('/api/v1/profile', { cookie: otpCookie });
+  assert.equal(reloadProfileRes.status, 200);
+  const reloadedClosed = reloadProfileRes.json.data.profile.talkingCharacter?.closedUrl;
+  assert.ok(reloadedClosed);
+
   const clearPoseRes = await apiRequest<{
     ok: boolean;
     data: {
@@ -360,6 +381,9 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
   assert.equal(clearPoseRes.json.data.profile.talkingCharacter?.closedUrl, '');
   assert.equal(clearPoseRes.json.data.profile.talkingCharacter?.halfUrl, '');
   assert.equal(clearPoseRes.json.data.profile.talkingCharacter?.openUrl, '');
+  const clearedParsed = new URL(reloadedClosed);
+  const afterClearServe = await fetch(`${baseUrl}${clearedParsed.pathname}`);
+  assert.equal(afterClearServe.status, 404);
 
   // 6. Dashboard Metrics endpoint (/api/v1/posts/metrics)
   const wsRes = await apiRequest<{
