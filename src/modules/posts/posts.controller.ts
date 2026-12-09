@@ -3,6 +3,8 @@ import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors
 import { PostType } from './posts.model.js';
 import {
   cancelQueuedInAppPost,
+  executeInstantPostJobs,
+  generateInAppPostPreview,
   getDashboardMetrics,
   listPostLogs,
   scheduleBulkInAppPosts,
@@ -42,6 +44,7 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
       mediaPath?: string;
       mediaUrl?: string;
       scheduledTime?: string;
+      publishNow?: boolean;
     };
 
     const channelIds = Array.isArray(body.channelIds)
@@ -61,9 +64,12 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
     const postType =
       body.postType && VALID_TYPES.has(body.postType) ? body.postType : 'Text';
 
-    const scheduledTime = parseOptionalIsoDate(body.scheduledTime) ?? new Date();
+    const publishNow = body.publishNow === true;
+    const scheduledTime = publishNow
+      ? new Date()
+      : parseOptionalIsoDate(body.scheduledTime) ?? new Date();
 
-    const jobs = await scheduleBulkInAppPosts({
+    const createdJobs = await scheduleBulkInAppPosts({
       tenantId: req.tenant!.id,
       userId: req.auth!.user.id,
       workspaceId: body.workspaceId,
@@ -80,6 +86,7 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
       ],
     });
 
+    const jobs = publishNow ? await executeInstantPostJobs(createdJobs) : createdJobs;
     sendApiSuccess(req, res, { job: jobs[0], jobs, count: jobs.length }, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to schedule post');
@@ -139,6 +146,41 @@ export async function scheduleBulkPostsHandler(
     sendApiSuccess(req, res, { jobs, count: jobs.length }, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to bulk schedule posts');
+  }
+}
+
+export async function generatePostPreviewHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      workspaceId?: string;
+      postType?: PostType;
+      topic?: string;
+    };
+
+    if (!body.workspaceId || !body.topic?.trim()) {
+      throw new AppError(
+        'workspaceId and topic are required to generate a post preview',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+
+    const postType =
+      body.postType && VALID_TYPES.has(body.postType) ? body.postType : 'Text';
+
+    const preview = await generateInAppPostPreview({
+      tenantId: req.tenant!.id,
+      workspaceId: body.workspaceId,
+      postType,
+      topic: body.topic,
+    });
+
+    sendApiSuccess(req, res, { preview });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to generate post preview');
   }
 }
 

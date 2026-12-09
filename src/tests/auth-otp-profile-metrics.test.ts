@@ -26,6 +26,7 @@ import {
 import { AuditLog } from '../modules/admin/auditLog.model.js';
 import {
   DEFAULT_GLOBAL_IMAGE_BRAIN,
+  DEFAULT_GLOBAL_TEXT_BRAIN,
   getActiveOverlayFonts,
   getActiveRunwareModels,
   getActiveTextModels,
@@ -792,7 +793,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
           { id: 'openai/gpt-4o-mini', label: 'GPT-4o Mini', enabled: true },
           { id: 'google/gemini-2.5-flash-lite', label: 'Flash Lite', enabled: true },
         ],
-        bengaliOverlayFont: 'Hind Siliguri',
+        bengaliOverlayFont: 'Mina',
         englishOverlayFont: 'Calibri',
         ttsProvider: 'fish-audio',
         ttsEdgeVoice: 'bn-BD-NabanitaNeural',
@@ -904,7 +905,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
 
     const activeFonts = await getActiveOverlayFonts();
     assert.deepEqual(activeFonts, {
-      bengaliFont: 'Hind Siliguri',
+      bengaliFont: 'Mina',
       englishFont: 'Calibri',
     });
 
@@ -1620,6 +1621,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       if (urlStr === 'https://openrouter.ai/api/v1/chat/completions') {
         const bodyText = String(init?.body || '');
         const isTopicCall = bodyText.includes('Allowed postType values');
+        const isPostPlanCall = bodyText.includes('Post_Topic:');
         const mockContent = isTopicCall
           ? JSON.stringify({
               items: [
@@ -1627,11 +1629,21 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
                 { postType: 'Image', topic: 'Emergency fund vs credit card' },
               ],
             })
-          : '# Generated AI Brain\n1. Brand Identity: Simple Finance\n2. Audience: Young earners';
+          : isPostPlanCall
+            ? JSON.stringify({
+                caption: 'স্মার্ট বাজেট শিরোনাম\n\nবিস্তারিত আলোচনা...\n\n#Budgeting',
+              })
+            : '# Generated AI Brain\n1. Brand Identity: Simple Finance\n2. Audience: Young earners';
         return new Response(
           JSON.stringify({ choices: [{ message: { content: mockContent } }] }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
+      }
+      if (urlStr.startsWith('https://graph.facebook.com/') && urlStr.includes('/feed')) {
+        return new Response(JSON.stringify({ id: 'fb_instant_text_123' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
       return prevFetch(input, init);
     }) as typeof fetch;
@@ -1665,6 +1677,54 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(suggestRes.status, 200, suggestRes.rawText);
     assert.equal(suggestRes.json.data.items.length, 2);
     assert.equal(suggestRes.json.data.items[0]?.postType, 'Text');
+
+    // Generate editable Text preview WITHOUT queuing/inserting a PostLog
+    const previewRes = await apiRequest<{
+      ok: boolean;
+      data: { preview: { postType: string; topic: string; caption: string; provider: string } };
+    }>('/api/v1/posts/generate-preview', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        postType: 'Text',
+        topic: 'Preview only topic check',
+      },
+    });
+    assert.equal(previewRes.status, 200, previewRes.rawText);
+    assert.equal(previewRes.json.data.preview.postType, 'Text');
+    assert.ok(previewRes.json.data.preview.caption.includes('স্মার্ট বাজেট শিরোনাম'));
+    const previewLogsCount = await PostLog.countDocuments({
+      workspaceId: ws.id,
+      topic: 'Preview only topic check',
+    });
+    assert.equal(previewLogsCount, 0, 'generate-preview must not queue or persist a PostLog');
+
+    // Publish user-edited Text draft immediately (publishNow: true) preserving exact edited caption
+    const editedCaption = 'চূড়ান্ত শিরোনাম\n\nইউজার কর্তৃক এডিট করা টেক্সট।\n\n#FinanceBD';
+    const instantRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        job: { status: string; fbPostId: string; generatedContent: string };
+      };
+    }>('/api/v1/posts/schedule', {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        workspaceId: ws.id,
+        channelIds: [fbChId],
+        postType: 'Text',
+        topic: 'Edited instant publish topic',
+        caption: editedCaption,
+        publishNow: true,
+      },
+    });
+    assert.equal(instantRes.status, 201, instantRes.rawText);
+    assert.equal(instantRes.json.data.job.status, 'Published');
+    assert.equal(instantRes.json.data.job.fbPostId, 'fb_instant_text_123');
+    assert.equal(instantRes.json.data.job.generatedContent, editedCaption);
   } finally {
     globalThis.fetch = prevFetch;
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
@@ -1874,7 +1934,8 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
   assert.equal(diagRes.json.data.billing?.subscription.provider, 'promo');
   assert.equal(diagRes.json.data.billing?.usage.postLimit, 400);
 
-  // 5. SUPER_ADMIN can read/update Global Image AI Brain (Topic-First, no retired 84 forced scenes), legacy strings auto-upgrade, and generatePostPlan injects it without overwriting client rules
+  // 5. SUPER_ADMIN can read/update Global Image & Global Text AI Brains (Title + 300+ words + Hashtags) without overwriting client rules
+  assert.ok(DEFAULT_GLOBAL_TEXT_BRAIN.includes('300 words'));
   assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('TOPIC ACCURACY FIRST'));
   assert.ok(!DEFAULT_GLOBAL_IMAGE_BRAIN.includes('84. GLASS BELL-JAR CONTAINMENT'));
   const { selectRotatedGlobalImageBrainSlice } = await import(
@@ -1912,15 +1973,20 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
     assert.equal(opAiDeny.status, 403);
 
     const customGlobalBrain = 'GLOBAL_VISUAL_TEST_GUIDELINE: Always keep clean studio lighting.';
+    const customGlobalTextBrain = 'GLOBAL_TEXT_TEST_GUIDELINE: Start with title, 300+ words, end with hashtags.';
     const putAiRes = await apiRequest<{
       ok: boolean;
-      data: { settings: { globalImageBrain: string } };
+      data: { settings: { globalTextBrain: string; globalImageBrain: string } };
     }>('/api/v1/admin/settings/ai', {
       method: 'PUT',
       cookie: saCookie,
-      body: { globalImageBrain: customGlobalBrain },
+      body: {
+        globalTextBrain: customGlobalTextBrain,
+        globalImageBrain: customGlobalBrain,
+      },
     });
     assert.equal(putAiRes.status, 200, putAiRes.rawText);
+    assert.equal(putAiRes.json.data.settings.globalTextBrain, customGlobalTextBrain);
     assert.equal(putAiRes.json.data.settings.globalImageBrain, customGlobalBrain);
 
     // Mock OpenRouter to inspect system prompts passed for Image vs Text
@@ -1971,7 +2037,15 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
         capturedSystems[0].indexOf(customGlobalBrain),
       'Client brain must precede global image brain',
     );
+    assert.ok(!capturedSystems[0].includes(customGlobalTextBrain), 'Image posts must not receive global text brain');
     assert.ok(!capturedSystems[1].includes(customGlobalBrain), 'Text posts must not receive global image brain');
+    assert.ok(capturedSystems[1].includes('CLIENT_RULE_FIRST'));
+    assert.ok(capturedSystems[1].includes(customGlobalTextBrain));
+    assert.ok(
+      capturedSystems[1].indexOf('CLIENT_RULE_FIRST') <
+        capturedSystems[1].indexOf(customGlobalTextBrain),
+      'Client brain must precede global text brain',
+    );
 
     // 6. ZeoTool Studio TTS, Voices Catalog, and JSON WAV Voice Cloning
     process.env.ZEOTOOL_API_KEY = 'zt_live_test_key_123';

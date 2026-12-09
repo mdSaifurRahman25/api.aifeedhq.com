@@ -34,6 +34,7 @@ export interface IPlatformSettings extends Document {
   publishedVideoRetentionHours: number;
   publishedMediaRetentionDays: number;
   failedMediaRetentionDays: number;
+  globalTextBrain: string;
   globalImageBrain: string;
   updatedByUserId: string;
   createdAt: Date;
@@ -83,6 +84,7 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     publishedVideoRetentionHours: { type: Number, default: 24, min: 1, max: 8760 },
     publishedMediaRetentionDays: { type: Number, default: 7, min: 1, max: 365 },
     failedMediaRetentionDays: { type: Number, default: 7, min: 1, max: 365 },
+    globalTextBrain: { type: String, default: '', trim: true },
     globalImageBrain: { type: String, default: '', trim: true },
     updatedByUserId: { type: String, default: '' },
   },

@@ -1,6 +1,7 @@
 import {
   DEFAULT_GLOBAL_IMAGE_BRAIN,
   getActiveGlobalImageBrain,
+  getActiveGlobalTextBrain,
   getActiveTextModels,
 } from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
@@ -309,6 +310,8 @@ export async function generatePostPlan(params: {
   topic: string;
 }): Promise<GeneratedPostPlan> {
   const baseBrainPrompt = buildSystemPrompt(params.brainContent);
+  const rawGlobalTextBrain =
+    params.postType === 'Text' ? await getActiveGlobalTextBrain() : '';
   const rawGlobalImageBrain =
     params.postType !== 'Text' ? await getActiveGlobalImageBrain() : '';
   const globalImageBrain = rawGlobalImageBrain
@@ -326,7 +329,17 @@ export async function generatePostPlan(params: {
         '- AUDIENCE FIT RULE: Whenever the scene includes people, currency, clothing, or everyday settings, naturally adapt them to the Client Workspace AI Brain target audience (unless client rules state otherwise).',
         globalImageBrain,
       ].join('\n')
-    : baseBrainPrompt;
+    : rawGlobalTextBrain
+      ? [
+          baseBrainPrompt,
+          '',
+          '---',
+          'GLOBAL DEFAULT TEXT POST AI BRAIN (ASSISTIVE STRUCTURE & DEPTH BASELINE):',
+          '- Apply these formatting & depth defaults when writing the social `caption` for Text posts.',
+          '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific brand voice, language, topic restrictions, or formatting rules.',
+          rawGlobalTextBrain,
+        ].join('\n')
+      : baseBrainPrompt;
 
   const schemaHintByType: Record<PostType, string> = {
     Text: '{"caption": "..."}',

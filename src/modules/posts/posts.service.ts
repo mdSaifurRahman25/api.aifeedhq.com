@@ -23,6 +23,7 @@ import {
   generateContentForPost,
 } from '../content/content.service.js';
 import {
+  generatePostPlan,
   generateTopicSuggestionsFromBrain,
   SuggestedTopicItem,
 } from '../content/textGenerator.service.js';
@@ -232,6 +233,102 @@ export async function scheduleBulkInAppPosts(params: {
   }
 
   return createdJobs;
+}
+
+export interface PostDraftPreview {
+  postType: PostType;
+  topic: string;
+  caption: string;
+  headline: string;
+  provider: string;
+  model: string;
+}
+
+/**
+ * Generates an editable AI draft preview without creating a PostLog or queuing/publishing yet.
+ */
+export async function generateInAppPostPreview(params: {
+  tenantId: string;
+  workspaceId: string;
+  postType: PostType;
+  topic: string;
+}): Promise<PostDraftPreview> {
+  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
+    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+  const cleanTopic = params.topic.trim();
+  if (!cleanTopic) {
+    throw new AppError('Topic is required to generate a post draft', 400, 'VALIDATION_ERROR');
+  }
+
+  const workspace = await WorkspaceConfig.findOne({
+    _id: params.workspaceId,
+    tenantId: params.tenantId,
+  });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  const brain = await resolveWorkspaceBrainContent(workspace, {
+    tenantId: params.tenantId,
+  });
+  const plan = await generatePostPlan({
+    brainContent: brain.content,
+    postType: params.postType,
+    topic: cleanTopic,
+  });
+
+  return {
+    postType: params.postType,
+    topic: cleanTopic,
+    caption: plan.caption,
+    headline: plan.headline || '',
+    provider: plan.provider,
+    model: plan.model || '',
+  };
+}
+
+/**
+ * Immediately executes newly queued jobs when the user requests instant publication.
+ */
+export async function executeInstantPostJobs(jobs: IPostLog[]): Promise<IPostLog[]> {
+  const results: IPostLog[] = [];
+  const workerId = `api-instant-${crypto.randomBytes(2).toString('hex')}`;
+
+  for (const job of jobs) {
+    const jobId = job._id.toString();
+    const lockUntil = new Date(Date.now() + 5 * 60 * 1000);
+    const claimed = await PostLog.findOneAndUpdate(
+      { _id: job._id, status: 'QUEUED' },
+      {
+        $set: {
+          status: 'Processing',
+          workerLockOwner: workerId,
+          workerLockUntil: lockUntil,
+        },
+        $inc: { attemptCount: 1 },
+      },
+      { returnDocument: 'after' },
+    );
+
+    if (!claimed) {
+      const current = await PostLog.findById(job._id);
+      results.push(current || job);
+      continue;
+    }
+
+    const gotLock = await acquireDistributedLock(`lock:postjob:${jobId}`, workerId, 300);
+    if (!gotLock) {
+      results.push(claimed);
+      continue;
+    }
+
+    await executeClaimedPostJob(claimed, workerId);
+    const updated = await PostLog.findById(job._id);
+    results.push(updated || claimed);
+  }
+
+  return results;
 }
 
 /**

@@ -4,6 +4,7 @@ import { requireAuth } from '../../middleware/requireAuth.js';
 import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
   cancelQueuedPostHandler,
+  generatePostPreviewHandler,
   getDashboardMetricsHandler,
   getPostLogsHandler,
   scheduleBulkPostsHandler,
@@ -21,6 +22,11 @@ postLogsRouter.use(requireAuth, requireTenantContext);
 
 postsRouter.get('/metrics', getDashboardMetricsHandler);
 
+postsRouter.post(
+  '/generate-preview',
+  rateLimitByTenant({ keyPrefix: 'posts-generate-preview', limit: 30, windowSeconds: 60 }),
+  generatePostPreviewHandler,
+);
 postsRouter.post(
   '/schedule',
   rateLimitByTenant({ keyPrefix: 'posts-schedule', limit: 60, windowSeconds: 60 }),

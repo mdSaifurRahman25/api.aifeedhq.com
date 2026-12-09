@@ -56,10 +56,23 @@ export interface AiPlatformSettingsView {
   publishedVideoRetentionHours: number;
   publishedMediaRetentionDays: number;
   failedMediaRetentionDays: number;
+  globalTextBrain: string;
   globalImageBrain: string;
   updatedAt: string | null;
   updatedByUserId: string;
 }
+
+export const DEFAULT_GLOBAL_TEXT_BRAIN = [
+  '=== GLOBAL TEXT POST STRUCTURE & QUALITY DIRECTION ===',
+  'Write engaging long-form social posts tailored to the exact Post_Topic and Client Workspace AI Brain:',
+  '',
+  '- LINE 1 — STRONG TITLE / HOOK: Start cleanly on the very first line with a compelling, specific title or headline that grabs attention for the Post_Topic, followed by a blank line.',
+  '- BODY DEPTH (MINIMUM 300+ WORDS): Write a genuinely valuable, well-structured post body of at least 300 words (or longer when helpful). Break ideas into short scannable paragraphs, relatable real-world examples, and clear takeaways so readers stay engaged.',
+  '- AUDIENCE & BRAND VOICE: Keep the language, cultural examples, and tone aligned with the Client Workspace AI Brain (authentic, helpful, human—never robotic or repetitive).',
+  '- CLOSING ENGAGEMENT CTA: End the main body with a thoughtful question or gentle prompt inviting readers to share their views in the comments.',
+  '- RELEVANT HASHTAGS AT BOTTOM: Leave a blank line after the closing question and finish with 4–6 concise, topic-relevant hashtags at the bottom.',
+  '- CLEAN PLAIN TEXT: Output clean social-ready plain text inside "caption" (no raw Markdown code fences or ### headers).',
+].join('\n');
 
 export const DEFAULT_GLOBAL_IMAGE_BRAIN = [
   '=== TOPIC-FIRST GLOBAL VISUAL DIRECTION ===',
@@ -282,6 +295,10 @@ function resolveDefaultFailedRetentionDays(): number {
   return clampRetentionDays(process.env.FAILED_MEDIA_RETENTION_DAYS, 7);
 }
 
+function resolveDefaultGlobalTextBrain(): string {
+  return process.env.GLOBAL_TEXT_BRAIN?.trim() || DEFAULT_GLOBAL_TEXT_BRAIN;
+}
+
 function resolveDefaultGlobalImageBrain(): string {
   return process.env.GLOBAL_IMAGE_BRAIN?.trim() || DEFAULT_GLOBAL_IMAGE_BRAIN;
 }
@@ -309,6 +326,7 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     publishedVideoRetentionHours: resolveDefaultPublishedVideoRetentionHours(),
     publishedMediaRetentionDays: resolveDefaultPublishedRetentionDays(),
     failedMediaRetentionDays: resolveDefaultFailedRetentionDays(),
+    globalTextBrain: resolveDefaultGlobalTextBrain(),
     globalImageBrain: resolveDefaultGlobalImageBrain(),
     updatedAt: null,
     updatedByUserId: '',
@@ -362,7 +380,8 @@ export async function getEffectiveAiPlatformSettings(options?: {
           : getEnvDefaultTextModels(),
       imagePresets: [...IMAGE_PRESET_CATALOG],
       bengaliOverlayFont:
-        typeof doc.bengaliOverlayFont === 'string'
+        typeof doc.bengaliOverlayFont === 'string' &&
+        doc.bengaliOverlayFont.trim() !== 'Hind Siliguri'
           ? doc.bengaliOverlayFont.trim()
           : process.env.BENGALI_OVERLAY_FONT?.trim() || '',
       englishOverlayFont:
@@ -419,6 +438,10 @@ export async function getEffectiveAiPlatformSettings(options?: {
         typeof doc.failedMediaRetentionDays === 'number'
           ? clampRetentionDays(doc.failedMediaRetentionDays, resolveDefaultFailedRetentionDays())
           : resolveDefaultFailedRetentionDays(),
+      globalTextBrain:
+        typeof doc.globalTextBrain === 'string' && doc.globalTextBrain.trim().length > 0
+          ? doc.globalTextBrain.trim()
+          : resolveDefaultGlobalTextBrain(),
       globalImageBrain:
         typeof doc.globalImageBrain === 'string' &&
         doc.globalImageBrain.trim().length > 0 &&
@@ -514,6 +537,11 @@ export async function getActiveMediaRetentionPolicy(): Promise<{
   };
 }
 
+export async function getActiveGlobalTextBrain(): Promise<string> {
+  const settings = await getEffectiveAiPlatformSettings();
+  return settings.globalTextBrain?.trim() || '';
+}
+
 export async function getActiveGlobalImageBrain(): Promise<string> {
   const settings = await getEffectiveAiPlatformSettings();
   return settings.globalImageBrain?.trim() || '';
@@ -547,6 +575,7 @@ export interface UpdateAiSettingsInput {
   publishedVideoRetentionHours?: number;
   publishedMediaRetentionDays?: number;
   failedMediaRetentionDays?: number;
+  globalTextBrain?: string;
   globalImageBrain?: string;
 }
 
@@ -773,6 +802,11 @@ export async function updateAiPlatformSettings(params: {
     failedMediaRetentionDays = Math.round(num);
   }
 
+  const globalTextBrain =
+    typeof params.input.globalTextBrain === 'string'
+      ? params.input.globalTextBrain.trim().slice(0, 30000)
+      : current.globalTextBrain;
+
   const globalImageBrain =
     typeof params.input.globalImageBrain === 'string'
       ? params.input.globalImageBrain.trim().slice(0, 30000)
@@ -797,6 +831,7 @@ export async function updateAiPlatformSettings(params: {
         publishedVideoRetentionHours,
         publishedMediaRetentionDays,
         failedMediaRetentionDays,
+        globalTextBrain,
         globalImageBrain,
         updatedByUserId: params.actorUserId,
       },
