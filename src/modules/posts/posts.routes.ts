@@ -6,12 +6,9 @@ import {
   cancelQueuedPostHandler,
   generateMotionScriptsHandler,
   generatePostPreviewHandler,
-  generateReelSlideImageHandler,
-  generateReelSlideScriptsHandler,
   getDashboardMetricsHandler,
   getPostLogsHandler,
   renderMotionReelPreviewHandler,
-  renderReelPreviewHandler,
   scheduleBulkPostsHandler,
   schedulePostHandler,
   suggestTopicsHandler,
@@ -40,24 +37,9 @@ postsRouter.post(
   uploadPostMediaHandler,
 );
 postsRouter.post(
-  '/reel/slide-scripts',
-  rateLimitByTenant({ keyPrefix: 'posts-reel-slide-scripts', limit: 30, windowSeconds: 60 }),
-  generateReelSlideScriptsHandler,
-);
-postsRouter.post(
-  '/reel/slide-image',
-  rateLimitByTenant({ keyPrefix: 'posts-reel-slide-image', limit: 60, windowSeconds: 60 }),
-  generateReelSlideImageHandler,
-);
-postsRouter.post(
   '/reel/audio/upload',
   rateLimitByTenant({ keyPrefix: 'posts-reel-audio-upload', limit: 20, windowSeconds: 60 }),
   uploadReelAudioHandler,
-);
-postsRouter.post(
-  '/reel/render-preview',
-  rateLimitByTenant({ keyPrefix: 'posts-reel-render', limit: 15, windowSeconds: 60 }),
-  renderReelPreviewHandler,
 );
 postsRouter.post(
   '/reel/motion-scripts',

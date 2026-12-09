@@ -22,9 +22,7 @@ import {
   GeneratedContentOutput,
   generateContentForPost,
   generateImageDraftAsset,
-  generateReelSlideImageAsset,
   renderMotionGraphicsReelAsset,
-  renderReelPreviewAsset,
   saveUploadedStudioAudio,
   saveUploadedStudioMedia,
 } from '../content/content.service.js';
@@ -32,25 +30,19 @@ import {
   MotionGraphicRenderScene,
   ReelCharacterLayoutPreset,
   ReelColorLook,
-  ReelFitMode,
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
-  ReelMotionEffect,
   ReelMotionStageMode,
   ReelMusicPreset,
   ReelSubtitleOptions,
-  ReelTransitionType,
   ReelWatermarkOptions,
 } from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import {
   generateMotionGraphicsScript,
   generatePostPlan,
-  generateReelSlidePlanFromVoice,
-  generateReelVoiceScript,
   generateTopicSuggestionsFromBrain,
   MotionGraphicScenePlanItem,
-  ReelSlideScriptItem,
   SuggestedTopicItem,
   syncMotionGraphicsFromVoice,
 } from '../content/textGenerator.service.js';
@@ -269,8 +261,7 @@ export interface PostDraftPreview {
   caption: string;
   headline: string;
   voiceoverScript?: string;
-  reelMode?: 'slides' | 'motion';
-  scenes?: ReelSlideScriptItem[];
+  reelMode?: 'motion';
   motionScenes?: MotionGraphicScenePlanItem[];
   aspectRatio?: ImageAspectRatio;
   imageDataUrl?: string;
@@ -292,7 +283,6 @@ export async function generateInAppPostPreview(params: {
   headlineMode?: 'clean' | 'ai_text';
   referenceImages?: string[];
   aspectRatio?: ImageAspectRatio;
-  reelMode?: 'slides' | 'motion';
   regenerateImageOnly?: boolean;
   existingCaption?: string;
   existingHeadline?: string;
@@ -344,38 +334,19 @@ export async function generateInAppPostPreview(params: {
   }
 
   if (params.postType === 'Reel') {
-    if (params.reelMode === 'motion') {
-      const motionDraft = await generateMotionGraphicsScript({
-        brainContent: brain.content,
-        topic: cleanTopic,
-        instructions: params.instructions,
-      });
-      return {
-        postType: 'Reel',
-        reelMode: 'motion',
-        topic: cleanTopic,
-        caption: motionDraft.caption,
-        headline: cleanTopic,
-        voiceoverScript: motionDraft.voiceoverScript,
-        motionScenes: motionDraft.motionScenes,
-      };
-    }
-
-    const reelDraft = await generateReelVoiceScript({
+    const motionDraft = await generateMotionGraphicsScript({
       brainContent: brain.content,
       topic: cleanTopic,
       instructions: params.instructions,
-      visualStyle: params.visualStyle,
-      colorMood: params.colorMood,
     });
     return {
       postType: 'Reel',
-      reelMode: 'slides',
+      reelMode: 'motion',
       topic: cleanTopic,
-      caption: reelDraft.caption,
+      caption: motionDraft.caption,
       headline: cleanTopic,
-      voiceoverScript: reelDraft.voiceoverScript,
-      scenes: reelDraft.scenes,
+      voiceoverScript: motionDraft.voiceoverScript,
+      motionScenes: motionDraft.motionScenes,
     };
   }
 
@@ -393,123 +364,6 @@ export async function generateInAppPostPreview(params: {
     caption: plan.caption,
     headline: plan.headline || '',
   };
-}
-
-export async function generateReelSlideScriptsInApp(params: {
-  tenantId: string;
-  workspaceId: string;
-  topic: string;
-  voiceoverScript: string;
-  slideCount?: number;
-  instructions?: string;
-  visualStyle?: string;
-  colorMood?: string;
-}): Promise<ReelSlideScriptItem[]> {
-  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
-    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
-  }
-  if (!params.topic.trim() || !params.voiceoverScript.trim()) {
-    throw new AppError('topic and voiceoverScript are required', 400, 'VALIDATION_ERROR');
-  }
-  const workspace = await WorkspaceConfig.findOne({
-    _id: params.workspaceId,
-    tenantId: params.tenantId,
-  });
-  if (!workspace) {
-    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
-  }
-  const brain = await resolveWorkspaceBrainContent(workspace, { tenantId: params.tenantId });
-  return generateReelSlidePlanFromVoice({
-    brainContent: brain.content,
-    topic: params.topic,
-    voiceoverScript: params.voiceoverScript,
-    slideCount: params.slideCount,
-    instructions: params.instructions,
-    visualStyle: params.visualStyle,
-    colorMood: params.colorMood,
-  });
-}
-
-export async function generateReelSlideImageInApp(params: {
-  tenantId: string;
-  workspaceId: string;
-  visualPrompt: string;
-}): Promise<{ imageUrl: string; imagePath: string; imageDataUrl?: string }> {
-  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
-    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
-  }
-  const workspace = await WorkspaceConfig.findOne({
-    _id: params.workspaceId,
-    tenantId: params.tenantId,
-  }).select('_id');
-  if (!workspace) {
-    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
-  }
-  return generateReelSlideImageAsset({
-    visualPrompt: params.visualPrompt,
-    aspectRatio: '9:16',
-  });
-}
-
-export async function renderReelStudioVideoInApp(params: {
-  tenantId: string;
-  workspaceId: string;
-  voiceoverScript: string;
-  voiceSpeed?: number;
-  transition?: ReelTransitionType;
-  defaultMotion?: ReelMotionEffect;
-  subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
-  hookOverlay?: ReelHookOverlayOptions;
-  colorLook?: ReelColorLook;
-  watermark?: {
-    imagePath?: string;
-    imageUrl?: string;
-    imageDataUrl?: string;
-    position?: ReelWatermarkOptions['position'];
-    opacity?: number;
-    size?: ReelWatermarkOptions['size'];
-  };
-  audioMix?: {
-    voiceVolume?: number;
-    musicVolume?: number;
-    musicPreset?: ReelMusicPreset;
-    musicPath?: string;
-    musicUrl?: string;
-  };
-  slides: Array<{
-    imagePath?: string;
-    imageUrl?: string;
-    imageDataUrl?: string;
-    narration?: string;
-    durationSec?: number;
-    motion?: ReelMotionEffect;
-    fitMode?: ReelFitMode;
-  }>;
-}): Promise<{ mediaUrl: string; mediaPath: string }> {
-  if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
-    throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
-  }
-  const workspace = await WorkspaceConfig.findOne({
-    _id: params.workspaceId,
-    tenantId: params.tenantId,
-  });
-  if (!workspace) {
-    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
-  }
-  const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
-  return renderReelPreviewAsset({
-    voiceoverScript: params.voiceoverScript,
-    voiceOverride,
-    voiceSpeed: params.voiceSpeed,
-    transition: params.transition,
-    defaultMotion: params.defaultMotion,
-    subtitleOptions: params.subtitleOptions,
-    hookOverlay: params.hookOverlay,
-    colorLook: params.colorLook,
-    watermark: params.watermark,
-    audioMix: params.audioMix,
-    slides: params.slides,
-  });
 }
 
 export async function generateMotionReelScriptsInApp(params: {

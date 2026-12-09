@@ -32,21 +32,16 @@ import {
   ReelAudioMixOptions,
   ReelCharacterLayoutPreset,
   ReelColorLook,
-  ReelFitMode,
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
-  ReelMotionEffect,
   ReelMotionStageMode,
   ReelMusicPreset,
-  ReelSlideRenderSpec,
   ReelSubtitleOptions,
   ReelSubtitleSegment,
-  ReelTransitionType,
   ReelWatermarkOptions,
   renderImageWithHeadlineOverlay,
   renderLongVideo,
   renderMotionGraphicsReel,
-  renderReelVideo,
   renderStoryMedia,
   trimSpeechClipAudio,
 } from './ffmpeg.service.js';
@@ -63,6 +58,7 @@ import {
 } from './imageGenerator.service.js';
 import {
   GeneratedPostPlan,
+  generateMotionGraphicsScript,
   generatePostPlan,
   getAvailableTextProvider,
 } from './textGenerator.service.js';
@@ -497,44 +493,6 @@ function isAllowedManagedSlideUrl(rawUrl: string): boolean {
   return false;
 }
 
-/**
- * Generates a lightweight 9:16 Runware slide JPEG stored on managed storage (/uploads or R2)
- * so Step 3 previews load quickly and Step 4 rendering needs zero base64 re-upload.
- */
-export async function generateReelSlideImageAsset(params: {
-  visualPrompt: string;
-  aspectRatio?: ImageAspectRatio;
-}): Promise<{ imageUrl: string; imagePath: string; imageDataUrl?: string }> {
-  const prompt = params.visualPrompt.trim();
-  if (!prompt) {
-    throw new AppError('visualPrompt is required to generate a slide image', 400, 'VALIDATION_ERROR');
-  }
-  const img = await generateImage({
-    prompt,
-    aspectRatio: params.aspectRatio || '9:16',
-    outputFormat: 'JPG',
-  });
-
-  let imageDataUrl: string | undefined;
-  const localPath = resolveManagedMediaLocalPath(img.filePath, img.publicUrl);
-  if (localPath) {
-    try {
-      const buf = await fs.readFile(localPath);
-      if (buf.byteLength > 0 && buf.byteLength <= 1_500_000) {
-        imageDataUrl = `data:image/jpeg;base64,${buf.toString('base64')}`;
-      }
-    } catch {
-      // Non-fatal: `imageUrl` still serves the generated image
-    }
-  }
-
-  return {
-    imageUrl: img.publicUrl,
-    imagePath: img.filePath,
-    ...(imageDataUrl ? { imageDataUrl } : {}),
-  };
-}
-
 async function synthesizeReelAudioTimeline(params: {
   cleanScript: string;
   items: Array<{ narration?: string; durationSec?: number }>;
@@ -602,184 +560,6 @@ async function synthesizeReelAudioTimeline(params: {
   );
   const sumWeights = weights.reduce((acc, w) => acc + w, 0) || 1;
   return { sceneDurationsSec: weights.map((w) => (totalDur * w) / sumWeights) };
-}
-
-/**
- * Synthesizes per-slide voiceover MP3s in parallel (with optional playback tempo adjustment)
- * so every slide visual & subtitle phrase locks tightly to real spoken audio boundaries.
- */
-export async function renderReelPreviewAsset(params: {
-  voiceoverScript: string;
-  voiceOverride?: TtsOverrideConfig;
-  voiceSpeed?: number;
-  transition?: ReelTransitionType;
-  defaultMotion?: ReelMotionEffect;
-  subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
-  hookOverlay?: ReelHookOverlayOptions;
-  colorLook?: ReelColorLook;
-  watermark?: {
-    imagePath?: string;
-    imageUrl?: string;
-    imageDataUrl?: string;
-    position?: ReelWatermarkOptions['position'];
-    opacity?: number;
-    size?: ReelWatermarkOptions['size'];
-  };
-  audioMix?: {
-    voiceVolume?: number;
-    musicVolume?: number;
-    musicPreset?: ReelMusicPreset;
-    musicPath?: string;
-    musicUrl?: string;
-  };
-  slides: Array<{
-    imagePath?: string;
-    imageUrl?: string;
-    imageDataUrl?: string;
-    narration?: string;
-    durationSec?: number;
-    motion?: ReelMotionEffect;
-    fitMode?: ReelFitMode;
-  }>;
-}): Promise<{ mediaUrl: string; mediaPath: string }> {
-  const cleanScript = params.voiceoverScript.trim();
-  if (!cleanScript) {
-    throw new AppError('voiceoverScript is required to render Reel video', 400, 'VALIDATION_ERROR');
-  }
-  if (!Array.isArray(params.slides) || params.slides.length === 0 || params.slides.length > 8) {
-    throw new AppError('Provide between 1 and 8 slides to render Reel video', 400, 'VALIDATION_ERROR');
-  }
-
-  const jobId = `studio-reel-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
-  const audioPath = path.join(tempDir, 'reel-voice.mp3');
-  const voiceSpeed =
-    typeof params.voiceSpeed === 'number' && Number.isFinite(params.voiceSpeed)
-      ? Math.min(1.25, Math.max(0.85, params.voiceSpeed))
-      : 1;
-
-  try {
-    const resolveSlideFrame = async (
-      slide: (typeof params.slides)[number],
-      index: number,
-    ): Promise<{ imagePath: string; weight: number }> => {
-      const narrationWords = slide.narration?.trim()
-        ? slide.narration.trim().split(/\s+/).length
-        : 0;
-      const weight =
-        narrationWords > 0
-          ? narrationWords
-          : typeof slide.durationSec === 'number' && slide.durationSec > 0
-            ? slide.durationSec
-            : 5;
-
-      const resolvedPath = await resolveManagedOrRemoteAsset({
-        localOrStoredPath: slide.imagePath,
-        url: slide.imageUrl,
-        imageDataUrl: slide.imageDataUrl,
-        fallbackExt: 'jpg',
-        prefix: `slide-${index}`,
-        tempDir,
-      });
-
-      if (!resolvedPath) {
-        throw new AppError(`Slide ${index + 1} image could not be resolved`, 400, 'VALIDATION_ERROR');
-      }
-      return { imagePath: resolvedPath, weight };
-    };
-
-    const resolveWatermarkPath = async (): Promise<string | null> => {
-      if (!params.watermark) return null;
-      return resolveManagedOrRemoteAsset({
-        localOrStoredPath: params.watermark.imagePath,
-        url: params.watermark.imageUrl,
-        imageDataUrl: params.watermark.imageDataUrl,
-        fallbackExt: 'png',
-        prefix: 'watermark-logo',
-        tempDir,
-      });
-    };
-
-    const resolveMusicPath = async (): Promise<string | null> => {
-      if (!params.audioMix?.musicPath && !params.audioMix?.musicUrl) return null;
-      return resolveManagedOrRemoteAsset({
-        localOrStoredPath: params.audioMix.musicPath,
-        url: params.audioMix.musicUrl,
-        fallbackExt: 'mp3',
-        prefix: 'bg-music',
-        tempDir,
-      });
-    };
-
-    const [resolvedFrames, audioTimeline, watermarkPath, customMusicPath] = await Promise.all([
-      Promise.all(params.slides.map((slide, idx) => resolveSlideFrame(slide, idx))),
-      synthesizeReelAudioTimeline({
-        cleanScript,
-        items: params.slides,
-        audioPath,
-        tempDir,
-        voiceSpeed,
-        voiceOverride: params.voiceOverride,
-      }),
-      resolveWatermarkPath(),
-      resolveMusicPath(),
-    ]);
-
-    const slideSpecs: ReelSlideRenderSpec[] = resolvedFrames.map((frame, idx) => ({
-      imagePath: frame.imagePath,
-      durationSec: audioTimeline.sceneDurationsSec[idx] || frame.weight,
-      motion: params.slides[idx]?.motion,
-      fitMode: params.slides[idx]?.fitMode,
-    }));
-
-    const filename = `${jobId}.mp4`;
-    const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
-    await renderReelVideo({
-      imagePaths: resolvedFrames.map((r) => r.imagePath),
-      audioPath,
-      subtitlesText: cleanScript,
-      outputPath,
-      tempDir,
-      sceneDurationsSec: audioTimeline.sceneDurationsSec,
-      slideSpecs,
-      transition: params.transition || 'fade',
-      defaultMotion: params.defaultMotion || 'auto',
-      subtitleOptions: {
-        ...params.subtitleOptions,
-        segments: audioTimeline.subtitleSegments,
-      },
-      hookOverlay: params.hookOverlay,
-      colorLook: params.colorLook,
-      watermark: watermarkPath
-        ? {
-            imagePath: watermarkPath,
-            position: params.watermark?.position,
-            opacity: params.watermark?.opacity,
-            size: params.watermark?.size,
-          }
-        : undefined,
-      audioMix: {
-        voiceVolume: params.audioMix?.voiceVolume,
-        musicVolume: params.audioMix?.musicVolume,
-        musicPreset: params.audioMix?.musicPreset,
-        musicPath: customMusicPath || undefined,
-      },
-      fastPreset: true,
-    });
-
-    const stored = await uploadMediaToObjectStorage({
-      filePath: outputPath,
-      key: `videos/${filename}`,
-      contentType: 'video/mp4',
-    });
-
-    return {
-      mediaUrl: stored.url,
-      mediaPath: stored.filePath,
-    };
-  } finally {
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-  }
 }
 
 const BUILT_IN_MOTION_CHARACTER_IDS = new Set([
@@ -1034,6 +814,43 @@ export async function generateContentForPost(params: {
   brainContent: string;
   voiceOverride?: TtsOverrideConfig;
 }): Promise<GeneratedContentOutput> {
+  if (params.postType === 'Reel') {
+    const motionDraft = await generateMotionGraphicsScript({
+      brainContent: params.brainContent,
+      topic: params.topic,
+    });
+    const rendered = await renderMotionGraphicsReelAsset({
+      voiceoverScript: motionDraft.voiceoverScript,
+      voiceOverride: params.voiceOverride,
+      stageMode: 'character',
+      layoutPreset: 'corner_middle',
+      backdropTheme: 'indigo_aurora',
+      scenes: motionDraft.motionScenes.map((sc, idx) => ({
+        ...sc,
+        presetCharacterId: `human-${String((idx % 50) + 1).padStart(2, '0')}`,
+        imageLayout: 'mascot',
+      })),
+    });
+    const reelPlan: GeneratedPostPlan = {
+      caption: motionDraft.caption,
+      voiceoverScript: motionDraft.voiceoverScript,
+      headline: params.topic,
+      provider: getAvailableTextProvider() || 'openrouter',
+    };
+    return {
+      postType: params.postType,
+      topic: params.topic,
+      caption: motionDraft.caption,
+      mediaPath: rendered.mediaPath,
+      mediaUrl: rendered.mediaUrl,
+      usedTextModel: '',
+      usedImageModel: '',
+      generationCostUsd: DEFAULT_TEXT_PLAN_EST_USD,
+      costIsEstimated: true,
+      plan: reelPlan,
+    };
+  }
+
   const plan = await generatePostPlan({
     brainContent: params.brainContent,
     postType: params.postType,
@@ -1231,43 +1048,6 @@ export async function generateContentForPost(params: {
         usedImageModel: genImg.model || '',
         generationCostUsd: (genImg.costUsd ?? 0) + DEFAULT_TEXT_PLAN_EST_USD,
         costIsEstimated: genImg.costIsEstimated !== false,
-        plan,
-      };
-    }
-
-    if (params.postType === 'Reel') {
-      const assets = await generateVideoFramesAndSpeech({
-        prefix: 'reel',
-        aspectRatio: '9:16',
-        defaultDurationSec: 8,
-      });
-
-      const filename = `reel-${jobId}.mp4`;
-      const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
-      await renderReelVideo({
-        imagePaths: assets.imagePaths,
-        audioPath: assets.audioPath,
-        subtitlesText: assets.narration,
-        outputPath,
-        tempDir,
-      });
-
-      const stored = await uploadMediaToObjectStorage({
-        filePath: outputPath,
-        key: `videos/${filename}`,
-        contentType: 'video/mp4',
-      });
-
-      return {
-        postType: params.postType,
-        topic: params.topic,
-        caption: plan.caption,
-        mediaPath: stored.filePath,
-        mediaUrl: stored.url,
-        usedTextModel: plan.model || '',
-        usedImageModel: assets.usedImgModel,
-        generationCostUsd: assets.totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
-        costIsEstimated: assets.anyEstimated,
         plan,
       };
     }

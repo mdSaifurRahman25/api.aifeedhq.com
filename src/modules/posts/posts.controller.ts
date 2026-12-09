@@ -6,12 +6,9 @@ import {
   executeInstantPostJobs,
   generateInAppPostPreview,
   generateMotionReelScriptsInApp,
-  generateReelSlideImageInApp,
-  generateReelSlideScriptsInApp,
   getDashboardMetrics,
   listPostLogs,
   renderMotionReelStudioVideoInApp,
-  renderReelStudioVideoInApp,
   scheduleBulkInAppPosts,
   suggestWorkspaceTopics,
   triggerManualPostSync,
@@ -23,14 +20,11 @@ import {
   MotionGraphicRenderScene,
   ReelCharacterLayoutPreset,
   ReelColorLook,
-  ReelFitMode,
   ReelHookOverlayOptions,
   ReelMotionBackdropTheme,
-  ReelMotionEffect,
   ReelMotionStageMode,
   ReelMusicPreset,
   ReelSubtitleOptions,
-  ReelTransitionType,
   ReelWatermarkOptions,
 } from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
@@ -200,7 +194,6 @@ export async function generatePostPreviewHandler(
       headlineMode?: 'clean' | 'ai_text';
       referenceImages?: string[];
       aspectRatio?: ImageAspectRatio;
-      reelMode?: 'slides' | 'motion';
       regenerateImageOnly?: boolean;
       existingCaption?: string;
       existingHeadline?: string;
@@ -228,7 +221,6 @@ export async function generatePostPreviewHandler(
       headlineMode: body.headlineMode,
       referenceImages: body.referenceImages,
       aspectRatio: body.aspectRatio,
-      reelMode: body.reelMode,
       regenerateImageOnly: body.regenerateImageOnly,
       existingCaption: body.existingCaption,
       existingHeadline: body.existingHeadline,
@@ -268,136 +260,6 @@ export async function uploadPostMediaHandler(
     sendApiSuccess(req, res, uploaded, 201);
   } catch (err) {
     sendControllerError(res, err, 'Failed to upload finalized studio media');
-  }
-}
-
-export async function generateReelSlideScriptsHandler(
-  req: Request,
-  res: Response,
-): Promise<void> {
-  try {
-    const body = (req.body || {}) as {
-      workspaceId?: string;
-      topic?: string;
-      voiceoverScript?: string;
-      slideCount?: number;
-      instructions?: string;
-      visualStyle?: string;
-      colorMood?: string;
-    };
-    if (!body.workspaceId || !body.topic?.trim() || !body.voiceoverScript?.trim()) {
-      throw new AppError(
-        'workspaceId, topic, and voiceoverScript are required',
-        400,
-        'VALIDATION_ERROR',
-      );
-    }
-    const scenes = await generateReelSlideScriptsInApp({
-      tenantId: req.tenant!.id,
-      workspaceId: body.workspaceId,
-      topic: body.topic,
-      voiceoverScript: body.voiceoverScript,
-      slideCount: body.slideCount,
-      instructions: body.instructions,
-      visualStyle: body.visualStyle,
-      colorMood: body.colorMood,
-    });
-    sendApiSuccess(req, res, { scenes });
-  } catch (err) {
-    sendControllerError(res, err, 'Failed to generate Reel slide scripts');
-  }
-}
-
-export async function generateReelSlideImageHandler(
-  req: Request,
-  res: Response,
-): Promise<void> {
-  try {
-    const body = (req.body || {}) as {
-      workspaceId?: string;
-      visualPrompt?: string;
-    };
-    if (!body.workspaceId || !body.visualPrompt?.trim()) {
-      throw new AppError(
-        'workspaceId and visualPrompt are required',
-        400,
-        'VALIDATION_ERROR',
-      );
-    }
-    const slide = await generateReelSlideImageInApp({
-      tenantId: req.tenant!.id,
-      workspaceId: body.workspaceId,
-      visualPrompt: body.visualPrompt,
-    });
-    sendApiSuccess(req, res, slide);
-  } catch (err) {
-    sendControllerError(res, err, 'Failed to generate Reel slide image');
-  }
-}
-
-export async function renderReelPreviewHandler(
-  req: Request,
-  res: Response,
-): Promise<void> {
-  try {
-    const body = (req.body || {}) as {
-      workspaceId?: string;
-      voiceoverScript?: string;
-      voiceSpeed?: number;
-      transition?: ReelTransitionType;
-      defaultMotion?: ReelMotionEffect;
-      subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
-      hookOverlay?: ReelHookOverlayOptions;
-      colorLook?: ReelColorLook;
-      watermark?: {
-        imagePath?: string;
-        imageUrl?: string;
-        imageDataUrl?: string;
-        position?: ReelWatermarkOptions['position'];
-        opacity?: number;
-        size?: ReelWatermarkOptions['size'];
-      };
-      audioMix?: {
-        voiceVolume?: number;
-        musicVolume?: number;
-        musicPreset?: ReelMusicPreset;
-        musicPath?: string;
-        musicUrl?: string;
-      };
-      slides?: Array<{
-        imagePath?: string;
-        imageUrl?: string;
-        imageDataUrl?: string;
-        narration?: string;
-        durationSec?: number;
-        motion?: ReelMotionEffect;
-        fitMode?: ReelFitMode;
-      }>;
-    };
-    if (!body.workspaceId || !body.voiceoverScript?.trim() || !Array.isArray(body.slides)) {
-      throw new AppError(
-        'workspaceId, voiceoverScript, and slides array are required',
-        400,
-        'VALIDATION_ERROR',
-      );
-    }
-    const rendered = await renderReelStudioVideoInApp({
-      tenantId: req.tenant!.id,
-      workspaceId: body.workspaceId,
-      voiceoverScript: body.voiceoverScript,
-      voiceSpeed: body.voiceSpeed,
-      transition: body.transition,
-      defaultMotion: body.defaultMotion,
-      subtitleOptions: body.subtitleOptions,
-      hookOverlay: body.hookOverlay,
-      colorLook: body.colorLook,
-      watermark: body.watermark,
-      audioMix: body.audioMix,
-      slides: body.slides,
-    });
-    sendApiSuccess(req, res, rendered, 201);
-  } catch (err) {
-    sendControllerError(res, err, 'Failed to render Reel preview video');
   }
 }
 

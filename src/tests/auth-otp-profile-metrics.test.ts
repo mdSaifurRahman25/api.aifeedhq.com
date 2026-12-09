@@ -56,7 +56,6 @@ import {
   getAudioDurationSec,
   renderImageWithHeadlineOverlay,
   renderMotionGraphicsReel,
-  renderReelVideo,
   resolveFfmpegBinary,
   trimSpeechClipAudio,
 } from '../modules/content/ffmpeg.service.js';
@@ -673,8 +672,6 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     try {
       const samplePng = path.join(tmpDir, 'sample.png');
       const renderedPng = path.join(tmpDir, 'out.png');
-      const silentAudio = path.join(tmpDir, 'voice.mp3');
-      const reelMp4 = path.join(tmpDir, 'reel.mp4');
       await promisify(execFile)(resolveFfmpegBinary(), [
         '-y',
         '-f',
@@ -694,61 +691,6 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       assert.equal(ok, true);
       const stat = await fs.stat(renderedPng);
       assert.ok(stat.size > 1000);
-
-      const sample2Png = path.join(tmpDir, 'sample2.png');
-      await promisify(execFile)(resolveFfmpegBinary(), [
-        '-y',
-        '-f',
-        'lavfi',
-        '-i',
-        'color=c=0x0f172a:s=900x500',
-        '-frames:v',
-        '1',
-        sample2Png,
-      ]);
-      await promisify(execFile)(resolveFfmpegBinary(), [
-        '-y',
-        '-f',
-        'lavfi',
-        '-i',
-        'anullsrc=r=24000:cl=mono',
-        '-t',
-        '4.0',
-        '-q:a',
-        '9',
-        '-acodec',
-        'libmp3lame',
-        silentAudio,
-      ]);
-      await renderReelVideo({
-        imagePaths: [samplePng, sample2Png],
-        audioPath: silentAudio,
-        subtitlesText: 'সুদের এই লুকানো ঝুঁকিগুলো। 0% EMI তে জানুন।',
-        outputPath: reelMp4,
-        tempDir: tmpDir,
-        transition: 'fade',
-        colorLook: 'warm',
-        hookOverlay: { text: 'জরুরি সতর্কতা: 0% EMI', style: 'banner', durationMode: 'intro' },
-        watermark: { imagePath: samplePng, position: 'top-right', opacity: 0.65, size: 'small' },
-        audioMix: { voiceVolume: 1.0, musicVolume: 0.15, musicPreset: 'ambient_warm' },
-        fastPreset: true,
-        slideSpecs: [
-          { imagePath: samplePng, durationSec: 2, motion: 'zoom_in', fitMode: 'cover' },
-          { imagePath: sample2Png, durationSec: 2, motion: 'pan_left', fitMode: 'blur-fit' },
-        ],
-        subtitleOptions: {
-          enabled: true,
-          size: 'large',
-          position: 'bottom',
-          style: 'pill',
-          segments: [
-            { text: 'সুদের এই লুকানো ঝুঁকিগুলো।', startSec: 0, endSec: 2 },
-            { text: '0% EMI তে জানুন।', startSec: 2, endSec: 4 },
-          ],
-        },
-      });
-      const reelStat = await fs.stat(reelMp4);
-      assert.ok(reelStat.size > 5000);
 
       const motionMp4 = path.join(tmpDir, 'test-motion-reel.mp4');
       const speechPulseAudio = path.join(tmpDir, 'pulse.mp3');
@@ -2313,69 +2255,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
     assert.equal(instantImgRes.json.data.job.status, 'Published');
     assert.equal(instantImgRes.json.data.job.fbPostId, 'fb_instant_img_456');
 
-    // Reel Studio Step 1 (one-shot voice + slide scripts) -> Step 2 (re-sync) -> Step 3 (slide JPG)
-    const reelPreviewRes = await apiRequest<{
-      ok: boolean;
-      data: {
-        preview: {
-          postType: string;
-          caption: string;
-          voiceoverScript?: string;
-          scenes?: Array<{ narration: string; visualPrompt: string; durationSec: number }>;
-        };
-      };
-    }>('/api/v1/posts/generate-preview', {
-      method: 'POST',
-      cookie,
-      tenantId,
-      body: {
-        workspaceId: ws.id,
-        postType: 'Reel',
-        topic: 'Emergency fund Reel strategy',
-      },
-    });
-    assert.equal(reelPreviewRes.status, 200, reelPreviewRes.rawText);
-    assert.equal(reelPreviewRes.json.data.preview.postType, 'Reel');
-    assert.ok(reelPreviewRes.json.data.preview.voiceoverScript?.includes('আয় ভাগ করুন'));
-    assert.equal(reelPreviewRes.json.data.preview.scenes?.length, 2);
-
-    const slideScriptsRes = await apiRequest<{
-      ok: boolean;
-      data: { scenes: Array<{ narration: string; visualPrompt: string; durationSec: number }> };
-    }>('/api/v1/posts/reel/slide-scripts', {
-      method: 'POST',
-      cookie,
-      tenantId,
-      body: {
-        workspaceId: ws.id,
-        topic: 'Emergency fund Reel strategy',
-        voiceoverScript: reelPreviewRes.json.data.preview.voiceoverScript,
-        slideCount: 2,
-      },
-    });
-    assert.equal(slideScriptsRes.status, 200, slideScriptsRes.rawText);
-    assert.equal(slideScriptsRes.json.data.scenes.length, 2);
-    assert.ok(slideScriptsRes.json.data.scenes[1].visualPrompt.includes('glass coin jar'));
-
-    const slideImageRes = await apiRequest<{
-      ok: boolean;
-      data: { imageUrl: string; imagePath: string; imageDataUrl?: string };
-    }>('/api/v1/posts/reel/slide-image', {
-      method: 'POST',
-      cookie,
-      tenantId,
-      body: {
-        workspaceId: ws.id,
-        visualPrompt: slideScriptsRes.json.data.scenes[0].visualPrompt,
-      },
-    });
-    assert.equal(slideImageRes.status, 200, slideImageRes.rawText);
-    assert.ok(slideImageRes.json.data.imageUrl);
-    assert.ok(slideImageRes.json.data.imageDataUrl?.startsWith('data:image/jpeg;base64,'));
-    if (slideImageRes.json.data.imagePath && !slideImageRes.json.data.imagePath.startsWith('r2:')) {
-      await fs.rm(slideImageRes.json.data.imagePath, { force: true }).catch(() => undefined);
-    }
-
+    // Reel Studio Step 1 defaults directly to Motion Graphics Character Reel -> audio upload -> motion scene sync
     const audioUploadRes = await apiRequest<{
       ok: boolean;
       data: { mediaUrl: string; mediaPath: string };
@@ -2394,7 +2274,7 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       await fs.rm(audioUploadRes.json.data.mediaPath, { force: true }).catch(() => undefined);
     }
 
-    // Motion Graphics Reel mode: preview + re-sync cards endpoint
+    // Motion Graphics Reel mode (default for Reel without needing reelMode flag): preview + re-sync cards endpoint
     const motionPreviewRes = await apiRequest<{
       ok: boolean;
       data: {
@@ -2419,7 +2299,6 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       body: {
         workspaceId: ws.id,
         postType: 'Reel',
-        reelMode: 'motion',
         topic: 'Smart 50/30/20 motion graphics explainer',
       },
     });
