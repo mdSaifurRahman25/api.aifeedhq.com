@@ -26,6 +26,12 @@ import {
   renderReelPreviewAsset,
   saveUploadedStudioMedia,
 } from '../content/content.service.js';
+import {
+  ReelFitMode,
+  ReelMotionEffect,
+  ReelSubtitleOptions,
+  ReelTransitionType,
+} from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import {
   generatePostPlan,
@@ -402,12 +408,18 @@ export async function renderReelStudioVideoInApp(params: {
   tenantId: string;
   workspaceId: string;
   voiceoverScript: string;
+  voiceSpeed?: number;
+  transition?: ReelTransitionType;
+  defaultMotion?: ReelMotionEffect;
+  subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   slides: Array<{
     imagePath?: string;
     imageUrl?: string;
     imageDataUrl?: string;
     narration?: string;
     durationSec?: number;
+    motion?: ReelMotionEffect;
+    fitMode?: ReelFitMode;
   }>;
 }): Promise<{ mediaUrl: string; mediaPath: string }> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
@@ -424,6 +436,10 @@ export async function renderReelStudioVideoInApp(params: {
   return renderReelPreviewAsset({
     voiceoverScript: params.voiceoverScript,
     voiceOverride,
+    voiceSpeed: params.voiceSpeed,
+    transition: params.transition,
+    defaultMotion: params.defaultMotion,
+    subtitleOptions: params.subtitleOptions,
     slides: params.slides,
   });
 }

@@ -187,27 +187,126 @@ function stripEmojisAndHashtags(raw: string): string {
     .trim();
 }
 
-/**
- * Builds an ASS subtitle file tuned for 1080x1920 vertical Reels using HarfBuzz-shaped
- * Bengali font (`Hind Siliguri`) and Latin/numeric font (`Calibri` / `Carlito`).
- */
-export function buildReelAssContent(params: {
-  scriptText: string;
+export type ReelMotionEffect =
+  | 'auto'
+  | 'zoom_in'
+  | 'zoom_out'
+  | 'pan_left'
+  | 'pan_right'
+  | 'static';
+
+export type ReelTransitionType = 'fade' | 'slideleft' | 'wipeleft' | 'dissolve' | 'none';
+export type ReelFitMode = 'cover' | 'blur-fit';
+export type ReelSubtitleSize = 'medium' | 'large';
+export type ReelSubtitlePosition = 'bottom' | 'center';
+export type ReelSubtitleStyle = 'pill' | 'outline' | 'yellow';
+
+export interface ReelSubtitleSegment {
+  text: string;
+  startSec: number;
+  endSec: number;
+}
+
+export interface ReelSubtitleOptions {
+  enabled?: boolean;
+  size?: ReelSubtitleSize;
+  position?: ReelSubtitlePosition;
+  style?: ReelSubtitleStyle;
+  segments?: ReelSubtitleSegment[];
+}
+
+export interface ReelSlideRenderSpec {
+  imagePath: string;
   durationSec: number;
-  bengaliFont: string;
-  latinFont: string;
-}): string {
-  const cleaned = stripEmojisAndHashtags(params.scriptText);
-  const words = cleaned.split(/\s+/).filter(Boolean);
-  if (words.length === 0) {
-    return '';
+  motion?: ReelMotionEffect;
+  fitMode?: ReelFitMode;
+}
+
+/**
+ * Adjusts MP3 playback tempo uniformly using FFmpeg `atempo` (supports 0.85x to 1.25x).
+ */
+export async function adjustAudioTempo(params: {
+  inputPath: string;
+  outputPath: string;
+  speed: number;
+}): Promise<string> {
+  const clamped = Math.min(1.25, Math.max(0.85, params.speed));
+  if (Math.abs(clamped - 1) < 0.01) {
+    if (params.inputPath !== params.outputPath) {
+      await fs.copyFile(params.inputPath, params.outputPath);
+    }
+    return params.outputPath;
   }
+  await runFfmpeg([
+    '-y',
+    '-i',
+    params.inputPath,
+    '-filter:a',
+    `atempo=${clamped.toFixed(2)}`,
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    '128k',
+    params.outputPath,
+  ]);
+  return params.outputPath;
+}
+
+/**
+ * Joins multiple slide MP3 clips cleanly into one continuous narration MP3 track.
+ */
+export async function concatAudioClips(params: {
+  audioPaths: string[];
+  outputPath: string;
+}): Promise<string> {
+  if (params.audioPaths.length === 0) {
+    throw new Error('At least one audio clip is required to concatenate narration');
+  }
+  if (params.audioPaths.length === 1) {
+    if (params.audioPaths[0] !== params.outputPath) {
+      await fs.copyFile(params.audioPaths[0], params.outputPath);
+    }
+    return params.outputPath;
+  }
+  const inputArgs: string[] = [];
+  const normParts: string[] = [];
+  const concatInputs: string[] = [];
+  for (let i = 0; i < params.audioPaths.length; i += 1) {
+    inputArgs.push('-i', params.audioPaths[i]);
+    normParts.push(`[${i}:a]aresample=24000,aformat=sample_fmts=fltp:channel_layouts=mono[a${i}]`);
+    concatInputs.push(`[a${i}]`);
+  }
+  await runFfmpeg([
+    '-y',
+    ...inputArgs,
+    '-filter_complex',
+    `${normParts.join(';')};${concatInputs.join('')}concat=n=${params.audioPaths.length}:v=0:a=1[aout]`,
+    '-map',
+    '[aout]',
+    '-c:a',
+    'libmp3lame',
+    '-b:a',
+    '128k',
+    params.outputPath,
+  ]);
+  return params.outputPath;
+}
+
+function splitCaptionPhrasesWeighted(rawText: string): Array<{ text: string; weight: number }> {
+  const cleaned = stripEmojisAndHashtags(rawText);
+  const words = cleaned.split(/\s+/).filter(Boolean);
+  if (words.length === 0) return [];
 
   const chunks: string[] = [];
   let bucket: string[] = [];
   for (const word of words) {
     const candidate = bucket.length > 0 ? `${bucket.join(' ')} ${word}` : word;
-    if (bucket.length >= 4 || (bucket.length > 0 && candidate.length > 34)) {
+    const endsSentence = /[।?!.]$/.test(bucket[bucket.length - 1] || '');
+    const shouldSplit =
+      endsSentence ||
+      bucket.length >= 4 ||
+      (bucket.length > 0 && candidate.length > 30);
+    if (shouldSplit && bucket.length > 0) {
       chunks.push(bucket.join(' '));
       bucket = [word];
     } else {
@@ -218,15 +317,98 @@ export function buildReelAssContent(params: {
     chunks.push(bucket.join(' '));
   }
 
-  const sliceSec = Math.max(0.8, params.durationSec / chunks.length);
-  const dialogues = chunks.map((chunk, idx) => {
-    const start = idx * sliceSec;
-    const end = idx === chunks.length - 1 ? params.durationSec : (idx + 1) * sliceSec;
-    const wrapped = wrapHeadlineLines(chunk, 20, Number.POSITIVE_INFINITY)
-      .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
-      .join('\\N');
-    return `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},ReelCaption,,0,0,0,,${wrapped}`;
+  return chunks.map((text) => {
+    const bareLen = text.replace(/\s+/g, '').length;
+    const majorPauses = (text.match(/[।?!.]/g) || []).length * 7;
+    const minorPauses = (text.match(/[,;:—–-]/g) || []).length * 3.5;
+    return {
+      text,
+      weight: Math.max(3, bareLen + majorPauses + minorPauses),
+    };
   });
+}
+
+/**
+ * Builds an ASS subtitle file tuned for 1080x1920 vertical Reels using HarfBuzz-shaped
+ * Bengali font and Latin/numeric font, weighted by character density & punctuation pauses
+ * within each per-slide audio boundary.
+ */
+export function buildReelAssContent(params: {
+  scriptText: string;
+  durationSec: number;
+  bengaliFont: string;
+  latinFont: string;
+  subtitleOptions?: ReelSubtitleOptions;
+}): string {
+  if (params.subtitleOptions?.enabled === false) {
+    return '';
+  }
+
+  const segments: ReelSubtitleSegment[] =
+    params.subtitleOptions?.segments && params.subtitleOptions.segments.length > 0
+      ? params.subtitleOptions.segments.filter((s) => s.text.trim() && s.endSec > s.startSec)
+      : [{ text: params.scriptText, startSec: 0, endSec: params.durationSec }];
+
+  const dialogues: string[] = [];
+  for (let segIdx = 0; segIdx < segments.length; segIdx += 1) {
+    const seg = segments[segIdx];
+    const phrases = splitCaptionPhrasesWeighted(seg.text);
+    if (phrases.length === 0) continue;
+
+    const segStart = Math.max(0, seg.startSec + (segIdx === 0 ? 0.04 : 0));
+    const segEnd = Math.max(segStart + 0.3, seg.endSec - 0.04);
+    const segSpan = segEnd - segStart;
+    const totalWeight = phrases.reduce((acc, p) => acc + p.weight, 0) || 1;
+
+    let cursor = segStart;
+    for (let i = 0; i < phrases.length; i += 1) {
+      const phrase = phrases[i];
+      const phraseDur = (segSpan * phrase.weight) / totalWeight;
+      const start = cursor;
+      const end = i === phrases.length - 1 ? segEnd : Math.min(segEnd, cursor + phraseDur);
+      cursor = end;
+
+      const wrapped = wrapHeadlineLines(phrase.text, 19, Number.POSITIVE_INFINITY)
+        .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
+        .join('\\N');
+      dialogues.push(
+        `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},ReelCaption,,0,0,0,,${wrapped}`,
+      );
+    }
+  }
+
+  if (dialogues.length === 0) {
+    return '';
+  }
+
+  const sizeMode = params.subtitleOptions?.size || 'large';
+  const positionMode = params.subtitleOptions?.position || 'bottom';
+  const styleMode = params.subtitleOptions?.style || 'pill';
+
+  const fontSize = sizeMode === 'medium' ? 68 : 82;
+  const alignment = positionMode === 'center' ? 5 : 2;
+  const marginV = positionMode === 'center' ? 0 : 250;
+
+  let primaryColor = '&H00FFFFFF';
+  let outlineColor = '&H000B1120';
+  let backColor = '&HC80B1120';
+  let borderStyle = 3;
+  let outline = 15;
+  let shadow = 0;
+
+  if (styleMode === 'outline') {
+    borderStyle = 1;
+    outline = 5.0;
+    shadow = 2.2;
+    backColor = '&HA00B1120';
+  } else if (styleMode === 'yellow') {
+    primaryColor = '&H001AE5FF';
+    borderStyle = 3;
+    outline = 15;
+    shadow = 0;
+    outlineColor = '&H000B1120';
+    backColor = '&HD80B1120';
+  }
 
   return [
     '[Script Info]',
@@ -238,7 +420,7 @@ export function buildReelAssContent(params: {
     '',
     '[V4+ Styles]',
     'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: ReelCaption,${params.bengaliFont},70,&H00FFFFFF,&H000000FF,&H000B1120,&HA00B1120,-1,0,0,0,100,100,0,0,1,4.2,1.8,2,72,72,220,1`,
+    `Style: ReelCaption,${params.bengaliFont},${fontSize},${primaryColor},&H000000FF,${outlineColor},${backColor},-1,0,0,0,100,100,0,0,${borderStyle},${outline},${shadow},${alignment},68,68,${marginV},1`,
     '',
     '[Events]',
     'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
@@ -255,9 +437,53 @@ function buildAssFilterExpr(assPath: string): string {
     : `ass='${escapedAss}'`;
 }
 
+const AUTO_MOTION_CYCLE: readonly Exclude<ReelMotionEffect, 'auto' | 'static'>[] = [
+  'zoom_in',
+  'pan_right',
+  'zoom_out',
+  'pan_left',
+];
+
+function buildSlideMotionFilter(params: {
+  inputIdx: number;
+  outLabel: string;
+  durationSec: number;
+  motion: ReelMotionEffect;
+  fitMode: ReelFitMode;
+  fps: number;
+}): string {
+  const resolvedMotion =
+    params.motion === 'auto'
+      ? AUTO_MOTION_CYCLE[params.inputIdx % AUTO_MOTION_CYCLE.length]
+      : params.motion;
+
+  const frames = Math.max(params.fps, Math.round(params.durationSec * params.fps));
+  const den = Math.max(1, frames - 1);
+
+  const fitChain =
+    params.fitMode === 'blur-fit'
+      ? `[${params.inputIdx}:v]split[_bg${params.inputIdx}][_fg${params.inputIdx}];[_bg${params.inputIdx}]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,gblur=sigma=26[_bgb${params.inputIdx}];[_fg${params.inputIdx}]scale=1080:1920:force_original_aspect_ratio=decrease[_fgb${params.inputIdx}];[_bgb${params.inputIdx}][_fgb${params.inputIdx}]overlay=(W-w)/2:(H-h)/2,setsar=1`
+      : `[${params.inputIdx}:v]scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1`;
+
+  if (resolvedMotion === 'static') {
+    return `${fitChain},fps=${params.fps},trim=duration=${params.durationSec.toFixed(2)},setpts=PTS-STARTPTS,settb=AVTB,format=yuv420p[${params.outLabel}]`;
+  }
+
+  let zoomExpr = `z='1+0.12*(on/${den})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`;
+  if (resolvedMotion === 'zoom_out') {
+    zoomExpr = `z='1.12-0.12*(on/${den})':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`;
+  } else if (resolvedMotion === 'pan_right') {
+    zoomExpr = `z='1.12':x='(iw-iw/zoom)*(on/${den})':y='ih/2-(ih/zoom/2)'`;
+  } else if (resolvedMotion === 'pan_left') {
+    zoomExpr = `z='1.12':x='(iw-iw/zoom)*(1-on/${den})':y='ih/2-(ih/zoom/2)'`;
+  }
+
+  return `${fitChain},scale=1620:2880,zoompan=${zoomExpr}:d=${frames}:s=1080x1920:fps=${params.fps},setpts=PTS-STARTPTS,settb=AVTB,setsar=1,format=yuv420p[${params.outLabel}]`;
+}
+
 /**
- * Renders a vertical 1080x1920 (9:16) Reel `.mp4` with scene visuals, voiceover audio,
- * and HarfBuzz-shaped Bengali (`Hind Siliguri`) + Latin (`Calibri` / `Carlito`) ASS captions.
+ * Renders a vertical 1080x1920 (9:16) Reel `.mp4` with Ken Burns slide motion,
+ * crossfade/slide transitions, per-slide audio timing, and HarfBuzz ASS subtitles.
  */
 export async function renderReelVideo(params: {
   imagePaths: string[];
@@ -266,62 +492,131 @@ export async function renderReelVideo(params: {
   outputPath: string;
   tempDir: string;
   sceneDurationsSec?: number[];
+  slideSpecs?: ReelSlideRenderSpec[];
+  transition?: ReelTransitionType;
+  defaultMotion?: ReelMotionEffect;
+  subtitleOptions?: ReelSubtitleOptions;
   fastPreset?: boolean;
 }): Promise<string> {
-  if (params.imagePaths.length === 0) {
+  const baseSpecs: ReelSlideRenderSpec[] =
+    params.slideSpecs && params.slideSpecs.length > 0
+      ? params.slideSpecs
+      : params.imagePaths.map((imagePath, idx) => ({
+          imagePath,
+          durationSec: params.sceneDurationsSec?.[idx] || 1,
+          motion: params.defaultMotion || 'auto',
+          fitMode: 'cover',
+        }));
+
+  if (baseSpecs.length === 0) {
     throw new Error('At least one image is required to render a Reel');
   }
 
-  const durationSec = await getAudioDurationSec(params.audioPath);
-  const perImageSec = Math.max(2, durationSec / params.imagePaths.length);
-  const rawWeights =
-    Array.isArray(params.sceneDurationsSec) &&
-    params.sceneDurationsSec.length === params.imagePaths.length
-      ? params.sceneDurationsSec.map((d) => (typeof d === 'number' && d > 0 ? d : 1))
-      : null;
-  const totalWeight = rawWeights ? rawWeights.reduce((acc, w) => acc + w, 0) : 0;
+  const totalAudioDur = await getAudioDurationSec(params.audioPath);
+  const rawWeights = baseSpecs.map((s) => (typeof s.durationSec === 'number' && s.durationSec > 0 ? s.durationSec : 1));
+  const totalWeight = rawWeights.reduce((acc, w) => acc + w, 0) || 1;
+  const audioDurations = rawWeights.map((w) => Math.max(1.5, (totalAudioDur * w) / totalWeight));
 
-  const scenes = params.imagePaths.map((imagePath, idx) => ({
-    imagePath,
-    durationSec:
-      rawWeights && totalWeight > 0
-        ? Math.max(1.5, (durationSec * rawWeights[idx]) / totalWeight)
-        : perImageSec,
-  }));
+  const n = baseSpecs.length;
+  const transition: ReelTransitionType =
+    n >= 2 ? params.transition || 'fade' : 'none';
+  const minSlideDur = Math.min(...audioDurations);
+  const xfadeDur =
+    transition !== 'none'
+      ? Number(Math.min(0.4, Math.max(0.2, minSlideDur * 0.25)).toFixed(2))
+      : 0;
+  const halfFade = xfadeDur / 2;
 
-  const concatPath = path.join(params.tempDir, 'reel-concat.txt');
-  await writeConcatFile(scenes, concatPath);
+  const visualDurations = audioDurations.map((d, i) =>
+    transition !== 'none' ? d + (i === 0 || i === n - 1 ? halfFade : xfadeDur) : d,
+  );
 
   const overlayFonts = await getActiveOverlayFonts();
   const assContent = buildReelAssContent({
     scriptText: params.subtitlesText,
-    durationSec,
+    durationSec: totalAudioDur,
     bengaliFont: overlayFonts.bengaliFont,
     latinFont: overlayFonts.englishFont,
+    subtitleOptions: params.subtitleOptions,
   });
   const assPath = path.join(params.tempDir, 'reel-captions.ass');
-  let vf =
-    'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,format=yuv420p';
-
-  if (assContent) {
+  const hasSubs = Boolean(assContent);
+  if (hasSubs) {
     await fs.writeFile(assPath, assContent, 'utf8');
-    vf += `,${buildAssFilterExpr(assPath)}`;
+  }
+
+  const fps = 25;
+  const inputArgs: string[] = [];
+  const filterParts: string[] = [];
+
+  for (let i = 0; i < n; i += 1) {
+    const spec = baseSpecs[i];
+    const motion = spec.motion || params.defaultMotion || 'auto';
+    const resolvedMotion =
+      motion === 'auto' ? AUTO_MOTION_CYCLE[i % AUTO_MOTION_CYCLE.length] : motion;
+    if (resolvedMotion === 'static') {
+      inputArgs.push('-loop', '1', '-t', visualDurations[i].toFixed(2));
+    }
+    inputArgs.push('-i', spec.imagePath);
+
+    filterParts.push(
+      buildSlideMotionFilter({
+        inputIdx: i,
+        outLabel: `v${i}`,
+        durationSec: visualDurations[i],
+        motion,
+        fitMode: spec.fitMode || 'cover',
+        fps,
+      }),
+    );
+  }
+
+  const audioInputIdx = n;
+  inputArgs.push('-i', params.audioPath);
+
+  let videoOutLabel = 'v0';
+  if (n >= 2 && transition !== 'none') {
+    const xfadeType =
+      transition === 'slideleft' || transition === 'wipeleft' || transition === 'dissolve'
+        ? transition
+        : 'fade';
+    let cumAudio = audioDurations[0];
+    let prevLabel = 'v0';
+    for (let i = 1; i < n; i += 1) {
+      const offset = Math.max(0.1, cumAudio - halfFade);
+      const nextLabel = i === n - 1 ? 'vmerged' : `vx${i}`;
+      filterParts.push(
+        `[${prevLabel}][v${i}]xfade=transition=${xfadeType}:duration=${xfadeDur.toFixed(2)}:offset=${offset.toFixed(2)}[${nextLabel}]`,
+      );
+      prevLabel = nextLabel;
+      cumAudio += audioDurations[i];
+    }
+    videoOutLabel = 'vmerged';
+  } else if (n >= 2) {
+    const inputs = baseSpecs.map((_, i) => `[v${i}]`).join('');
+    filterParts.push(`${inputs}concat=n=${n}:v=1:a=0[vmerged]`);
+    videoOutLabel = 'vmerged';
+  }
+
+  if (hasSubs) {
+    filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)},format=yuv420p[vout]`);
+    videoOutLabel = 'vout';
+  } else {
+    filterParts.push(`[${videoOutLabel}]format=yuv420p[vout]`);
+    videoOutLabel = 'vout';
   }
 
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
   try {
     await runFfmpeg([
       '-y',
-      '-f',
-      'concat',
-      '-safe',
-      '0',
-      '-i',
-      concatPath,
-      '-i',
-      params.audioPath,
-      '-vf',
-      vf,
+      ...inputArgs,
+      '-filter_complex',
+      filterParts.join(';'),
+      '-map',
+      `[${videoOutLabel}]`,
+      '-map',
+      `${audioInputIdx}:a`,
       '-c:v',
       'libx264',
       '-preset',

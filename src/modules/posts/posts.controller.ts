@@ -16,6 +16,12 @@ import {
   updateQueuedInAppPost,
   uploadStudioMediaAsset,
 } from './posts.service.js';
+import {
+  ReelFitMode,
+  ReelMotionEffect,
+  ReelSubtitleOptions,
+  ReelTransitionType,
+} from '../content/ffmpeg.service.js';
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import { serializePostJob, serializePostLogs, serializeSyncSummary } from './posts.view.js';
 
@@ -314,12 +320,18 @@ export async function renderReelPreviewHandler(
     const body = (req.body || {}) as {
       workspaceId?: string;
       voiceoverScript?: string;
+      voiceSpeed?: number;
+      transition?: ReelTransitionType;
+      defaultMotion?: ReelMotionEffect;
+      subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
       slides?: Array<{
         imagePath?: string;
         imageUrl?: string;
         imageDataUrl?: string;
         narration?: string;
         durationSec?: number;
+        motion?: ReelMotionEffect;
+        fitMode?: ReelFitMode;
       }>;
     };
     if (!body.workspaceId || !body.voiceoverScript?.trim() || !Array.isArray(body.slides)) {
@@ -333,6 +345,10 @@ export async function renderReelPreviewHandler(
       tenantId: req.tenant!.id,
       workspaceId: body.workspaceId,
       voiceoverScript: body.voiceoverScript,
+      voiceSpeed: body.voiceSpeed,
+      transition: body.transition,
+      defaultMotion: body.defaultMotion,
+      subtitleOptions: body.subtitleOptions,
       slides: body.slides,
     });
     sendApiSuccess(req, res, rendered, 201);

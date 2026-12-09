@@ -546,12 +546,32 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     durationSec: 10,
     bengaliFont: 'Hind Siliguri',
     latinFont: 'Calibri',
+    subtitleOptions: {
+      enabled: true,
+      size: 'large',
+      position: 'bottom',
+      style: 'pill',
+      segments: [
+        { text: 'সুদের এই লুকানো ঝুঁকিগুলো', startSec: 0, endSec: 5 },
+        { text: '0% EMI তে ⚠️ #finance', startSec: 5, endSec: 10 },
+      ],
+    },
   });
   assert.match(reelAss, /PlayResX: 1080/);
   assert.match(reelAss, /PlayResY: 1920/);
-  assert.match(reelAss, /Style: ReelCaption,Hind Siliguri,/);
+  assert.match(reelAss, /Style: ReelCaption,Hind Siliguri,82,/);
   assert.match(reelAss, /\{\\fnCalibri\}0% EMI\{\\fnHind Siliguri\}/);
   assert.equal(/⚠️|#finance/.test(reelAss), false);
+  assert.equal(
+    buildReelAssContent({
+      scriptText: 'কিছু কথা',
+      durationSec: 4,
+      bengaliFont: 'Hind Siliguri',
+      latinFont: 'Calibri',
+      subtitleOptions: { enabled: false },
+    }),
+    '',
+  );
 
   assert.equal(
     resolveEdgeVoiceForText('ক্রেডিট কার্ডের লুকানো খরচ'),
@@ -594,6 +614,17 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       const stat = await fs.stat(renderedPng);
       assert.ok(stat.size > 1000);
 
+      const sample2Png = path.join(tmpDir, 'sample2.png');
+      await promisify(execFile)(resolveFfmpegBinary(), [
+        '-y',
+        '-f',
+        'lavfi',
+        '-i',
+        'color=c=0x0f172a:s=900x500',
+        '-frames:v',
+        '1',
+        sample2Png,
+      ]);
       await promisify(execFile)(resolveFfmpegBinary(), [
         '-y',
         '-f',
@@ -601,7 +632,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         '-i',
         'anullsrc=r=24000:cl=mono',
         '-t',
-        '2.5',
+        '4.0',
         '-q:a',
         '9',
         '-acodec',
@@ -609,11 +640,27 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         silentAudio,
       ]);
       await renderReelVideo({
-        imagePaths: [samplePng],
+        imagePaths: [samplePng, sample2Png],
         audioPath: silentAudio,
-        subtitlesText: 'সুদের এই লুকানো ঝুঁকিগুলো 0% EMI তে জানুন',
+        subtitlesText: 'সুদের এই লুকানো ঝুঁকিগুলো। 0% EMI তে জানুন।',
         outputPath: reelMp4,
         tempDir: tmpDir,
+        transition: 'fade',
+        fastPreset: true,
+        slideSpecs: [
+          { imagePath: samplePng, durationSec: 2, motion: 'zoom_in', fitMode: 'cover' },
+          { imagePath: sample2Png, durationSec: 2, motion: 'pan_left', fitMode: 'blur-fit' },
+        ],
+        subtitleOptions: {
+          enabled: true,
+          size: 'large',
+          position: 'bottom',
+          style: 'pill',
+          segments: [
+            { text: 'সুদের এই লুকানো ঝুঁকিগুলো।', startSec: 0, endSec: 2 },
+            { text: '0% EMI তে জানুন।', startSec: 2, endSec: 4 },
+          ],
+        },
       });
       const reelStat = await fs.stat(reelMp4);
       assert.ok(reelStat.size > 5000);

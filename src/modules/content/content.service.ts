@@ -19,7 +19,16 @@ import {
   resolveWorkspaceBrainContent,
 } from '../workspaces/workspaces.service.js';
 import {
+  adjustAudioTempo,
   checkFfmpegAvailable,
+  concatAudioClips,
+  getAudioDurationSec,
+  ReelFitMode,
+  ReelMotionEffect,
+  ReelSlideRenderSpec,
+  ReelSubtitleOptions,
+  ReelSubtitleSegment,
+  ReelTransitionType,
   renderImageWithHeadlineOverlay,
   renderLongVideo,
   renderReelVideo,
@@ -367,18 +376,24 @@ export async function generateReelSlideImageAsset(params: {
 }
 
 /**
- * Synthesizes voiceover MP3 in parallel with slide asset prep + renders synced 9:16 Reel MP4
- * using fast encoding preset so studio preview completes quickly.
+ * Synthesizes per-slide voiceover MP3s in parallel (with optional playback tempo adjustment)
+ * so every slide visual & subtitle phrase locks tightly to real spoken audio boundaries.
  */
 export async function renderReelPreviewAsset(params: {
   voiceoverScript: string;
   voiceOverride?: TtsOverrideConfig;
+  voiceSpeed?: number;
+  transition?: ReelTransitionType;
+  defaultMotion?: ReelMotionEffect;
+  subtitleOptions?: Omit<ReelSubtitleOptions, 'segments'>;
   slides: Array<{
     imagePath?: string;
     imageUrl?: string;
     imageDataUrl?: string;
     narration?: string;
     durationSec?: number;
+    motion?: ReelMotionEffect;
+    fitMode?: ReelFitMode;
   }>;
 }): Promise<{ mediaUrl: string; mediaPath: string }> {
   const cleanScript = params.voiceoverScript.trim();
@@ -392,6 +407,10 @@ export async function renderReelPreviewAsset(params: {
   const jobId = `studio-reel-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
   const audioPath = path.join(tempDir, 'reel-voice.mp3');
+  const voiceSpeed =
+    typeof params.voiceSpeed === 'number' && Number.isFinite(params.voiceSpeed)
+      ? Math.min(1.25, Math.max(0.85, params.voiceSpeed))
+      : 1;
 
   try {
     const resolveSlideFrame = async (
@@ -442,23 +461,99 @@ export async function renderReelPreviewAsset(params: {
       throw new AppError(`Slide ${index + 1} image could not be resolved`, 400, 'VALIDATION_ERROR');
     };
 
-    const [resolvedFrames] = await Promise.all([
+    const allSlidesHaveNarration = params.slides.every((s) => Boolean(s.narration?.trim()));
+
+    const buildMergedAudio = async (): Promise<{
+      sceneDurationsSec: number[];
+      subtitleSegments?: ReelSubtitleSegment[];
+    }> => {
+      if (allSlidesHaveNarration) {
+        const slideClips = await Promise.all(
+          params.slides.map(async (slide, idx) => {
+            const rawClip = path.join(tempDir, `slide-raw-${idx}.mp3`);
+            const pacedClip = path.join(tempDir, `slide-paced-${idx}.mp3`);
+            await synthesizeSpeech(slide.narration!.trim(), rawClip, params.voiceOverride);
+            const finalClip = await adjustAudioTempo({
+              inputPath: rawClip,
+              outputPath: pacedClip,
+              speed: voiceSpeed,
+            });
+            const dur = await getAudioDurationSec(finalClip);
+            return { finalClip, dur, narration: slide.narration!.trim() };
+          }),
+        );
+
+        await concatAudioClips({
+          audioPaths: slideClips.map((c) => c.finalClip),
+          outputPath: audioPath,
+        });
+
+        let cursor = 0;
+        const subtitleSegments: ReelSubtitleSegment[] = slideClips.map((clip) => {
+          const startSec = cursor;
+          const endSec = cursor + clip.dur;
+          cursor = endSec;
+          return {
+            text: clip.narration,
+            startSec,
+            endSec,
+          };
+        });
+
+        return {
+          sceneDurationsSec: slideClips.map((c) => c.dur),
+          subtitleSegments,
+        };
+      }
+
+      const rawFull = path.join(tempDir, 'reel-voice-raw.mp3');
+      await synthesizeSpeech(cleanScript, rawFull, params.voiceOverride);
+      await adjustAudioTempo({
+        inputPath: rawFull,
+        outputPath: audioPath,
+        speed: voiceSpeed,
+      });
+      const totalDur = await getAudioDurationSec(audioPath);
+      const weights = params.slides.map((s) =>
+        s.narration?.trim()
+          ? s.narration.trim().split(/\s+/).length
+          : typeof s.durationSec === 'number' && s.durationSec > 0
+            ? s.durationSec
+            : 5,
+      );
+      const sumWeights = weights.reduce((acc, w) => acc + w, 0) || 1;
+      const sceneDurationsSec = weights.map((w) => (totalDur * w) / sumWeights);
+      return { sceneDurationsSec };
+    };
+
+    const [resolvedFrames, audioTimeline] = await Promise.all([
       Promise.all(params.slides.map((slide, idx) => resolveSlideFrame(slide, idx))),
-      synthesizeSpeech(cleanScript, audioPath, params.voiceOverride),
+      buildMergedAudio(),
     ]);
 
-    const imagePaths = resolvedFrames.map((r) => r.imagePath);
-    const sceneWeights = resolvedFrames.map((r) => r.weight);
+    const slideSpecs: ReelSlideRenderSpec[] = resolvedFrames.map((frame, idx) => ({
+      imagePath: frame.imagePath,
+      durationSec: audioTimeline.sceneDurationsSec[idx] || frame.weight,
+      motion: params.slides[idx]?.motion,
+      fitMode: params.slides[idx]?.fitMode,
+    }));
 
     const filename = `${jobId}.mp4`;
     const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
     await renderReelVideo({
-      imagePaths,
+      imagePaths: resolvedFrames.map((r) => r.imagePath),
       audioPath,
       subtitlesText: cleanScript,
       outputPath,
       tempDir,
-      sceneDurationsSec: sceneWeights,
+      sceneDurationsSec: audioTimeline.sceneDurationsSec,
+      slideSpecs,
+      transition: params.transition || 'fade',
+      defaultMotion: params.defaultMotion || 'auto',
+      subtitleOptions: {
+        ...params.subtitleOptions,
+        segments: audioTimeline.subtitleSegments,
+      },
       fastPreset: true,
     });
 
