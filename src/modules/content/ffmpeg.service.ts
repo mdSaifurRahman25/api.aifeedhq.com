@@ -222,10 +222,15 @@ export interface MotionGraphicRenderScene {
   narration: string;
   durationSec: number;
   imagePath?: string;
+  halfImagePath?: string;
   talkImagePath?: string;
   imageUrl?: string;
+  halfImageUrl?: string;
+  talkImageUrl?: string;
   imageDataUrl?: string;
+  halfImageDataUrl?: string;
   presetCharacterId?: string;
+  circleFrame?: boolean;
   imageLayout?: ReelMotionImageLayout;
 }
 
@@ -584,13 +589,13 @@ async function writeTransparentRgbaPng(
 }
 
 /**
- * Extracts frame-aligned (~66.7ms = 2 frames @ 30fps) RMS speech loudness buckets from an MP3 file
- * using a 4.5kHz FFmpeg PCM pipe so vocal frequencies (200Hz-2.2kHz) trigger exact mouth sync.
+ * Extracts frame-aligned (~66.7ms = 2 frames @ 30fps) 3-level speech intensity buckets:
+ *   0 = Closed (silence / pause), 1 = Half Open (soft/mid syllables), 2 = Full Open (peak syllables)
  */
-export async function extractSpeechSpeakingBuckets(
+export async function extractSpeechPoseLevels(
   audioPath: string,
   bucketSec = 2 / 30,
-): Promise<boolean[]> {
+): Promise<Array<0 | 1 | 2>> {
   try {
     const sampleRate = 4500;
     const { stdout } = await execFileAsync(
@@ -617,23 +622,81 @@ export async function extractSpeechSpeakingBuckets(
     }
 
     if (globalMax < 0.012) {
-      return rmsValues.map(() => false);
+      return rmsValues.map(() => 0);
     }
 
-    const threshold = Math.max(0.012, globalMax * 0.12);
+    const thresholdLow = Math.max(0.012, globalMax * 0.12);
+    const activeSorted = rmsValues.filter((r) => r > thresholdLow).sort((a, b) => a - b);
+    const midHigh =
+      activeSorted.length > 0
+        ? activeSorted[Math.min(activeSorted.length - 1, Math.floor(activeSorted.length * 0.55))]
+        : globalMax * 0.45;
+    const thresholdHigh = Math.max(thresholdLow * 1.75, midHigh);
+
     let openStreak = 0;
     return rmsValues.map((rms) => {
-      if (rms <= threshold) {
+      if (rms <= thresholdLow) {
         openStreak = 0;
-        return false;
+        return 0;
       }
-      // Natural syllable flap while speaking (~133ms open / ~67ms closed), snaps shut on pauses
       openStreak += 1;
-      return openStreak % 3 !== 0;
+      const beat = openStreak % 4;
+      if (rms >= thresholdHigh) {
+        // Emphasized vocal syllable: stay primarily full-open, touch half on syllable cadence
+        return beat === 0 ? 1 : 2;
+      }
+      // Moderate syllable: pivot gently around half-open with brief transitions
+      return beat === 0 ? 0 : beat === 3 ? 2 : 1;
     });
   } catch {
     return [];
   }
+}
+
+export async function extractSpeechSpeakingBuckets(
+  audioPath: string,
+  bucketSec = 2 / 30,
+): Promise<boolean[]> {
+  const levels = await extractSpeechPoseLevels(audioPath, bucketSec);
+  return levels.map((lvl) => lvl > 0);
+}
+
+/**
+ * Crops any portrait (with or without background) into a crisp anti-aliased RGBA circle
+ * with subtle dark backdrop fill and glowing ring border so it stands out cleanly on mobile reels.
+ */
+async function renderCircularPortraitPng(params: {
+  inputPath: string;
+  outputPath: string;
+  size: number;
+}): Promise<string> {
+  const s = Math.max(240, Math.round(params.size));
+  const cx = (s / 2).toFixed(1);
+  const rOuter = (s / 2 - 2).toFixed(1);
+  const rFeatherStart = (s / 2 - 4).toFixed(1);
+  const rRingInner = (s / 2 - 9).toFixed(1);
+  const distExpr = `sqrt((X-${cx})*(X-${cx})+(Y-${cx})*(Y-${cx}))`;
+
+  const filterGraph = [
+    `color=c=#0F172A:s=${s}x${s}:d=0.04,format=rgba[cbg]`,
+    `[0:v]scale=${s}:${s}:force_original_aspect_ratio=increase,crop=${s}:${s},format=rgba[cfg]`,
+    `[cbg][cfg]overlay=0:0[comp]`,
+    `[comp]geq=r='if(gt(${distExpr},${rRingInner}),min(255,r(X,Y)*0.22+218),r(X,Y))':g='if(gt(${distExpr},${rRingInner}),min(255,g(X,Y)*0.22+226),g(X,Y))':b='if(gt(${distExpr},${rRingInner}),255,b(X,Y))':a='if(gt(${distExpr},${rOuter}),0,if(gt(${distExpr},${rFeatherStart}),255*min(1,max(0,(${rOuter}-${distExpr})/2.0)),255))'[out]`,
+  ].join(';');
+
+  await runFfmpeg([
+    '-y',
+    '-i',
+    params.inputPath,
+    '-filter_complex',
+    filterGraph,
+    '-map',
+    '[out]',
+    '-frames:v',
+    '1',
+    params.outputPath,
+  ]);
+  return params.outputPath;
 }
 
 async function buildVoiceSyncedCharacterConcatFile(params: {
@@ -641,6 +704,7 @@ async function buildVoiceSyncedCharacterConcatFile(params: {
     startSec: number;
     endSec: number;
     imagePath?: string;
+    halfImagePath?: string;
     talkImagePath?: string;
   }>;
   audioPath: string;
@@ -656,7 +720,7 @@ async function buildVoiceSyncedCharacterConcatFile(params: {
   const fps = 30;
   const stepFrames = 2;
   const bucketSec = stepFrames / fps;
-  const speechBuckets = await extractSpeechSpeakingBuckets(params.audioPath, bucketSec);
+  const speechLevels = await extractSpeechPoseLevels(params.audioPath, bucketSec);
   const blankPng = path.join(params.tempDir, 'char-blank-520x620.png');
   await writeTransparentRgbaPng(blankPng, 520, 620);
 
@@ -694,16 +758,27 @@ async function buildVoiceSyncedCharacterConcatFile(params: {
       continue;
     }
 
+    const hasHalf = Boolean(sc.halfImagePath && existsSync(sc.halfImagePath));
+
     while (frameCursor < sceneEndFrame) {
       const sliceFrames = Math.min(stepFrames, sceneEndFrame - frameCursor);
       const midSec = (frameCursor + sliceFrames / 2) / fps;
       const bucketIdx = Math.floor(midSec / bucketSec);
-      const hasVoiceEnergy =
-        speechBuckets.length > 0
-          ? Boolean(speechBuckets[Math.min(speechBuckets.length - 1, Math.max(0, bucketIdx))])
-          : Math.floor(midSec / 0.133) % 3 !== 0;
-      const isMouthOpen = midSec < params.totalAudioDur - 0.04 && hasVoiceEnergy;
-      pushEntry(isMouthOpen ? sc.talkImagePath : sc.imagePath, sliceFrames);
+      const rawLevel: 0 | 1 | 2 =
+        speechLevels.length > 0
+          ? speechLevels[Math.min(speechLevels.length - 1, Math.max(0, bucketIdx))] ?? 0
+          : Math.floor(midSec / 0.133) % 3 === 0
+            ? 0
+            : 2;
+      const activeLevel: 0 | 1 | 2 = midSec < params.totalAudioDur - 0.04 ? rawLevel : 0;
+
+      let chosenFile = sc.imagePath;
+      if (activeLevel === 2) {
+        chosenFile = sc.talkImagePath;
+      } else if (activeLevel === 1) {
+        chosenFile = hasHalf && sc.halfImagePath ? sc.halfImagePath : sc.talkImagePath;
+      }
+      pushEntry(chosenFile, sliceFrames);
       frameCursor += sliceFrames;
     }
   }
@@ -1076,6 +1151,99 @@ export async function renderMotionGraphicsReel(params: {
     hookOverlay: params.hookOverlay,
   });
 
+  const hasCirclePortrait = timelineScenes.some((s) => Boolean(s.circleFrame));
+  const characterPlacement = (() => {
+    if (stageMode !== 'character') {
+      return {
+        w: 320,
+        h: 380,
+        xExpr: 'W-w-68',
+        yExpr: '1260-h+10*sin(2.6*t)',
+      };
+    }
+    if (hasCirclePortrait) {
+      if (layoutPreset === 'bottom_top') {
+        return {
+          w: 760,
+          h: 760,
+          xExpr: '(W-w)/2',
+          yExpr: 'H-h-160+8*sin(2.4*t)',
+        };
+      }
+      if (layoutPreset === 'corner_middle') {
+        return {
+          w: 580,
+          h: 580,
+          xExpr: 'W-w-36',
+          yExpr: 'H-h-125+7*sin(2.4*t)',
+        };
+      }
+      return {
+        w: 800,
+        h: 800,
+        xExpr: '(W-w)/2',
+        yExpr: '(H-h)/2-90+8*sin(2.4*t)',
+      };
+    }
+    if (layoutPreset === 'bottom_top') {
+      return {
+        w: 740,
+        h: 882,
+        xExpr: '(W-w)/2',
+        yExpr: 'H-h-145+9*sin(2.4*t)',
+      };
+    }
+    if (layoutPreset === 'corner_middle') {
+      return {
+        w: 560,
+        h: 668,
+        xExpr: 'W-w-36',
+        yExpr: 'H-h-120+8*sin(2.4*t)',
+      };
+    }
+    return {
+      w: 760,
+      h: 906,
+      xExpr: '(W-w)/2',
+      yExpr: '(H-h)/2-70+10*sin(2.4*t)',
+    };
+  })();
+
+  if (hasCirclePortrait) {
+    const circleCache = new Map<string, Promise<string>>();
+    const circleSize = Math.min(characterPlacement.w, characterPlacement.h);
+    const getOrBuildCircle = (srcPath?: string): Promise<string | undefined> => {
+      if (!srcPath || !existsSync(srcPath)) return Promise.resolve(undefined);
+      const cached = circleCache.get(srcPath);
+      if (cached) return cached;
+      const outFile = path.join(
+        params.tempDir,
+        `circle-${circleCache.size}-${circleSize}.png`,
+      );
+      const task = renderCircularPortraitPng({
+        inputPath: srcPath,
+        outputPath: outFile,
+        size: circleSize,
+      });
+      circleCache.set(srcPath, task);
+      return task;
+    };
+
+    await Promise.all(
+      timelineScenes.map(async (sc) => {
+        if (!sc.circleFrame) return;
+        const [cClosed, cHalf, cOpen] = await Promise.all([
+          getOrBuildCircle(sc.imagePath),
+          getOrBuildCircle(sc.halfImagePath),
+          getOrBuildCircle(sc.talkImagePath),
+        ]);
+        if (cClosed) sc.imagePath = cClosed;
+        if (cHalf) sc.halfImagePath = cHalf;
+        if (cOpen) sc.talkImagePath = cOpen;
+      }),
+    );
+  }
+
   const assPath = path.join(params.tempDir, 'motion-graphics.ass');
   await fs.writeFile(assPath, assContent, 'utf8');
 
@@ -1178,39 +1346,6 @@ export async function renderMotionGraphicsReel(params: {
 
   filterParts.push(`[${videoOutLabel}]${buildAssFilterExpr(assPath)}[vass]`);
   videoOutLabel = 'vass';
-
-  const characterPlacement = (() => {
-    if (stageMode !== 'character') {
-      return {
-        w: 320,
-        h: 380,
-        xExpr: 'W-w-68',
-        yExpr: '1260-h+10*sin(2.6*t)',
-      };
-    }
-    if (layoutPreset === 'bottom_top') {
-      return {
-        w: 740,
-        h: 882,
-        xExpr: '(W-w)/2',
-        yExpr: 'H-h-145+9*sin(2.4*t)',
-      };
-    }
-    if (layoutPreset === 'corner_middle') {
-      return {
-        w: 560,
-        h: 668,
-        xExpr: 'W-w-36',
-        yExpr: 'H-h-120+8*sin(2.4*t)',
-      };
-    }
-    return {
-      w: 760,
-      h: 906,
-      xExpr: '(W-w)/2',
-      yExpr: '(H-h)/2-70+10*sin(2.4*t)',
-    };
-  })();
 
   if (lipSyncInputIdx >= 0) {
     filterParts.push(

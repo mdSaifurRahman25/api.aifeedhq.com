@@ -11,6 +11,15 @@ export interface ISocialLinks {
   website?: string;
 }
 
+export interface ITalkingCharacter {
+  closedUrl?: string;
+  closedPath?: string;
+  halfUrl?: string;
+  halfPath?: string;
+  openUrl?: string;
+  openPath?: string;
+}
+
 export interface IUserProfile extends Document {
   userId: string;
   phone: string;
@@ -18,6 +27,7 @@ export interface IUserProfile extends Document {
   avatarUrl: string;
   timezone: string;
   socialLinks: ISocialLinks;
+  talkingCharacter: ITalkingCharacter;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -36,6 +46,18 @@ const socialLinksSchema = new Schema<ISocialLinks>(
   { _id: false },
 );
 
+const talkingCharacterSchema = new Schema<ITalkingCharacter>(
+  {
+    closedUrl: { type: String, default: '' },
+    closedPath: { type: String, default: '' },
+    halfUrl: { type: String, default: '' },
+    halfPath: { type: String, default: '' },
+    openUrl: { type: String, default: '' },
+    openPath: { type: String, default: '' },
+  },
+  { _id: false },
+);
+
 const userProfileSchema = new Schema<IUserProfile>(
   {
     userId: { type: String, required: true, unique: true, index: true },
@@ -44,6 +66,7 @@ const userProfileSchema = new Schema<IUserProfile>(
     avatarUrl: { type: String, default: '' },
     timezone: { type: String, default: '' },
     socialLinks: { type: socialLinksSchema, default: () => ({}) },
+    talkingCharacter: { type: talkingCharacterSchema, default: () => ({}) },
   },
   { timestamps: true },
 );

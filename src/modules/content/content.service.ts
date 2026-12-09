@@ -841,15 +841,40 @@ export async function renderMotionGraphicsReelAsset(params: {
       Promise.all(
         params.scenes.map(async (sc, idx) => {
           if (sc.imagePath || sc.imageUrl || sc.imageDataUrl) {
-            const p = await resolveManagedOrRemoteAsset({
-              localOrStoredPath: sc.imagePath,
-              url: sc.imageUrl,
-              imageDataUrl: sc.imageDataUrl,
-              fallbackExt: 'png',
-              prefix: `motion-img-${idx}`,
-              tempDir,
-            });
-            return { imagePath: p || undefined, talkImagePath: undefined };
+            const [resolvedClosed, resolvedHalf, resolvedOpen] = await Promise.all([
+              resolveManagedOrRemoteAsset({
+                localOrStoredPath: sc.imagePath,
+                url: sc.imageUrl,
+                imageDataUrl: sc.imageDataUrl,
+                fallbackExt: 'png',
+                prefix: `motion-img-${idx}-closed`,
+                tempDir,
+              }),
+              sc.halfImagePath || sc.halfImageUrl || sc.halfImageDataUrl
+                ? resolveManagedOrRemoteAsset({
+                    localOrStoredPath: sc.halfImagePath,
+                    url: sc.halfImageUrl,
+                    imageDataUrl: sc.halfImageDataUrl,
+                    fallbackExt: 'png',
+                    prefix: `motion-img-${idx}-half`,
+                    tempDir,
+                  })
+                : Promise.resolve(null),
+              sc.talkImagePath || sc.talkImageUrl
+                ? resolveManagedOrRemoteAsset({
+                    localOrStoredPath: sc.talkImagePath,
+                    url: sc.talkImageUrl,
+                    fallbackExt: 'png',
+                    prefix: `motion-img-${idx}-open`,
+                    tempDir,
+                  })
+                : Promise.resolve(null),
+            ]);
+            return {
+              imagePath: resolvedClosed || undefined,
+              halfImagePath: resolvedHalf || undefined,
+              talkImagePath: resolvedOpen || undefined,
+            };
           }
           if (isBuiltInCharacterId(sc.presetCharacterId)) {
             const charDir = path.resolve(process.cwd(), 'assets', 'characters');
@@ -869,9 +894,17 @@ export async function renderMotionGraphicsReelAsset(params: {
             } catch {
               resolvedTalk = undefined;
             }
-            return { imagePath: resolvedBase, talkImagePath: resolvedTalk };
+            return {
+              imagePath: resolvedBase,
+              halfImagePath: undefined,
+              talkImagePath: resolvedTalk,
+            };
           }
-          return { imagePath: undefined, talkImagePath: undefined };
+          return {
+            imagePath: undefined,
+            halfImagePath: undefined,
+            talkImagePath: undefined,
+          };
         }),
       ),
     ]);
@@ -879,6 +912,7 @@ export async function renderMotionGraphicsReelAsset(params: {
     const resolvedScenes = params.scenes.map((sc, idx) => ({
       ...sc,
       imagePath: resolvedSceneImages[idx]?.imagePath,
+      halfImagePath: resolvedSceneImages[idx]?.halfImagePath,
       talkImagePath: resolvedSceneImages[idx]?.talkImagePath,
       imageLayout:
         sc.imageLayout ||

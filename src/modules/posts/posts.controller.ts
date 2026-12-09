@@ -475,6 +475,7 @@ export async function renderMotionReelPreviewHandler(
       );
     }
     const rendered = await renderMotionReelStudioVideoInApp({
+      userId: req.auth?.user.id,
       tenantId: req.tenant!.id,
       workspaceId: body.workspaceId,
       voiceoverScript: body.voiceoverScript,

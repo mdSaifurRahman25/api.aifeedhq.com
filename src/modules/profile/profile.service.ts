@@ -6,7 +6,10 @@ import {
   updatePlatformUserName,
 } from '../../core/userLookup.js';
 import { AuthenticatedUser } from '../../middleware/requireAuth.js';
+import { saveUploadedStudioMedia } from '../content/content.service.js';
 import { ISocialLinks, IUserProfile, UserProfile } from './profile.model.js';
+
+export type TalkingCharacterPose = 'closed' | 'half' | 'open';
 
 export interface UpdateProfileInput {
   name?: string;
@@ -15,6 +18,7 @@ export interface UpdateProfileInput {
   avatarUrl?: string;
   timezone?: string;
   socialLinks?: ISocialLinks;
+  clearTalkingCharacter?: boolean;
 }
 
 function sanitizeString(val: unknown, maxLen: number): string | undefined {
@@ -124,6 +128,15 @@ export async function updateUserProfile(
     }
   }
 
+  if (input.clearTalkingCharacter === true) {
+    updateFields['talkingCharacter.closedUrl'] = '';
+    updateFields['talkingCharacter.closedPath'] = '';
+    updateFields['talkingCharacter.halfUrl'] = '';
+    updateFields['talkingCharacter.halfPath'] = '';
+    updateFields['talkingCharacter.openUrl'] = '';
+    updateFields['talkingCharacter.openPath'] = '';
+  }
+
   if (Object.keys(updateFields).length > 0) {
     await UserProfile.findOneAndUpdate(
       { userId: authUser.id },
@@ -132,5 +145,32 @@ export async function updateUserProfile(
     );
   }
 
+  return getUserProfile(authUser);
+}
+
+const VALID_POSES = new Set<TalkingCharacterPose>(['closed', 'half', 'open']);
+
+export async function uploadTalkingCharacterPose(
+  authUser: AuthenticatedUser,
+  params: { pose: TalkingCharacterPose; dataUrl: string },
+) {
+  if (!VALID_POSES.has(params.pose)) {
+    throw new AppError('pose must be one of closed, half, or open', 400, 'VALIDATION_ERROR');
+  }
+  const saved = await saveUploadedStudioMedia({
+    dataUrl: params.dataUrl,
+    postType: 'Image',
+  });
+  await UserProfile.findOneAndUpdate(
+    { userId: authUser.id },
+    {
+      $set: {
+        [`talkingCharacter.${params.pose}Url`]: saved.mediaUrl,
+        [`talkingCharacter.${params.pose}Path`]: saved.mediaPath,
+      },
+      $setOnInsert: { userId: authUser.id },
+    },
+    { upsert: true, returnDocument: 'after' },
+  );
   return getUserProfile(authUser);
 }

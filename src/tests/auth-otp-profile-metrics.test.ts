@@ -50,6 +50,7 @@ import {
   buildMotionGraphicsAssContent,
   buildReelAssContent,
   checkFfmpegAvailable,
+  extractSpeechPoseLevels,
   extractSpeechSpeakingBuckets,
   formatAssLineWithLanguageFonts,
   getAudioDurationSec,
@@ -307,6 +308,47 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
     patchProfRes.json.data.profile.socialLinks.linkedin,
     'https://linkedin.com/in/saifur',
   );
+
+  // Verify 3-pose talking presenter upload + clear in Profile
+  const tinyPngDataUrl =
+    'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+  for (const pose of ['closed', 'half', 'open'] as const) {
+    const poseRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        profile: {
+          talkingCharacter?: {
+            closedUrl?: string;
+            halfUrl?: string;
+            openUrl?: string;
+          };
+        };
+      };
+    }>('/api/v1/profile/character-pose', {
+      method: 'POST',
+      cookie: otpCookie,
+      body: { pose, dataUrl: tinyPngDataUrl },
+    });
+    assert.equal(poseRes.status, 201, poseRes.rawText);
+    const tc = poseRes.json.data.profile.talkingCharacter;
+    assert.ok(tc?.[`${pose}Url`], `Expected ${pose}Url to be saved`);
+  }
+  const clearPoseRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      profile: {
+        talkingCharacter?: { closedUrl?: string; halfUrl?: string; openUrl?: string };
+      };
+    };
+  }>('/api/v1/profile', {
+    method: 'PATCH',
+    cookie: otpCookie,
+    body: { clearTalkingCharacter: true },
+  });
+  assert.equal(clearPoseRes.status, 200);
+  assert.equal(clearPoseRes.json.data.profile.talkingCharacter?.closedUrl, '');
+  assert.equal(clearPoseRes.json.data.profile.talkingCharacter?.halfUrl, '');
+  assert.equal(clearPoseRes.json.data.profile.talkingCharacter?.openUrl, '');
 
   // 6. Dashboard Metrics endpoint (/api/v1/posts/metrics)
   const wsRes = await apiRequest<{
@@ -790,6 +832,37 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       const silentTailOpens = buckets.slice(26, 42).filter(Boolean).length;
       assert.ok(activeSpeechOpens >= 8, `Expected mouth to open during active speech, got ${activeSpeechOpens}`);
       assert.equal(silentTailOpens, 0, 'Expected mouth to remain shut during silence');
+
+      // Verify 3-pose circle presenter rendering (Closed + Half + Full Open with big circular crop)
+      const poseLevels = await extractSpeechPoseLevels(lipVoiceMp3);
+      assert.ok(poseLevels.some((l) => l === 1 || l === 2));
+      assert.equal(poseLevels.slice(26, 42).filter((l) => l !== 0).length, 0);
+
+      const circleMp4 = path.join(tmpDir, 'test-circle-presenter.mp4');
+      await renderMotionGraphicsReel({
+        scenes: [
+          {
+            headline: 'সার্কেল টেস্ট',
+            narration: 'তিন পোজের বড় সার্কেল প্রেজেন্টার টেস্ট।',
+            durationSec: 3,
+            imagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01.png'),
+            halfImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-02.png'),
+            talkImagePath: path.resolve(process.cwd(), 'assets', 'characters', 'human-01-talk.png'),
+            circleFrame: true,
+            imageLayout: 'mascot',
+          },
+        ],
+        audioPath: lipVoiceMp3,
+        sceneDurationsSec: [3],
+        fixedCardDurationSec: 0,
+        stageMode: 'character',
+        layoutPreset: 'center_bottom',
+        outputPath: circleMp4,
+        tempDir: tmpDir,
+        fastPreset: true,
+      });
+      const circleStat = await fs.stat(circleMp4);
+      assert.ok(circleStat.size > 5000);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }

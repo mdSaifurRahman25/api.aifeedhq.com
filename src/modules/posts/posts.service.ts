@@ -57,6 +57,7 @@ import {
 import { resolveWorkspaceVoiceOverride } from '../content/tts.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
+import { UserProfile } from '../profile/profile.model.js';
 import { Tenant } from '../tenants/tenants.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
@@ -543,6 +544,7 @@ export async function generateMotionReelScriptsInApp(params: {
 }
 
 export async function renderMotionReelStudioVideoInApp(params: {
+  userId?: string;
   tenantId: string;
   workspaceId: string;
   voiceoverScript: string;
@@ -581,6 +583,48 @@ export async function renderMotionReelStudioVideoInApp(params: {
   if (!workspace) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
+
+  let resolvedScenesInput = params.scenes;
+  const usesCustomProfile = params.scenes.some(
+    (sc) => sc.presetCharacterId === 'custom-profile',
+  );
+  if (usesCustomProfile) {
+    if (!params.userId) {
+      throw new AppError(
+        'Authenticated user session required to use Custom Profile Presenter.',
+        401,
+        'UNAUTHORIZED',
+      );
+    }
+    const profile = await UserProfile.findOne({ userId: params.userId }).lean();
+    const tc = profile?.talkingCharacter;
+    const hasClosed = Boolean(tc?.closedPath || tc?.closedUrl);
+    const hasOpen = Boolean(tc?.openPath || tc?.openUrl);
+    if (!tc || !hasClosed || !hasOpen) {
+      throw new AppError(
+        'Please upload your 3 presenter pose photos (Closed, Half Open, Full Open) in your Profile page first.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    resolvedScenesInput = params.scenes.map((sc) =>
+      sc.presetCharacterId === 'custom-profile'
+        ? {
+            ...sc,
+            presetCharacterId: undefined,
+            imagePath: tc.closedPath || undefined,
+            imageUrl: tc.closedUrl || undefined,
+            halfImagePath: tc.halfPath || undefined,
+            halfImageUrl: tc.halfUrl || undefined,
+            talkImagePath: tc.openPath || undefined,
+            talkImageUrl: tc.openUrl || undefined,
+            circleFrame: true,
+            imageLayout: 'mascot',
+          }
+        : sc,
+    );
+  }
+
   const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
   return renderMotionGraphicsReelAsset({
     voiceoverScript: params.voiceoverScript,
@@ -595,7 +639,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
     colorLook: params.colorLook,
     watermark: params.watermark,
     audioMix: params.audioMix,
-    scenes: params.scenes,
+    scenes: resolvedScenesInput,
   });
 }
 
