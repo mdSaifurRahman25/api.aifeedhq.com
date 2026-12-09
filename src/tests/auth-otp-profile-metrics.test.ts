@@ -309,7 +309,12 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
     'https://linkedin.com/in/saifur',
   );
 
-  // Verify 3-pose talking presenter upload + clear in Profile
+  // Verify 3-pose talking presenter upload (>100KB payload) + clear in Profile
+  const largeSampleBuf = await fs.readFile(
+    path.resolve(process.cwd(), 'assets', 'characters', 'human-01.png'),
+  );
+  const largePngDataUrl = `data:image/png;base64,${largeSampleBuf.toString('base64')}`;
+  assert.ok(largePngDataUrl.length > 120_000, 'Sample pose payload should exceed 100KB default limit');
   const tinyPngDataUrl =
     'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
   for (const pose of ['closed', 'half', 'open'] as const) {
@@ -327,7 +332,7 @@ test('Auth Email OTP verification, SMTP mailer hook, User Profile CRUD, and Dash
     }>('/api/v1/profile/character-pose', {
       method: 'POST',
       cookie: otpCookie,
-      body: { pose, dataUrl: tinyPngDataUrl },
+      body: { pose, dataUrl: pose === 'closed' ? largePngDataUrl : tinyPngDataUrl },
     });
     assert.equal(poseRes.status, 201, poseRes.rawText);
     const tc = poseRes.json.data.profile.talkingCharacter;

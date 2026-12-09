@@ -61,6 +61,10 @@ export function createApp(): Express {
     express.json({ limit: '16mb' }),
   );
   app.post(
+    ['/api/v1/profile/character-pose', '/api/profile/character-pose'],
+    express.json({ limit: '16mb' }),
+  );
+  app.post(
     ['/api/v1/posts/reel/audio/upload', '/api/posts/reel/audio/upload'],
     express.json({ limit: '18mb' }),
   );
