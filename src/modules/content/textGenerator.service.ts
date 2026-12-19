@@ -919,15 +919,21 @@ export async function generateTopicSuggestionsFromBrain(params: {
   preferredTypes?: PostType[];
 }): Promise<SuggestedTopicItem[]> {
   const systemPrompt = buildSystemPrompt(params.brainContent);
-  const count = Math.min(14, Math.max(1, Math.round(params.count || 7)));
+  const count = Math.min(14, Math.max(1, Math.round(params.count || 8)));
   const allowedTypes: PostType[] =
     params.preferredTypes && params.preferredTypes.length > 0
       ? params.preferredTypes
       : ['Text', 'Image', 'Reel', 'Story', 'Long_Video'];
 
+  const reelMixHint =
+    allowedTypes.includes('Reel') && count >= 4
+      ? 'Include at least 2 strong "Reel" topics (short vertical video explainers for 12:00 PM & 2:30 PM Reels) and vary the remaining formats naturally.'
+      : '';
+
   const userPrompt = [
     `Generate ${count} engaging, distinct social media post ideas strictly aligned with your brand instructions above.`,
     `Allowed postType values: ${allowedTypes.join(', ')}`,
+    ...(reelMixHint ? [reelMixHint] : []),
     '',
     'Return ONLY a JSON object with this exact shape:',
     '{"items": [{"postType": "Reel", "topic": "..."}]}',
