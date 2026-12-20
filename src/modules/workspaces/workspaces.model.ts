@@ -3,12 +3,14 @@ import mongoose, { Document, Model, Schema } from 'mongoose';
 export type WorkspaceVoiceStatus = 'none' | 'training' | 'ready' | 'failed';
 export type WorkspaceVoiceMode = 'platform_default' | 'catalog_preset' | 'cloned_brand';
 export type AiBrainSource = 'google_doc' | 'in_app';
+export type WorkspaceContentLanguage = 'bn' | 'en' | 'both';
 
 export interface IWorkspaceConfig extends Document {
   tenantId: string;
   userId: string;
   name: string;
   timezone: string;
+  contentLanguage: WorkspaceContentLanguage;
   googleSheetId: string;
   googleDocBrainId: string;
   aiBrainSource: AiBrainSource;
@@ -39,6 +41,11 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     userId: { type: String, required: true, index: true },
     name: { type: String, default: 'Primary Page' },
     timezone: { type: String, default: '' },
+    contentLanguage: {
+      type: String,
+      enum: ['bn', 'en', 'both'],
+      default: 'both',
+    },
     googleSheetId: { type: String, default: '' },
     googleDocBrainId: { type: String, default: '' },
     aiBrainSource: {

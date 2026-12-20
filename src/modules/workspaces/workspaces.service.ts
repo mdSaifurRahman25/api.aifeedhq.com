@@ -23,6 +23,7 @@ import {
   AiBrainSource,
   IWorkspaceConfig,
   WorkspaceConfig,
+  WorkspaceContentLanguage,
   WorkspaceVoiceMode,
 } from './workspaces.model.js';
 
@@ -30,6 +31,7 @@ export interface WorkspaceInputBody {
   workspaceId?: string;
   name?: string;
   timezone?: string;
+  contentLanguage?: WorkspaceContentLanguage;
   googleSheetId?: string;
   googleDocBrainId?: string;
   aiBrainSource?: AiBrainSource;
@@ -48,6 +50,7 @@ export interface WorkspaceInputBody {
 interface WorkspaceUpdateFields {
   name?: string;
   timezone?: string;
+  contentLanguage?: WorkspaceContentLanguage;
   googleSheetId?: string;
   googleDocBrainId?: string;
   aiBrainSource?: AiBrainSource;
@@ -94,6 +97,9 @@ function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
       );
     }
     updateFields.timezone = cleanTz;
+  }
+  if (body.contentLanguage === 'bn' || body.contentLanguage === 'en' || body.contentLanguage === 'both') {
+    updateFields.contentLanguage = body.contentLanguage;
   }
   if (typeof body.googleSheetId === 'string') {
     updateFields.googleSheetId = extractGoogleResourceId(body.googleSheetId);
@@ -215,6 +221,14 @@ export async function resolveWorkspaceBrainContent(
   const useInApp =
     Boolean(inAppText) || workspace?.aiBrainSource === 'in_app' || !docId;
 
+  const lang = workspace?.contentLanguage || 'both';
+  const langRuleBlock =
+    lang === 'bn'
+      ? '\n\n[WORKSPACE CONTENT LANGUAGE POLICY: BENGALI ONLY]\nWrite all generated posts, captions, voiceover scripts, and topic suggestions strictly in natural Bengali (বাংলা).'
+      : lang === 'en'
+        ? '\n\n[WORKSPACE CONTENT LANGUAGE POLICY: ENGLISH ONLY]\nWrite all generated posts, captions, voiceover scripts, and topic suggestions strictly in natural English.'
+        : '\n\n[WORKSPACE CONTENT LANGUAGE POLICY: BOTH BENGALI & ENGLISH]\nThis workspace publishes both standalone Bengali (বাংলা) content and standalone English content. Match the language of the given topic cleanly (do not awkwardly mix Bengali and English sentences inside the same post).';
+
   if (useInApp) {
     if (!inAppText) {
       throw new AppError(
@@ -228,7 +242,7 @@ export async function resolveWorkspaceBrainContent(
       source: 'in_app',
       documentId: 'in-app',
       title: `${workspace?.name || 'Workspace'} (In-App AI Brain)`,
-      content: inAppText,
+      content: `${inAppText}${langRuleBlock}`,
       fetchedAt: nowIso,
       expiresAt: nowIso,
       cached: false,
@@ -243,6 +257,7 @@ export async function resolveWorkspaceBrainContent(
   return {
     source: 'google_doc',
     ...brain,
+    content: `${brain.content}${langRuleBlock}`,
   };
 }
 
@@ -303,6 +318,7 @@ export async function createWorkspace(
     userId,
     name: (typeof fields.name === 'string' && fields.name) || 'Facebook Page',
     timezone: fields.timezone ?? '',
+    contentLanguage: fields.contentLanguage ?? 'both',
     googleSheetId: fields.googleSheetId ?? '',
     googleDocBrainId: fields.googleDocBrainId ?? '',
     aiBrainSource:

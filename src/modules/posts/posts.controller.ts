@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
+import { extractRequestTimeZone } from '../../core/timezone.js';
 import { PostType } from './posts.model.js';
 import {
   cancelQueuedInAppPost,
@@ -530,6 +531,7 @@ export async function getDashboardMetricsHandler(
     const metrics = await getDashboardMetrics({
       tenantId: req.tenant!.id,
       workspaceId,
+      timeZone: extractRequestTimeZone(req),
     });
     sendApiSuccess(req, res, metrics);
   } catch (err) {

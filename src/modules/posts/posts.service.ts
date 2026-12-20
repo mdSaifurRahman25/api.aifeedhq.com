@@ -10,7 +10,11 @@ import {
   enqueueRedisJobId,
   releaseDistributedLock,
 } from '../../core/locks.js';
-import { annotateMetaTokenExpiryError } from '../../core/timezone.js';
+import {
+  annotateMetaTokenExpiryError,
+  normalizeTimeZone,
+  parseZonedDateTime,
+} from '../../core/timezone.js';
 import { reservePostQuota } from '../billing/quota.service.js';
 import { ISocialChannel, SocialChannel } from '../channels/channels.model.js';
 import {
@@ -643,6 +647,7 @@ export async function suggestWorkspaceTopics(params: {
     brainContent: brain.content,
     count: params.count,
     preferredTypes: params.preferredTypes,
+    contentLanguage: workspace.contentLanguage || 'both',
   });
 }
 
@@ -1478,12 +1483,89 @@ export async function listPostLogs(
   return attachChannelNames(logs, channels);
 }
 
+export interface FormatCountBucket {
+  total: number;
+  Reel: number;
+  Long_Video: number;
+  Carousel: number;
+  Image: number;
+  Text: number;
+  Story: number;
+}
+
+function createEmptyFormatBucket(): FormatCountBucket {
+  return {
+    total: 0,
+    Reel: 0,
+    Long_Video: 0,
+    Carousel: 0,
+    Image: 0,
+    Text: 0,
+    Story: 0,
+  };
+}
+
+function hydrateFormatBucket(rows: Array<{ _id: string; count: number }> | undefined): FormatCountBucket {
+  const bucket = createEmptyFormatBucket();
+  for (const row of rows || []) {
+    bucket.total += row.count;
+    if (
+      row._id === 'Reel' ||
+      row._id === 'Long_Video' ||
+      row._id === 'Carousel' ||
+      row._id === 'Image' ||
+      row._id === 'Text' ||
+      row._id === 'Story'
+    ) {
+      bucket[row._id] = row.count;
+    }
+  }
+  return bucket;
+}
+
+function resolveDashboardPeriodBounds(timeZone?: string): {
+  monthStart: Date;
+  todayStart: Date;
+  yesterdayStart: Date;
+} {
+  const safeZone = normalizeTimeZone(timeZone, 'UTC');
+  const now = new Date();
+  const fmt = new Intl.DateTimeFormat('en-CA', {
+    timeZone: safeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  });
+  const parts = fmt.formatToParts(now);
+  const year = parts.find((p) => p.type === 'year')?.value || String(now.getUTCFullYear());
+  const month = parts.find((p) => p.type === 'month')?.value || String(now.getUTCMonth() + 1).padStart(2, '0');
+  const day = parts.find((p) => p.type === 'day')?.value || String(now.getUTCDate()).padStart(2, '0');
+
+  const todayDateStr = `${year}-${month}-${day}`;
+  const monthDateStr = `${year}-${month}-01`;
+  const todayStart = parseZonedDateTime(todayDateStr, '00:00', safeZone) || new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
+  const monthStart = parseZonedDateTime(monthDateStr, '00:00', safeZone) || new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+
+  // Compute yesterday's calendar date cleanly in the same timezone
+  const yRef = new Date(todayStart.getTime() - 12 * 60 * 60 * 1000);
+  const yParts = fmt.formatToParts(yRef);
+  const yYear = yParts.find((p) => p.type === 'year')?.value || year;
+  const yMonth = yParts.find((p) => p.type === 'month')?.value || month;
+  const yDay = yParts.find((p) => p.type === 'day')?.value || day;
+  const yesterdayStart =
+    parseZonedDateTime(`${yYear}-${yMonth}-${yDay}`, '00:00', safeZone) ||
+    new Date(todayStart.getTime() - 24 * 60 * 60 * 1000);
+
+  return { monthStart, todayStart, yesterdayStart };
+}
+
 /**
  * Aggregates post delivery, queue, channel, workspace, and auto-reply metrics for `/dashboard`.
  */
 export async function getDashboardMetrics(params: {
   tenantId: string;
   workspaceId?: string;
+  timeZone?: string;
 }) {
   const postFilter: Record<string, unknown> = { tenantId: params.tenantId };
   const interactionFilter: Record<string, unknown> = { tenantId: params.tenantId };
@@ -1495,8 +1577,16 @@ export async function getDashboardMetrics(params: {
     channelFilter.workspaceId = wsId;
   }
 
+  const { monthStart, todayStart, yesterdayStart } = resolveDashboardPeriodBounds(
+    params.timeZone,
+  );
+  const earliestBound = new Date(
+    Math.min(monthStart.getTime(), yesterdayStart.getTime()),
+  );
+
   const [
     statusGroups,
+    publishedFormatFacets,
     interactionGroups,
     channels,
     workspacesCount,
@@ -1506,6 +1596,48 @@ export async function getDashboardMetrics(params: {
     PostLog.aggregate<{ _id: string; count: number }>([
       { $match: postFilter },
       { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]),
+    PostLog.aggregate<{
+      thisMonth: Array<{ _id: string; count: number }>;
+      today: Array<{ _id: string; count: number }>;
+      yesterday: Array<{ _id: string; count: number }>;
+    }>([
+      {
+        $match: {
+          ...postFilter,
+          status: 'Published',
+        },
+      },
+      {
+        $addFields: {
+          effectivePublishedAt: { $ifNull: ['$updatedAt', '$scheduledTime'] },
+        },
+      },
+      {
+        $match: {
+          effectivePublishedAt: { $gte: earliestBound },
+        },
+      },
+      {
+        $facet: {
+          thisMonth: [
+            { $match: { effectivePublishedAt: { $gte: monthStart } } },
+            { $group: { _id: '$postType', count: { $sum: 1 } } },
+          ],
+          today: [
+            { $match: { effectivePublishedAt: { $gte: todayStart } } },
+            { $group: { _id: '$postType', count: { $sum: 1 } } },
+          ],
+          yesterday: [
+            {
+              $match: {
+                effectivePublishedAt: { $gte: yesterdayStart, $lt: todayStart },
+              },
+            },
+            { $group: { _id: '$postType', count: { $sum: 1 } } },
+          ],
+        },
+      },
     ]),
     InteractionLog.aggregate<{ _id: string; count: number }>([
       { $match: interactionFilter },
@@ -1527,6 +1659,13 @@ export async function getDashboardMetrics(params: {
       .limit(5)
       .lean(),
   ]);
+
+  const facetRow = publishedFormatFacets[0];
+  const publishedByFormat = {
+    thisMonth: hydrateFormatBucket(facetRow?.thisMonth),
+    today: hydrateFormatBucket(facetRow?.today),
+    yesterday: hydrateFormatBucket(facetRow?.yesterday),
+  };
 
   const counts = {
     total: 0,
@@ -1568,6 +1707,7 @@ export async function getDashboardMetrics(params: {
 
   return {
     counts,
+    publishedByFormat,
     successRatePercent,
     interactions: {
       total: comments + messages,

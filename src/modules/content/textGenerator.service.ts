@@ -1079,6 +1079,7 @@ export async function generateTopicSuggestionsFromBrain(params: {
   brainContent: string;
   count?: number;
   preferredTypes?: PostType[];
+  contentLanguage?: 'bn' | 'en' | 'both';
 }): Promise<SuggestedTopicItem[]> {
   const systemPrompt = buildSystemPrompt(params.brainContent);
   const count = Math.min(14, Math.max(1, Math.round(params.count || 8)));
@@ -1092,9 +1093,18 @@ export async function generateTopicSuggestionsFromBrain(params: {
       ? 'Include at least 2 strong "Reel" topics (short vertical video explainers for 12:00 PM & 2:30 PM Reels) and vary the remaining formats naturally.'
       : '';
 
+  const lang = params.contentLanguage || 'both';
+  const languageDirective =
+    lang === 'bn'
+      ? 'STRICT CONTENT LANGUAGE RULE: Write 100% of suggested topics in natural Bengali (বাংলা script). Do NOT generate English-only topics.'
+      : lang === 'en'
+        ? 'STRICT CONTENT LANGUAGE RULE: Write 100% of suggested topics in natural English. Do NOT write Bengali script.'
+        : 'STRICT CONTENT LANGUAGE RULE (Bilingual Channel): Generate a balanced mix of standalone Bengali (বাংলা) topics (~50%) and standalone English topics (~50%). Each individual topic must stay cleanly in ONE language (either fully Bengali OR fully English — never mix Bengali and English sentences awkwardly inside the same topic).';
+
   const userPrompt = [
     `Generate ${count} engaging, distinct social media post ideas strictly aligned with your brand instructions above.`,
     `Allowed postType values: ${allowedTypes.join(', ')}`,
+    languageDirective,
     ...(reelMixHint ? [reelMixHint] : []),
     '',
     'Return ONLY a JSON object with this exact shape:',

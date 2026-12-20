@@ -27,6 +27,7 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
       id: '',
       name: 'Primary Page',
       timezone: '',
+      contentLanguage: 'both' as const,
       googleSheetId: defaultSheetId,
       googleDocBrainId: defaultDocBrainId,
       aiBrainSource: 'in_app' as const,
@@ -67,6 +68,10 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     id: doc._id.toString(),
     name: doc.name || 'Primary Page',
     timezone: doc.timezone || '',
+    contentLanguage:
+      doc.contentLanguage === 'bn' || doc.contentLanguage === 'en' || doc.contentLanguage === 'both'
+        ? doc.contentLanguage
+        : ('both' as const),
     googleSheetId: doc.googleSheetId || defaultSheetId,
     googleDocBrainId: doc.googleDocBrainId || defaultDocBrainId,
     aiBrainSource:
