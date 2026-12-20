@@ -81,9 +81,33 @@ export interface GeneratedContentOutput {
   mediaUrls?: string[];
   usedTextModel?: string;
   usedImageModel?: string;
+  usedTtsProvider?: string;
+  usedTtsVoice?: string;
   generationCostUsd?: number;
   costIsEstimated?: boolean;
   plan: GeneratedPostPlan;
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  mapper: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIndex < items.length) {
+        const current = nextIndex;
+        nextIndex += 1;
+        results[current] = await mapper(items[current], current);
+      }
+    }),
+  );
+
+  return results;
 }
 
 const DEFAULT_TEXT_PLAN_EST_USD = 0.0002;
@@ -507,6 +531,8 @@ async function synthesizeReelAudioTimeline(params: {
 }): Promise<{
   sceneDurationsSec: number[];
   subtitleSegments?: ReelSubtitleSegment[];
+  ttsProvider: string;
+  ttsVoice: string;
 }> {
   const allHaveNarration = params.items.every((s) => Boolean(s.narration?.trim()));
   if (allHaveNarration) {
@@ -515,7 +541,7 @@ async function synthesizeReelAudioTimeline(params: {
         const rawClip = path.join(params.tempDir, `slide-raw-${idx}.mp3`);
         const pacedClip = path.join(params.tempDir, `slide-paced-${idx}.mp3`);
         const narration = item.narration!.trim();
-        await synthesizeSpeech(narration, rawClip, params.voiceOverride);
+        const ttsRes = await synthesizeSpeech(narration, rawClip, params.voiceOverride);
         const finalClip = await trimSpeechClipAudio({
           inputPath: rawClip,
           outputPath: pacedClip,
@@ -523,7 +549,7 @@ async function synthesizeReelAudioTimeline(params: {
           expectedText: narration,
         });
         const dur = await getAudioDurationSec(finalClip);
-        return { finalClip, dur, narration };
+        return { finalClip, dur, narration, ttsRes };
       }),
     );
 
@@ -540,14 +566,17 @@ async function synthesizeReelAudioTimeline(params: {
       return { text: clip.narration, startSec, endSec };
     });
 
+    const firstTts = slideClips[0]?.ttsRes;
     return {
       sceneDurationsSec: slideClips.map((c) => c.dur),
       subtitleSegments,
+      ttsProvider: firstTts?.provider || '',
+      ttsVoice: firstTts?.voice || '',
     };
   }
 
   const rawFull = path.join(params.tempDir, 'reel-voice-raw.mp3');
-  await synthesizeSpeech(params.cleanScript, rawFull, params.voiceOverride);
+  const ttsRes = await synthesizeSpeech(params.cleanScript, rawFull, params.voiceOverride);
   await trimSpeechClipAudio({
     inputPath: rawFull,
     outputPath: params.audioPath,
@@ -563,7 +592,11 @@ async function synthesizeReelAudioTimeline(params: {
         : 5,
   );
   const sumWeights = weights.reduce((acc, w) => acc + w, 0) || 1;
-  return { sceneDurationsSec: weights.map((w) => (totalDur * w) / sumWeights) };
+  return {
+    sceneDurationsSec: weights.map((w) => (totalDur * w) / sumWeights),
+    ttsProvider: ttsRes.provider,
+    ttsVoice: ttsRes.voice || '',
+  };
 }
 
 const BUILT_IN_MOTION_CHARACTER_IDS = new Set([
@@ -706,7 +739,7 @@ export async function renderMotionGraphicsReelAsset(params: {
     musicUrl?: string;
   };
   scenes: MotionGraphicRenderScene[];
-}): Promise<{ mediaUrl: string; mediaPath: string }> {
+}): Promise<{ mediaUrl: string; mediaPath: string; ttsProvider?: string; ttsVoice?: string }> {
   const cleanScript = params.voiceoverScript.trim();
   if (!cleanScript) {
     throw new AppError('voiceoverScript is required to render Motion Graphics Reel', 400, 'VALIDATION_ERROR');
@@ -930,6 +963,8 @@ export async function renderMotionGraphicsReelAsset(params: {
     return {
       mediaUrl: stored.url,
       mediaPath: stored.filePath,
+      ttsProvider: audioTimeline.ttsProvider,
+      ttsVoice: audioTimeline.ttsVoice,
     };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
@@ -976,6 +1011,8 @@ export async function generateContentForPost(params: {
       mediaUrl: rendered.mediaUrl,
       usedTextModel: '',
       usedImageModel: '',
+      usedTtsProvider: rendered.ttsProvider,
+      usedTtsVoice: rendered.ttsVoice,
       generationCostUsd: DEFAULT_TEXT_PLAN_EST_USD,
       costIsEstimated: true,
       plan: reelPlan,
@@ -1066,7 +1103,7 @@ export async function generateContentForPost(params: {
     aspectRatio: '9:16' | '16:9';
     defaultDurationSec: number;
   }) {
-    const scenes =
+    const allScenes =
       plan.scenes && plan.scenes.length > 0
         ? plan.scenes
         : [
@@ -1076,31 +1113,36 @@ export async function generateContentForPost(params: {
               durationSec: options.defaultDurationSec,
             },
           ];
+    const visualScenes = options.prefix === 'long' ? allScenes.slice(0, 12) : allScenes;
 
+    const voiceoverCandidate = plan.voiceoverScript?.trim() || '';
+    const scenesNarration = allScenes
+      .map((s) => s.narration)
+      .filter(Boolean)
+      .join(' ')
+      .trim();
     const narration =
-      plan.voiceoverScript?.trim() ||
-      scenes.map((s) => s.narration).filter(Boolean).join(' ') ||
-      plan.caption;
+      scenesNarration.length > voiceoverCandidate.length * 1.15
+        ? scenesNarration
+        : voiceoverCandidate || scenesNarration || plan.caption;
     const audioPath = path.join(tempDir, `${options.prefix}-voice.mp3`);
 
-    const [frameResults] = await Promise.all([
-      Promise.all(
-        scenes.map(async (scene, i) => {
-          const framePath = path.join(tempDir, `${options.prefix}-scene-${i}.png`);
-          const genImg = await generateImage({
-            prompt: scene.visualPrompt || params.topic,
-            aspectRatio: options.aspectRatio,
-            outputFilePath: framePath,
-          });
-          return {
-            imagePath: framePath,
-            durationSec: scene.durationSec || options.defaultDurationSec,
-            model: genImg.model || '',
-            costUsd: genImg.costUsd ?? 0,
-            costIsEstimated: genImg.costIsEstimated !== false,
-          };
-        }),
-      ),
+    const [frameResults, ttsResult] = await Promise.all([
+      mapWithConcurrency(visualScenes, options.prefix === 'long' ? 3 : 4, async (scene, i) => {
+        const framePath = path.join(tempDir, `${options.prefix}-scene-${i}.png`);
+        const genImg = await generateImage({
+          prompt: scene.visualPrompt || params.topic,
+          aspectRatio: options.aspectRatio,
+          outputFilePath: framePath,
+        });
+        return {
+          imagePath: framePath,
+          durationSec: scene.durationSec || options.defaultDurationSec,
+          model: genImg.model || '',
+          costUsd: genImg.costUsd ?? 0,
+          costIsEstimated: genImg.costIsEstimated !== false,
+        };
+      }),
       synthesizeSpeech(narration, audioPath, params.voiceOverride),
     ]);
 
@@ -1113,6 +1155,8 @@ export async function generateContentForPost(params: {
       audioPath,
       narration,
       usedImgModel: frameResults.find((r) => Boolean(r.model))?.model || '',
+      usedTtsProvider: ttsResult.provider,
+      usedTtsVoice: ttsResult.voice || '',
       totalImgCost: frameResults.reduce((sum, r) => sum + r.costUsd, 0),
       anyEstimated: frameResults.some((r) => r.costIsEstimated),
     };
@@ -1126,7 +1170,7 @@ export async function generateContentForPost(params: {
 
       if (voiceText) {
         const audioPath = path.join(tempDir, 'story-voice.mp3');
-        const [genImg] = await Promise.all([
+        const [genImg, ttsResult] = await Promise.all([
           generateImage({
             prompt,
             aspectRatio: '9:16',
@@ -1150,6 +1194,8 @@ export async function generateContentForPost(params: {
           mediaUrl: stored.url,
           usedTextModel: plan.model || '',
           usedImageModel: genImg.model || '',
+          usedTtsProvider: ttsResult.provider,
+          usedTtsVoice: ttsResult.voice || '',
           generationCostUsd: (genImg.costUsd ?? 0) + DEFAULT_TEXT_PLAN_EST_USD,
           costIsEstimated: genImg.costIsEstimated !== false,
           plan,
@@ -1187,7 +1233,7 @@ export async function generateContentForPost(params: {
     const assets = await generateVideoFramesAndSpeech({
       prefix: 'long',
       aspectRatio: '16:9',
-      defaultDurationSec: 10,
+      defaultDurationSec: 20,
     });
 
     const filename = `video-${jobId}.mp4`;
@@ -1213,6 +1259,8 @@ export async function generateContentForPost(params: {
       mediaUrl: stored.url,
       usedTextModel: plan.model || '',
       usedImageModel: assets.usedImgModel,
+      usedTtsProvider: assets.usedTtsProvider,
+      usedTtsVoice: assets.usedTtsVoice,
       generationCostUsd: assets.totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
       costIsEstimated: assets.anyEstimated,
       plan,

@@ -726,7 +726,7 @@ export async function cancelQueuedInAppPost(params: {
 
 /**
  * Atomically claims the next due `QUEUED` `PostLog` (or stale crashed `Processing` job whose
- * 5-minute lease expired) across concurrent worker instances.
+ * 10-minute lease expired) across concurrent worker instances.
  */
 export async function claimNextDuePostJob(
   workerId: string,
@@ -734,7 +734,7 @@ export async function claimNextDuePostJob(
   options?: { tenantId?: string },
 ): Promise<IPostLog | null> {
   const now = new Date();
-  const lockUntil = new Date(now.getTime() + 5 * 60 * 1000);
+  const lockUntil = new Date(now.getTime() + 10 * 60 * 1000);
 
   await PostLog.updateMany(
     {
@@ -796,7 +796,7 @@ export async function claimNextDuePostJob(
     const gotRedisLock = await acquireDistributedLock(
       `lock:postjob:${jobId}`,
       workerId,
-      300,
+      600,
     );
 
     if (gotRedisLock) {
@@ -869,6 +869,8 @@ export async function executeClaimedPostJob(
     let mediaUrls: string[] | undefined;
     let usedTextModel = job.usedTextModel || '';
     let usedImageModel = job.usedImageModel || '';
+    let usedTtsProvider = job.usedTtsProvider || '';
+    let usedTtsVoice = job.usedTtsVoice || '';
     let generationCostUsd = job.generationCostUsd || 0;
     let costIsEstimated = job.costIsEstimated ?? true;
 
@@ -899,6 +901,8 @@ export async function executeClaimedPostJob(
       }
       usedTextModel = generated.usedTextModel || usedTextModel;
       usedImageModel = generated.usedImageModel || usedImageModel;
+      usedTtsProvider = generated.usedTtsProvider || usedTtsProvider;
+      usedTtsVoice = generated.usedTtsVoice || usedTtsVoice;
       generationCostUsd = generated.generationCostUsd ?? generationCostUsd;
       costIsEstimated = generated.costIsEstimated ?? costIsEstimated;
     }
@@ -934,6 +938,8 @@ export async function executeClaimedPostJob(
     job.workerLockUntil = null;
     job.usedTextModel = usedTextModel;
     job.usedImageModel = usedImageModel;
+    job.usedTtsProvider = usedTtsProvider;
+    job.usedTtsVoice = usedTtsVoice;
     job.generationCostUsd = generationCostUsd;
     job.costIsEstimated = costIsEstimated;
     await job.save();
@@ -1290,6 +1296,8 @@ export async function syncWorkspacePosts(
                 errorLogs: '',
                 usedTextModel: generated.usedTextModel || '',
                 usedImageModel: generated.usedImageModel || '',
+                usedTtsProvider: generated.usedTtsProvider || '',
+                usedTtsVoice: generated.usedTtsVoice || '',
                 generationCostUsd: generated.generationCostUsd ?? 0,
                 costIsEstimated: generated.costIsEstimated !== false,
               },

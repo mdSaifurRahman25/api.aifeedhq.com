@@ -163,7 +163,7 @@ async function runFfmpeg(args: string[]): Promise<void> {
   const ffmpeg = resolveFfmpegBinary();
   await execFileAsync(ffmpeg, args, {
     maxBuffer: 10 * 1024 * 1024,
-    timeout: 240_000,
+    timeout: 360_000,
     killSignal: 'SIGKILL',
   });
 }

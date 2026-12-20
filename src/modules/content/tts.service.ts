@@ -100,39 +100,52 @@ async function synthesizeWithFishAudio(params: {
   const referenceId =
     params.referenceId.trim() || process.env.FISH_AUDIO_VOICE_ID?.trim() || '';
 
-  const payload: Record<string, unknown> = {
-    text: params.text,
-    format: 'mp3',
-    normalize: true,
-    temperature: parseClampedEnvFloat(process.env.FISH_AUDIO_TEMPERATURE, 0.4, 0.1, 1.0),
-    top_p: parseClampedEnvFloat(process.env.FISH_AUDIO_TOP_P, 0.7, 0.1, 1.0),
-    repetition_penalty: parseClampedEnvFloat(
-      process.env.FISH_AUDIO_REPETITION_PENALTY,
-      1.1,
-      0.9,
-      2.0,
-    ),
-    ...(referenceId ? { reference_id: referenceId } : {}),
+  const chunks = splitTextIntoSpeechChunks(params.text, 1800);
+  const synthesizeChunk = async (chunkText: string): Promise<Buffer> => {
+    const payload: Record<string, unknown> = {
+      text: chunkText,
+      format: 'mp3',
+      normalize: true,
+      temperature: parseClampedEnvFloat(process.env.FISH_AUDIO_TEMPERATURE, 0.4, 0.1, 1.0),
+      top_p: parseClampedEnvFloat(process.env.FISH_AUDIO_TOP_P, 0.7, 0.1, 1.0),
+      repetition_penalty: parseClampedEnvFloat(
+        process.env.FISH_AUDIO_REPETITION_PENALTY,
+        1.1,
+        0.9,
+        2.0,
+      ),
+      ...(referenceId ? { reference_id: referenceId } : {}),
+    };
+
+    const res = await fetch('https://api.fish.audio/v1/tts', {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+        model,
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(90_000),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Fish Audio TTS error (${res.status}): ${errText.slice(0, 300)}`);
+    }
+
+    return Buffer.from(await res.arrayBuffer());
   };
 
-  const res = await fetch('https://api.fish.audio/v1/tts', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-      model,
-    },
-    body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(45_000),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Fish Audio TTS error (${res.status}): ${errText.slice(0, 300)}`);
+  if (chunks.length === 1) {
+    await fs.writeFile(params.outputPath, await synthesizeChunk(chunks[0]));
+    return;
   }
 
-  const audioBuffer = Buffer.from(await res.arrayBuffer());
-  await fs.writeFile(params.outputPath, audioBuffer);
+  await synthesizeChunkedMp3({
+    chunks,
+    outputPath: params.outputPath,
+    synthesizeChunk,
+  });
 }
 
 async function synthesizeWithElevenLabs(params: {
@@ -147,29 +160,43 @@ async function synthesizeWithElevenLabs(params: {
   const modelId =
     params.modelId.trim() || process.env.ELEVENLABS_MODEL_ID || 'eleven_v3';
 
-  const res = await fetch(
-    `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'xi-api-key': apiKey,
+  const chunks = splitTextIntoSpeechChunks(params.text, 1800);
+  const synthesizeChunk = async (chunkText: string): Promise<Buffer> => {
+    const res = await fetch(
+      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'xi-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          text: chunkText,
+          model_id: modelId,
+          output_format: 'mp3_44100_128',
+        }),
+        signal: AbortSignal.timeout(90_000),
       },
-      body: JSON.stringify({
-        text: params.text,
-        model_id: modelId,
-        output_format: 'mp3_44100_128',
-      }),
-    },
-  );
+    );
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`ElevenLabs TTS error (${res.status}): ${errText.slice(0, 300)}`);
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`ElevenLabs TTS error (${res.status}): ${errText.slice(0, 300)}`);
+    }
+
+    return Buffer.from(await res.arrayBuffer());
+  };
+
+  if (chunks.length === 1) {
+    await fs.writeFile(params.outputPath, await synthesizeChunk(chunks[0]));
+    return;
   }
 
-  const audioBuffer = Buffer.from(await res.arrayBuffer());
-  await fs.writeFile(params.outputPath, audioBuffer);
+  await synthesizeChunkedMp3({
+    chunks,
+    outputPath: params.outputPath,
+    synthesizeChunk,
+  });
 }
 
 function getZeoToolBaseUrl(): string {
@@ -334,7 +361,7 @@ async function zeoToolFetchJson<T>(
     const res = await fetchWithNodeIpv4Fallback(url, {
       ...init,
       headers,
-      timeoutMs: 60_000,
+      timeoutMs: 90_000,
     });
 
     if (res.status === 429 && attempt === 0) {
@@ -376,7 +403,7 @@ async function zeoToolFetchJson<T>(
   );
 }
 
-function splitTextForZeoTool(text: string, maxChars = 4500): string[] {
+function splitTextIntoSpeechChunks(text: string, maxChars = 1600): string[] {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return [trimmed];
 
@@ -408,6 +435,46 @@ function splitTextForZeoTool(text: string, maxChars = 4500): string[] {
   return chunks.length > 0 ? chunks : [trimmed.slice(0, maxChars)];
 }
 
+async function synthesizeChunkedMp3(params: {
+  chunks: string[];
+  outputPath: string;
+  synthesizeChunk: (chunkText: string, partOutputPath: string) => Promise<Buffer | void>;
+}): Promise<void> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-tts-chunks-'));
+  try {
+    const partPaths: string[] = [];
+    for (let i = 0; i < params.chunks.length; i += 1) {
+      const partPath = path.join(tempDir, `part-${i}.mp3`);
+      const buf = await params.synthesizeChunk(params.chunks[i], partPath);
+      if (buf) {
+        await fs.writeFile(partPath, buf);
+      }
+      partPaths.push(partPath);
+    }
+
+    const listPath = path.join(tempDir, 'concat.txt');
+    const listContent = partPaths
+      .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
+      .join('\n');
+    await fs.writeFile(listPath, listContent, 'utf8');
+
+    await execFileAsync(resolveFfmpegBinary(), [
+      '-y',
+      '-f',
+      'concat',
+      '-safe',
+      '0',
+      '-i',
+      listPath,
+      '-c',
+      'copy',
+      params.outputPath,
+    ]);
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 async function synthesizeZeoToolChunkBuffer(params: {
   text: string;
   voiceId: string;
@@ -437,7 +504,7 @@ async function synthesizeZeoToolChunkBuffer(params: {
 
   const audioRes = await fetchWithNodeIpv4Fallback(
     resolveZeoToolAssetUrl(audioUrl),
-    { timeoutMs: 45_000 },
+    { timeoutMs: 60_000 },
   );
   if (audioRes.status < 200 || audioRes.status >= 300) {
     throw new AppError(
@@ -464,7 +531,7 @@ async function synthesizeWithZeoTool(params: {
     process.env.ZEOTOOL_TTS_MODEL?.trim() ||
     'eleven_v4';
 
-  const chunks = splitTextForZeoTool(params.text, 4500);
+  const chunks = splitTextIntoSpeechChunks(params.text, 1600);
   if (chunks.length === 1) {
     const buf = await synthesizeZeoToolChunkBuffer({
       text: chunks[0],
@@ -475,41 +542,16 @@ async function synthesizeWithZeoTool(params: {
     return;
   }
 
-  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-zt-tts-'));
-  try {
-    const partPaths: string[] = [];
-    for (let i = 0; i < chunks.length; i += 1) {
-      const partPath = path.join(tempDir, `part-${i}.mp3`);
-      const buf = await synthesizeZeoToolChunkBuffer({
-        text: chunks[i],
+  await synthesizeChunkedMp3({
+    chunks,
+    outputPath: params.outputPath,
+    synthesizeChunk: (chunkText) =>
+      synthesizeZeoToolChunkBuffer({
+        text: chunkText,
         voiceId,
         modelId,
-      });
-      await fs.writeFile(partPath, buf);
-      partPaths.push(partPath);
-    }
-
-    const listPath = path.join(tempDir, 'concat.txt');
-    const listContent = partPaths
-      .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
-      .join('\n');
-    await fs.writeFile(listPath, listContent, 'utf8');
-
-    await execFileAsync(resolveFfmpegBinary(), [
-      '-y',
-      '-f',
-      'concat',
-      '-safe',
-      '0',
-      '-i',
-      listPath,
-      '-c',
-      'copy',
-      params.outputPath,
-    ]);
-  } finally {
-    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
-  }
+      }),
+  });
 }
 
 /**
@@ -552,7 +594,7 @@ export async function listZeoToolClonedVoices(): Promise<ZeoToolClonedVoiceItem[
   return Array.isArray(data.voices) ? data.voices : [];
 }
 
-async function synthesizeWithEdgeTts(
+async function synthesizeSingleEdgeTtsChunk(
   text: string,
   outputPath: string,
   voice: string,
@@ -565,6 +607,31 @@ async function synthesizeWithEdgeTts(
   if (path.resolve(audioFilePath) !== path.resolve(outputPath)) {
     await fs.rename(audioFilePath, outputPath);
   }
+}
+
+async function synthesizeWithEdgeTts(
+  text: string,
+  outputPath: string,
+  voice: string,
+): Promise<void> {
+  const chunks = splitTextIntoSpeechChunks(text, 2200);
+  if (chunks.length === 1) {
+    await synthesizeSingleEdgeTtsChunk(chunks[0], outputPath, voice);
+    return;
+  }
+
+  await synthesizeChunkedMp3({
+    chunks,
+    outputPath,
+    synthesizeChunk: async (chunkText, partOutputPath) => {
+      const chunkDir = path.dirname(partOutputPath);
+      const chunkSubDir = path.join(chunkDir, path.basename(partOutputPath, '.mp3'));
+      await fs.mkdir(chunkSubDir, { recursive: true });
+      const rawChunkFile = path.join(chunkSubDir, 'audio.mp3');
+      await synthesizeSingleEdgeTtsChunk(chunkText, rawChunkFile, voice);
+      await fs.rename(rawChunkFile, partOutputPath);
+    },
+  });
 }
 
 /**

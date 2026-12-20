@@ -39,6 +39,8 @@ export interface IPostLog extends Document {
   attemptCount: number;
   usedTextModel: string;
   usedImageModel: string;
+  usedTtsProvider?: string;
+  usedTtsVoice?: string;
   generationCostUsd: number;
   costIsEstimated: boolean;
   mediaPurgedAt: Date | null;
@@ -84,6 +86,8 @@ const postLogSchema = new Schema<IPostLog>(
     attemptCount: { type: Number, default: 0 },
     usedTextModel: { type: String, default: '' },
     usedImageModel: { type: String, default: '' },
+    usedTtsProvider: { type: String, default: '' },
+    usedTtsVoice: { type: String, default: '' },
     generationCostUsd: { type: Number, default: 0 },
     costIsEstimated: { type: Boolean, default: true },
     mediaPurgedAt: { type: Date, default: null },

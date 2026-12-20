@@ -67,6 +67,7 @@ async function callOpenAiCompatible(
   model: string,
   messages: ChatMessage[],
   extraHeaders: Record<string, string> = {},
+  timeoutMs = 45_000,
 ): Promise<string> {
   const res = await fetch(url, {
     method: 'POST',
@@ -80,7 +81,7 @@ async function callOpenAiCompatible(
       messages,
       temperature: 0.7,
     }),
-    signal: AbortSignal.timeout(45_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!res.ok) {
@@ -98,7 +99,10 @@ async function callOpenAiCompatible(
   return content;
 }
 
-async function callGemini(messages: ChatMessage[]): Promise<string> {
+async function callGemini(
+  messages: ChatMessage[],
+  timeoutMs = 45_000,
+): Promise<string> {
   const apiKey = process.env.GEMINI_API_KEY!;
   const model = process.env.GEMINI_TEXT_MODEL || 'gemini-2.5-flash';
   const systemText = messages
@@ -125,7 +129,7 @@ async function callGemini(messages: ChatMessage[]): Promise<string> {
       contents,
       generationConfig: { temperature: 0.7 },
     }),
-    signal: AbortSignal.timeout(45_000),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 
   if (!res.ok) {
@@ -149,8 +153,10 @@ async function callGemini(messages: ChatMessage[]): Promise<string> {
 
 async function runTextCompletion(
   messages: ChatMessage[],
+  options?: { timeoutMs?: number },
 ): Promise<{ content: string; provider: TextProvider; model: string }> {
   const provider = getAvailableTextProvider();
+  const timeoutMs = options?.timeoutMs ?? 45_000;
   if (!provider) {
     throw new AiConfigError(
       'No AI text API key is configured. Set OPENROUTER_API_KEY, GEMINI_API_KEY, or DEEPSEEK_API_KEY in backend/.env.',
@@ -173,6 +179,7 @@ async function runTextCompletion(
           model,
           messages,
           { 'X-Title': 'AIFeedHQ' },
+          timeoutMs,
         );
         return { content, provider, model };
       } catch (err) {
@@ -197,13 +204,20 @@ async function runTextCompletion(
       process.env.DEEPSEEK_API_KEY!,
       model,
       messages,
+      {},
+      timeoutMs,
     );
     return { content, provider, model };
   }
 
   const geminiModel = process.env.GEMINI_TEXT_MODEL || 'gemini-2.0-flash';
-  const content = await callGemini(messages);
+  const content = await callGemini(messages, timeoutMs);
   return { content, provider, model: geminiModel };
+}
+
+function countSpokenWords(text?: string): number {
+  if (!text) return 0;
+  return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
 function parseJsonObject<T>(raw: string): T {
@@ -469,8 +483,13 @@ export async function generatePostPlan(params: {
     Reel: '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 5}]}',
     Story: '{"caption": "...", "headline": "...", "imagePrompt": "...", "voiceoverScript": "..."}',
     Long_Video:
-      '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 8}]}',
+      '{"caption": "...", "voiceoverScript": "500-750 word full 3-5 minute spoken narration...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 20}]}',
   };
+
+  const longVideoRule =
+    params.postType === 'Long_Video'
+      ? 'LONG VIDEO LENGTH & STRUCTURE (STRICT): This is a 3-to-5 minute (180-300 second) narrated deep-dive video. Write "voiceoverScript" as 500-750 spoken words (~3,500-5,500 characters in smooth natural spoken sentences with clear punctuation; NO emojis, NO hashtags, NO markdown symbols, NO stage directions like [Pause] or (Music)). Cover: (1) Strong Hook, (2) 3-4 detailed Core Breakdown sections with concrete realistic numbers/examples, (3) Common Mistakes, and (4) Action Plan & Outro. Also generate 8 to 12 distinct "scenes" (each with vivid English "visualPrompt", matching spoken "narration", and "durationSec" between 18 and 25 so all scenes span 180-300 seconds).'
+      : '';
 
   const visualRule =
     params.postType === 'Text'
@@ -497,6 +516,7 @@ export async function generatePostPlan(params: {
     extraInstructions,
     styleLine,
     moodLine,
+    longVideoRule,
     visualRule,
     textFormattingRule,
     '',
@@ -506,10 +526,13 @@ export async function generatePostPlan(params: {
     .filter(Boolean)
     .join('\n');
 
-  const { content, provider, model } = await runTextCompletion([
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userPrompt },
-  ]);
+  const { content, provider, model } = await runTextCompletion(
+    [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    params.postType === 'Long_Video' ? { timeoutMs: 90_000 } : undefined,
+  );
 
   let parsed: Omit<GeneratedPostPlan, 'provider'>;
   try {
@@ -525,6 +548,54 @@ export async function generatePostPlan(params: {
   const cleanCaption = sanitizeSocialPlainText(parsed.caption);
   if (!cleanCaption) {
     throw new Error('LLM output did not include valid caption text');
+  }
+
+  let resolvedVoiceoverScript =
+    typeof parsed.voiceoverScript === 'string' ? parsed.voiceoverScript.trim() : '';
+
+  if (params.postType === 'Long_Video') {
+    const joinedSceneNarration = Array.isArray(parsed.scenes)
+      ? parsed.scenes
+          .map((s) => (typeof s?.narration === 'string' ? s.narration.trim() : ''))
+          .filter(Boolean)
+          .join(' ')
+      : '';
+    if (countSpokenWords(joinedSceneNarration) > countSpokenWords(resolvedVoiceoverScript)) {
+      resolvedVoiceoverScript = joinedSceneNarration;
+    }
+    if (countSpokenWords(resolvedVoiceoverScript) < 340) {
+      try {
+        const expanded = await runTextCompletion(
+          [
+            { role: 'system', content: baseBrainPrompt },
+            {
+              role: 'user',
+              content: [
+                `Expand the following Long_Video draft script on "${params.topic}" into a complete, well-paced 3.5-to-4.5 minute spoken voiceover script (520 to 720 spoken words).`,
+                'Keep the exact persona, language, practical examples, and safety guardrails from the system instructions above.',
+                'Include: Hook, 3-4 detailed Core Breakdown sections with real-world examples, Common Mistakes, and Action Plan & Outro.',
+                'CRITICAL TTS RULES: Output ONLY the plain spoken voiceover text — NO JSON, NO Markdown (*, **, #), NO emojis, NO hashtags, and NO [Pause]/(Music) stage directions.',
+                '',
+                `Draft to expand:\n${resolvedVoiceoverScript || cleanCaption}`,
+              ].join('\n'),
+            },
+          ],
+          { timeoutMs: 90_000 },
+        );
+        const expandedClean = sanitizeSocialPlainText(expanded.content)
+          .replace(/[*#_`~]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        if (countSpokenWords(expandedClean) > countSpokenWords(resolvedVoiceoverScript)) {
+          resolvedVoiceoverScript = expandedClean;
+        }
+      } catch (expandErr) {
+        console.warn(
+          '[textGen:longVideo] Script expansion fallback failed; keeping initial script:',
+          expandErr instanceof Error ? expandErr.message : expandErr,
+        );
+      }
+    }
   }
 
   const enhancedImagePrompt =
@@ -556,6 +627,7 @@ export async function generatePostPlan(params: {
 
   return {
     ...parsed,
+    ...(resolvedVoiceoverScript ? { voiceoverScript: resolvedVoiceoverScript } : {}),
     caption: cleanCaption,
     ...(enhancedImagePrompt ? { imagePrompt: enhancedImagePrompt } : {}),
     ...(enhancedScenes ? { scenes: enhancedScenes } : {}),

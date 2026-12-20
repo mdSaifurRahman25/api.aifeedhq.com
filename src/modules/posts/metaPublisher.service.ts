@@ -237,7 +237,7 @@ async function publishLongVideoPost(params: {
   const res = await fetch(`${graphVideoBaseUrl()}/${params.pageId}/videos`, {
     method: 'POST',
     body: form,
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(240_000),
   });
   const data = await parseGraphResponse<{ id: string }>(res, 'publishLongVideo');
   return {

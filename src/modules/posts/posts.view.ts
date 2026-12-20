@@ -10,6 +10,8 @@ function sanitizePostLogRecord(item: unknown, includeTelemetry: boolean): unknow
       : { ...(item as Record<string, unknown>) };
   delete obj.usedTextModel;
   delete obj.usedImageModel;
+  delete obj.usedTtsProvider;
+  delete obj.usedTtsVoice;
   delete obj.generationCostUsd;
   delete obj.costIsEstimated;
   return obj;
