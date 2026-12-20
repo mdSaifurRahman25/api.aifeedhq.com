@@ -19,6 +19,12 @@ export function serializeUserProfile(params: {
       bio: params.profile.bio || '',
       avatarUrl: params.profile.avatarUrl || '',
       timezone: params.profile.timezone || 'UTC',
+      longVideoImagesPerMinute:
+        params.profile.longVideoImagesPerMinute === 8 ||
+        params.profile.longVideoImagesPerMinute === 10
+          ? params.profile.longVideoImagesPerMinute
+          : 6,
+      longVideoSubtitleStyle: params.profile.longVideoSubtitleStyle || 'pill',
       socialLinks: {
         facebook: params.profile.socialLinks?.facebook || '',
         instagram: params.profile.socialLinks?.instagram || '',

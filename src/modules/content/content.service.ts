@@ -29,6 +29,7 @@ import {
   concatAudioClips,
   extractSpeechPoseLevels,
   getAudioDurationSec,
+  LongVideoSubtitleStyle,
   MotionGraphicRenderScene,
   ReelAudioMixOptions,
   ReelCharacterLayoutPreset,
@@ -62,12 +63,14 @@ import {
 } from './imageGenerator.service.js';
 import {
   GeneratedPostPlan,
+  generateLongVideoVisualPrompts,
   generateMotionGraphicsScript,
   generatePostPlan,
   getAvailableTextProvider,
 } from './textGenerator.service.js';
 import {
   getAvailableTtsProvider,
+  splitTextIntoSpeechChunks,
   synthesizeSpeech,
   TtsOverrideConfig,
 } from './tts.service.js';
@@ -979,6 +982,10 @@ export async function generateContentForPost(params: {
   topic: string;
   brainContent: string;
   voiceOverride?: TtsOverrideConfig;
+  longVideoOptions?: {
+    imagesPerMinute?: 6 | 8 | 10;
+    subtitleStyle?: LongVideoSubtitleStyle;
+  };
 }): Promise<GeneratedContentOutput> {
   if (params.postType === 'Reel') {
     const motionDraft = await generateMotionGraphicsScript({
@@ -1098,11 +1105,24 @@ export async function generateContentForPost(params: {
   const jobId = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${jobId}-`));
 
-  async function generateVideoFramesAndSpeech(options: {
-    prefix: 'reel' | 'long';
-    aspectRatio: '9:16' | '16:9';
-    defaultDurationSec: number;
-  }) {
+  function splitScriptIntoVisualBeats(scriptText: string, count: number): string[] {
+    const clean = scriptText.replace(/\s+/g, ' ').trim();
+    if (count <= 1 || !clean) return [clean || params.topic];
+    const words = clean.split(/\s+/);
+    if (words.length <= count) {
+      return Array.from({ length: count }, (_, idx) => words[idx % words.length] || params.topic);
+    }
+    const beats: string[] = [];
+    for (let i = 0; i < count; i += 1) {
+      const start = Math.floor((i * words.length) / count);
+      const end = Math.floor(((i + 1) * words.length) / count);
+      const slice = words.slice(start, Math.max(start + 1, end)).join(' ').trim();
+      beats.push(slice || params.topic);
+    }
+    return beats;
+  }
+
+  async function generateLongVideoAssets() {
     const allScenes =
       plan.scenes && plan.scenes.length > 0
         ? plan.scenes
@@ -1110,10 +1130,9 @@ export async function generateContentForPost(params: {
             {
               visualPrompt: params.topic,
               narration: plan.caption,
-              durationSec: options.defaultDurationSec,
+              durationSec: 20,
             },
           ];
-    const visualScenes = options.prefix === 'long' ? allScenes.slice(0, 12) : allScenes;
 
     const voiceoverCandidate = plan.voiceoverScript?.trim() || '';
     const scenesNarration = allScenes
@@ -1125,38 +1144,95 @@ export async function generateContentForPost(params: {
       scenesNarration.length > voiceoverCandidate.length * 1.15
         ? scenesNarration
         : voiceoverCandidate || scenesNarration || plan.caption;
-    const audioPath = path.join(tempDir, `${options.prefix}-voice.mp3`);
 
-    const [frameResults, ttsResult] = await Promise.all([
-      mapWithConcurrency(visualScenes, options.prefix === 'long' ? 3 : 4, async (scene, i) => {
-        const framePath = path.join(tempDir, `${options.prefix}-scene-${i}.png`);
-        const genImg = await generateImage({
-          prompt: scene.visualPrompt || params.topic,
-          aspectRatio: options.aspectRatio,
-          outputFilePath: framePath,
-        });
-        return {
-          imagePath: framePath,
-          durationSec: scene.durationSec || options.defaultDurationSec,
-          model: genImg.model || '',
-          costUsd: genImg.costUsd ?? 0,
-          costIsEstimated: genImg.costIsEstimated !== false,
-        };
-      }),
-      synthesizeSpeech(narration, audioPath, params.voiceOverride),
-    ]);
+    // 1) Synthesize & silence-trim each natural spoken segment cleanly so audio ends strictly at the final word
+    const speechChunks = splitTextIntoSpeechChunks(narration, 900);
+    const trimmedPaths: string[] = [];
+    const rawSegmentMeta: Array<{ text: string; dur: number }> = [];
+    let usedTtsProvider = '';
+    let usedTtsVoice = '';
+
+    for (let i = 0; i < speechChunks.length; i += 1) {
+      const segText = speechChunks[i];
+      const rawClip = path.join(tempDir, `long-raw-${i}.mp3`);
+      const trimmedClip = path.join(tempDir, `long-trimmed-${i}.mp3`);
+      const ttsRes = await synthesizeSpeech(segText, rawClip, params.voiceOverride);
+      if (!usedTtsProvider) {
+        usedTtsProvider = ttsRes.provider;
+        usedTtsVoice = ttsRes.voice || '';
+      }
+      await trimSpeechClipAudio({
+        inputPath: rawClip,
+        outputPath: trimmedClip,
+        expectedText: segText,
+      });
+      const dur = await getAudioDurationSec(trimmedClip);
+      trimmedPaths.push(trimmedClip);
+      rawSegmentMeta.push({ text: segText, dur });
+    }
+
+    const audioPath = path.join(tempDir, 'long-voice.mp3');
+    await concatAudioClips({ audioPaths: trimmedPaths, outputPath: audioPath });
+    const totalAudioDur = await getAudioDurationSec(audioPath);
+
+    // Normalize subtitle timestamps strictly against final concatenated audio duration
+    const sumRawDur = rawSegmentMeta.reduce((acc, s) => acc + Math.max(0.2, s.dur), 0) || 1;
+    let cursor = 0;
+    const subtitleSegments: ReelSubtitleSegment[] = rawSegmentMeta.map((seg, idx) => {
+      const startSec = cursor;
+      const scaledDur = (Math.max(0.2, seg.dur) * totalAudioDur) / sumRawDur;
+      const endSec =
+        idx === rawSegmentMeta.length - 1 ? totalAudioDur : Math.min(totalAudioDur, startSec + scaledDur);
+      cursor = endSec;
+      return { text: seg.text, startSec, endSec };
+    });
+
+    // 2) Calculate exact image count from user's profile Images-Per-Minute setting (6, 8, or 10/min)
+    const pace = params.longVideoOptions?.imagesPerMinute;
+    const imagesPerMinute = pace === 8 || pace === 10 ? pace : 6;
+    const targetImageCount = Math.min(
+      48,
+      Math.max(4, Math.round((totalAudioDur / 60) * imagesPerMinute)),
+    );
+    const visualBeats = splitScriptIntoVisualBeats(narration, targetImageCount);
+    const existingVisuals = allScenes
+      .map((s) => (typeof s.visualPrompt === 'string' ? s.visualPrompt.trim() : ''))
+      .filter(Boolean);
+    const visualPrompts = await generateLongVideoVisualPrompts({
+      brainContent: params.brainContent,
+      topic: params.topic,
+      beats: visualBeats,
+      existingPrompts: existingVisuals,
+    });
+
+    const secPerScene = totalAudioDur / Math.max(1, visualPrompts.length);
+    const frameResults = await mapWithConcurrency(visualPrompts, 3, async (prompt, i) => {
+      const framePath = path.join(tempDir, `long-scene-${i}.png`);
+      const genImg = await generateImage({
+        prompt: prompt || params.topic,
+        aspectRatio: '16:9',
+        outputFilePath: framePath,
+      });
+      return {
+        imagePath: framePath,
+        durationSec: secPerScene,
+        model: genImg.model || '',
+        costUsd: genImg.costUsd ?? 0,
+        costIsEstimated: genImg.costIsEstimated !== false,
+      };
+    });
 
     return {
       renderedScenes: frameResults.map((r) => ({
         imagePath: r.imagePath,
         durationSec: r.durationSec,
       })),
-      imagePaths: frameResults.map((r) => r.imagePath),
       audioPath,
       narration,
+      subtitleSegments,
       usedImgModel: frameResults.find((r) => Boolean(r.model))?.model || '',
-      usedTtsProvider: ttsResult.provider,
-      usedTtsVoice: ttsResult.voice || '',
+      usedTtsProvider,
+      usedTtsVoice,
       totalImgCost: frameResults.reduce((sum, r) => sum + r.costUsd, 0),
       anyEstimated: frameResults.some((r) => r.costIsEstimated),
     };
@@ -1230,11 +1306,7 @@ export async function generateContentForPost(params: {
     }
 
     // Long_Video (16:9)
-    const assets = await generateVideoFramesAndSpeech({
-      prefix: 'long',
-      aspectRatio: '16:9',
-      defaultDurationSec: 20,
-    });
+    const assets = await generateLongVideoAssets();
 
     const filename = `video-${jobId}.mp4`;
     const outputPath = path.join(UPLOADS_VIDEOS_DIR, filename);
@@ -1243,6 +1315,9 @@ export async function generateContentForPost(params: {
       audioPath: assets.audioPath,
       outputPath,
       tempDir,
+      scriptText: assets.narration,
+      subtitleStyle: params.longVideoOptions?.subtitleStyle || 'pill',
+      subtitleSegments: assets.subtitleSegments,
     });
 
     const stored = await uploadMediaToObjectStorage({

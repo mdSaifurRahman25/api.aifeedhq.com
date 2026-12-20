@@ -20,11 +20,13 @@ import {
   ISocialLinks,
   ITalkingCharacter,
   IUserProfile,
+  LongVideoImagesPerMinute,
+  LongVideoSubtitleStyle,
   TalkingCharacterPose,
   UserProfile,
 } from './profile.model.js';
 
-export type { TalkingCharacterPose };
+export type { LongVideoImagesPerMinute, LongVideoSubtitleStyle, TalkingCharacterPose };
 
 const VALID_POSES = new Set<TalkingCharacterPose>(['closed', 'half', 'open']);
 
@@ -123,9 +125,21 @@ export interface UpdateProfileInput {
   bio?: string;
   avatarUrl?: string;
   timezone?: string;
+  longVideoImagesPerMinute?: LongVideoImagesPerMinute;
+  longVideoSubtitleStyle?: LongVideoSubtitleStyle;
   socialLinks?: ISocialLinks;
   clearTalkingCharacter?: boolean;
 }
+
+const VALID_LONG_VIDEO_PACE = new Set<LongVideoImagesPerMinute>([6, 8, 10]);
+const VALID_LONG_VIDEO_SUBTITLE_STYLES = new Set<LongVideoSubtitleStyle>([
+  'pill',
+  'yellow',
+  'outline',
+  'ocean',
+  'gold',
+  'none',
+]);
 
 function sanitizeString(val: unknown, maxLen: number): string | undefined {
   if (typeof val !== 'string') return undefined;
@@ -225,6 +239,30 @@ export async function updateUserProfile(
       );
     }
     updateFields.timezone = normalizeTimeZone(timezone, 'UTC');
+  }
+
+  if (input.longVideoImagesPerMinute !== undefined) {
+    const parsedPace = Number(input.longVideoImagesPerMinute) as LongVideoImagesPerMinute;
+    if (!VALID_LONG_VIDEO_PACE.has(parsedPace)) {
+      throw new AppError(
+        'longVideoImagesPerMinute must be 6, 8, or 10',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    updateFields.longVideoImagesPerMinute = parsedPace;
+  }
+
+  if (input.longVideoSubtitleStyle !== undefined) {
+    const cleanStyle = String(input.longVideoSubtitleStyle).trim() as LongVideoSubtitleStyle;
+    if (!VALID_LONG_VIDEO_SUBTITLE_STYLES.has(cleanStyle)) {
+      throw new AppError(
+        'longVideoSubtitleStyle must be one of pill, yellow, outline, ocean, gold, or none',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    updateFields.longVideoSubtitleStyle = cleanStyle;
   }
 
   if (input.socialLinks && typeof input.socialLinks === 'object') {
@@ -371,4 +409,26 @@ export async function getTalkingCharacterPoseBinary(params: {
   }
 
   throw new AppError('Presenter pose photo not found', 404, 'NOT_FOUND');
+}
+
+export async function resolveUserLongVideoPreferences(userId?: string): Promise<{
+  imagesPerMinute: LongVideoImagesPerMinute;
+  subtitleStyle: LongVideoSubtitleStyle;
+}> {
+  const cleanId = userId?.trim();
+  if (!cleanId) {
+    return { imagesPerMinute: 6, subtitleStyle: 'pill' };
+  }
+  const profile = await UserProfile.findOne({ userId: cleanId })
+    .select('longVideoImagesPerMinute longVideoSubtitleStyle')
+    .lean<{
+      longVideoImagesPerMinute?: number;
+      longVideoSubtitleStyle?: string;
+    }>();
+  const rawPace = Number(profile?.longVideoImagesPerMinute) as LongVideoImagesPerMinute;
+  const rawStyle = profile?.longVideoSubtitleStyle as LongVideoSubtitleStyle;
+  return {
+    imagesPerMinute: VALID_LONG_VIDEO_PACE.has(rawPace) ? rawPace : 6,
+    subtitleStyle: VALID_LONG_VIDEO_SUBTITLE_STYLES.has(rawStyle) ? rawStyle : 'pill',
+  };
 }

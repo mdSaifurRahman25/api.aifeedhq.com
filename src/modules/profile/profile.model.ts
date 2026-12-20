@@ -26,12 +26,17 @@ export interface ITalkingCharacter {
   openContentType?: string;
 }
 
+export type LongVideoImagesPerMinute = 6 | 8 | 10;
+export type LongVideoSubtitleStyle = 'pill' | 'yellow' | 'outline' | 'ocean' | 'gold' | 'none';
+
 export interface IUserProfile extends Document {
   userId: string;
   phone: string;
   bio: string;
   avatarUrl: string;
   timezone: string;
+  longVideoImagesPerMinute: LongVideoImagesPerMinute;
+  longVideoSubtitleStyle: LongVideoSubtitleStyle;
   socialLinks: ISocialLinks;
   talkingCharacter: ITalkingCharacter;
   createdAt: Date;
@@ -104,6 +109,12 @@ const userProfileSchema = new Schema<IUserProfile>(
     bio: { type: String, default: '' },
     avatarUrl: { type: String, default: '' },
     timezone: { type: String, default: '' },
+    longVideoImagesPerMinute: { type: Number, enum: [6, 8, 10], default: 6 },
+    longVideoSubtitleStyle: {
+      type: String,
+      enum: ['pill', 'yellow', 'outline', 'ocean', 'gold', 'none'],
+      default: 'pill',
+    },
     socialLinks: { type: socialLinksSchema, default: () => ({}) },
     talkingCharacter: { type: talkingCharacterSchema, default: () => ({}) },
   },

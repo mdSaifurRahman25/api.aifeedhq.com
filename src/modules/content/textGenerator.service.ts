@@ -640,6 +640,96 @@ export async function generatePostPlan(params: {
 }
 
 /**
+ * Expands a Long_Video voiceover into a visual storyboard of `targetCount` distinct English image prompts
+ * matching each spoken beat so visual pacing hits the user's configured images-per-minute target.
+ */
+export async function generateLongVideoVisualPrompts(params: {
+  brainContent: string;
+  topic: string;
+  beats: string[];
+  existingPrompts?: string[];
+}): Promise<string[]> {
+  const targetCount = Math.max(1, params.beats.length);
+  const existing = (params.existingPrompts || []).filter((p) => Boolean(p?.trim()));
+  if (existing.length >= targetCount) {
+    return existing.slice(0, targetCount);
+  }
+
+  const baseBrain = buildSystemPrompt(params.brainContent);
+  const rawGlobalImageBrain = await getActiveGlobalImageBrain();
+  const globalImageBrain = selectRotatedGlobalImageBrainSlice(
+    rawGlobalImageBrain,
+    'Long_Video',
+  );
+  const systemPrompt = [
+    baseBrain,
+    '',
+    '---',
+    'GLOBAL DEFAULT IMAGE & VISUAL BRAIN:',
+    '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority.',
+    '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested.',
+    '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy banks.',
+    '- AUDIENCE FIT RULE: Naturally adapt people, clothing, currency, and everyday settings to the client target audience.',
+    globalImageBrain,
+  ].join('\n');
+
+  const numberedBeats = params.beats
+    .map((beat, idx) => `${idx + 1}. ${beat.slice(0, 220)}`)
+    .join('\n');
+
+  const userPrompt = [
+    `Topic: ${params.topic}`,
+    `Create EXACTLY ${targetCount} distinct, non-repeating 16:9 widescreen English "visualPrompts" corresponding 1-for-1 to the ${targetCount} spoken beats below.`,
+    'Rules:',
+    '- Each prompt must be vivid descriptive English with strong hero focus, varied settings/angles (no repetitive scenes), dramatic lighting, and crisp depth of field.',
+    '- Strictly NO embedded text, words, letters, numbers, watermarks, or pig/piggy-bank visuals.',
+    '',
+    numberedBeats,
+    '',
+    'Return ONLY valid JSON:',
+    '{"visualPrompts": ["English scene 1...", "English scene 2..."]}',
+  ].join('\n');
+
+  try {
+    const { content } = await runTextCompletion(
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      { timeoutMs: 90_000 },
+    );
+    const parsed = parseJsonObject<{ visualPrompts?: unknown[] }>(content);
+    const rawList = Array.isArray(parsed.visualPrompts) ? parsed.visualPrompts : [];
+    const cleaned = rawList
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean)
+      .map((prompt) => enhanceVisualPromptWithArtDirection({ basePrompt: prompt }));
+
+    if (cleaned.length >= targetCount) {
+      return cleaned.slice(0, targetCount);
+    }
+
+    const pool = [...cleaned, ...existing];
+    if (pool.length === 0) {
+      return Array.from({ length: targetCount }, () =>
+        enhanceVisualPromptWithArtDirection({ basePrompt: buildSafeVisualFallbackPrompt(params.topic) }),
+      );
+    }
+    return Array.from({ length: targetCount }, (_, i) => pool[i % pool.length]);
+  } catch (err) {
+    console.warn(
+      '[textGen:longVideoVisuals] Falling back to cycled visual prompts:',
+      err instanceof Error ? err.message : err,
+    );
+    const pool =
+      existing.length > 0
+        ? existing
+        : [enhanceVisualPromptWithArtDirection({ basePrompt: buildSafeVisualFallbackPrompt(params.topic) })];
+    return Array.from({ length: targetCount }, (_, i) => pool[i % pool.length]);
+  }
+}
+
+/**
  * Generates a comment auto-reply governed by the live Google Doc AI Brain.
  */
 export async function generateCommentReply(params: {

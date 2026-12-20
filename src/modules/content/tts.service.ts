@@ -11,7 +11,11 @@ import { AppError } from '../../core/errors.js';
 import { getActiveTtsConfig } from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
-import { resolveFfmpegBinary } from './ffmpeg.service.js';
+import {
+  concatAudioClips,
+  resolveFfmpegBinary,
+  trimSpeechClipAudio,
+} from './ffmpeg.service.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_ZEOTOOL_BASE_URL = 'https://zeotool.com/api/public/v1';
@@ -403,7 +407,7 @@ async function zeoToolFetchJson<T>(
   );
 }
 
-function splitTextIntoSpeechChunks(text: string, maxChars = 1600): string[] {
+export function splitTextIntoSpeechChunks(text: string, maxChars = 1600): string[] {
   const trimmed = text.trim();
   if (trimmed.length <= maxChars) return [trimmed];
 
@@ -444,32 +448,24 @@ async function synthesizeChunkedMp3(params: {
   try {
     const partPaths: string[] = [];
     for (let i = 0; i < params.chunks.length; i += 1) {
-      const partPath = path.join(tempDir, `part-${i}.mp3`);
-      const buf = await params.synthesizeChunk(params.chunks[i], partPath);
+      const rawPartPath = path.join(tempDir, `part-raw-${i}.mp3`);
+      const trimmedPartPath = path.join(tempDir, `part-${i}.mp3`);
+      const buf = await params.synthesizeChunk(params.chunks[i], rawPartPath);
       if (buf) {
-        await fs.writeFile(partPath, buf);
+        await fs.writeFile(rawPartPath, buf);
       }
-      partPaths.push(partPath);
+      await trimSpeechClipAudio({
+        inputPath: rawPartPath,
+        outputPath: trimmedPartPath,
+        expectedText: params.chunks[i],
+      });
+      partPaths.push(trimmedPartPath);
     }
 
-    const listPath = path.join(tempDir, 'concat.txt');
-    const listContent = partPaths
-      .map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`)
-      .join('\n');
-    await fs.writeFile(listPath, listContent, 'utf8');
-
-    await execFileAsync(resolveFfmpegBinary(), [
-      '-y',
-      '-f',
-      'concat',
-      '-safe',
-      '0',
-      '-i',
-      listPath,
-      '-c',
-      'copy',
-      params.outputPath,
-    ]);
+    await concatAudioClips({
+      audioPaths: partPaths,
+      outputPath: params.outputPath,
+    });
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
@@ -1149,25 +1145,28 @@ export async function resolveWorkspaceVoiceOverride(
     }
   }
 
-  // If platform default is Edge-TTS for standard workspaces, still honor an already-trained
-  // workspace brand voice whenever its configured engine key is present on the server.
-  if (workspace.voiceZeoToolId?.trim() && process.env.ZEOTOOL_API_KEY?.trim()) {
-    return {
-      ttsProvider: 'zeotool',
-      ttsZeoToolVoiceId: workspace.voiceZeoToolId.trim(),
-    };
-  }
-  if (workspace.voiceFishAudioId?.trim() && process.env.FISH_AUDIO_API_KEY?.trim()) {
-    return {
-      ttsProvider: 'fish-audio',
-      ttsFishAudioVoiceId: workspace.voiceFishAudioId.trim(),
-    };
-  }
-  if (workspace.voiceElevenLabsId?.trim() && process.env.ELEVENLABS_API_KEY?.trim()) {
-    return {
-      ttsProvider: 'elevenlabs',
-      ttsElevenLabsVoiceId: workspace.voiceElevenLabsId.trim(),
-    };
+  // Only honor legacy cross-vendor workspace clones when Super Admin is on free Edge-TTS;
+  // when Super Admin explicitly selects ZeoTool / Fish Audio / ElevenLabs, never hijack it
+  // with a different vendor's stored workspace voice ID.
+  if (active.ttsProvider === 'edge-tts') {
+    if (workspace.voiceZeoToolId?.trim() && process.env.ZEOTOOL_API_KEY?.trim()) {
+      return {
+        ttsProvider: 'zeotool',
+        ttsZeoToolVoiceId: workspace.voiceZeoToolId.trim(),
+      };
+    }
+    if (workspace.voiceFishAudioId?.trim() && process.env.FISH_AUDIO_API_KEY?.trim()) {
+      return {
+        ttsProvider: 'fish-audio',
+        ttsFishAudioVoiceId: workspace.voiceFishAudioId.trim(),
+      };
+    }
+    if (workspace.voiceElevenLabsId?.trim() && process.env.ELEVENLABS_API_KEY?.trim()) {
+      return {
+        ttsProvider: 'elevenlabs',
+        ttsElevenLabsVoiceId: workspace.voiceElevenLabsId.trim(),
+      };
+    }
   }
 
   return undefined;

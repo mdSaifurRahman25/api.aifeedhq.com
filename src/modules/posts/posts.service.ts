@@ -53,6 +53,7 @@ import { resolveWorkspaceVoiceOverride } from '../content/tts.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
 import { UserProfile } from '../profile/profile.model.js';
+import { resolveUserLongVideoPreferences } from '../profile/profile.service.js';
 import { Tenant } from '../tenants/tenants.model.js';
 import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
@@ -734,7 +735,7 @@ export async function claimNextDuePostJob(
   options?: { tenantId?: string },
 ): Promise<IPostLog | null> {
   const now = new Date();
-  const lockUntil = new Date(now.getTime() + 10 * 60 * 1000);
+  const lockUntil = new Date(now.getTime() + 12 * 60 * 1000);
 
   await PostLog.updateMany(
     {
@@ -796,7 +797,7 @@ export async function claimNextDuePostJob(
     const gotRedisLock = await acquireDistributedLock(
       `lock:postjob:${jobId}`,
       workerId,
-      600,
+      720,
     );
 
     if (gotRedisLock) {
@@ -879,7 +880,12 @@ export async function executeClaimedPostJob(
         tenantId: job.tenantId,
       });
       const voiceStartMs = Date.now();
-      const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, job.postType);
+      const [voiceOverride, longVideoOptions] = await Promise.all([
+        resolveWorkspaceVoiceOverride(workspace, job.postType),
+        job.postType === 'Long_Video'
+          ? resolveUserLongVideoPreferences(job.userId || workspace?.userId)
+          : Promise.resolve(undefined),
+      ]);
       voiceMs = Date.now() - voiceStartMs;
 
       const genStartMs = Date.now();
@@ -888,6 +894,7 @@ export async function executeClaimedPostJob(
         topic: job.topic,
         brainContent: brain.content,
         voiceOverride,
+        longVideoOptions,
       });
       genMs = Date.now() - genStartMs;
 
@@ -1253,15 +1260,18 @@ export async function syncWorkspacePosts(
           }
 
           if (!generated) {
-            const voiceOverride = await resolveWorkspaceVoiceOverride(
-              workspace,
-              row.postType,
-            );
+            const [voiceOverride, longVideoOptions] = await Promise.all([
+              resolveWorkspaceVoiceOverride(workspace, row.postType),
+              row.postType === 'Long_Video'
+                ? resolveUserLongVideoPreferences(workspace.userId)
+                : Promise.resolve(undefined),
+            ]);
             generated = await generateContentForPost({
               postType: row.postType,
               topic: row.postTopic,
               brainContent: brain.content,
               voiceOverride,
+              longVideoOptions,
             });
           }
 
