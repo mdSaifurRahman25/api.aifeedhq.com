@@ -954,6 +954,14 @@ async function normalizeSampleToWavBase64(params: {
   }
 }
 
+function sanitizeVoiceEngineMessage(rawMsg: string): string {
+  return rawMsg
+    .replace(/zeotool/gi, 'Voice Engine')
+    .replace(/elevenlabs/gi, 'Voice Engine')
+    .replace(/fish[\s_-]*audio/gi, 'Voice Engine')
+    .trim();
+}
+
 async function cloneOnZeoTool(params: {
   title: string;
   audioBuffer: Buffer;
@@ -991,15 +999,24 @@ async function cloneOnZeoTool(params: {
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err || '');
     console.warn('[tts:clone] ZeoTool clone failed:', rawMsg);
-    if (/15[\s\u2013-]+60|duration|too short|invalid_request/i.test(rawMsg)) {
+    if (/15[\s\u2013-]+60|too short/i.test(rawMsg)) {
       throw new AppError(
         'Please provide 15–60 seconds of clear speech (recommended 20–45s) and try again.',
         400,
         'VALIDATION_ERROR',
       );
     }
+    if (err instanceof AppError) {
+      throw new AppError(
+        sanitizeVoiceEngineMessage(err.message) ||
+          'Voice training failed. Please check the audio quality and try again.',
+        err.statusCode,
+        err.code,
+      );
+    }
     throw new AppError(
-      'Voice training could not be completed right now. Please upload or record 15–60 seconds of clear speech and try again.',
+      sanitizeVoiceEngineMessage(rawMsg) ||
+        'Voice training could not be completed right now. Please upload or record 15–60 seconds of clear speech and try again.',
       502,
       'UPSTREAM_PROVIDER_ERROR',
     );
