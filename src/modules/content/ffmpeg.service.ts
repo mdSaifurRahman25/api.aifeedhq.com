@@ -190,6 +190,7 @@ function stripEmojisAndHashtags(raw: string): string {
 }
 
 export type LongVideoSubtitleStyle = 'pill' | 'yellow' | 'outline' | 'ocean' | 'gold' | 'none';
+export type LongVideoResolution = '720p' | '1080p';
 
 export type ReelSubtitleSize = 'medium' | 'large';
 export type ReelSubtitlePosition = 'bottom' | 'center' | 'top';
@@ -1917,16 +1918,21 @@ function buildColorLookFilter(look?: ReelColorLook, tuning?: ReelColorTuning): s
   return parts.length > 0 ? parts.join(',') : null;
 }
 
-function buildSyncedAssDialogues(params: {
+interface TimedAssPhrase {
+  start: number;
+  end: number;
+  wrapped: string;
+}
+
+function buildSyncedPhraseTimings(params: {
   scriptText: string;
   durationSec: number;
   segments?: ReelSubtitleSegment[];
   bengaliFont: string;
   latinFont: string;
   wrapChars: number;
-  styleName: string;
-}): string[] {
-  const dialogues: string[] = [];
+}): TimedAssPhrase[] {
+  const results: TimedAssPhrase[] = [];
   const segments: ReelSubtitleSegment[] =
     params.segments && params.segments.length > 0
       ? params.segments.filter((s) => s.text.trim() && s.endSec > s.startSec)
@@ -1953,12 +1959,25 @@ function buildSyncedAssDialogues(params: {
       const wrapped = wrapHeadlineLines(phrase.text, params.wrapChars, Number.POSITIVE_INFINITY)
         .map((line) => formatAssLineWithLanguageFonts(line, params.bengaliFont, params.latinFont))
         .join('\\N');
-      dialogues.push(
-        `Dialogue: 0,${formatAssTimestamp(start)},${formatAssTimestamp(end)},${params.styleName},,0,0,0,,${wrapped}`,
-      );
+      results.push({ start, end, wrapped });
     }
   }
-  return dialogues;
+  return results;
+}
+
+function buildSyncedAssDialogues(params: {
+  scriptText: string;
+  durationSec: number;
+  segments?: ReelSubtitleSegment[];
+  bengaliFont: string;
+  latinFont: string;
+  wrapChars: number;
+  styleName: string;
+}): string[] {
+  return buildSyncedPhraseTimings(params).map(
+    (p) =>
+      `Dialogue: 0,${formatAssTimestamp(p.start)},${formatAssTimestamp(p.end)},${params.styleName},,0,0,0,,${p.wrapped}`,
+  );
 }
 
 function resolveAssPalette(styleMode: string, pillOutline = 15): {
@@ -2134,12 +2153,43 @@ export function buildReelAssContent(params: {
   ].join('\n');
 }
 
+function buildLongVideoAssHeader(params: {
+  bengaliFont: string;
+  subtitleStyle: LongVideoSubtitleStyle;
+  resolution: LongVideoResolution;
+}): string[] {
+  const is1080 = params.resolution === '1080p';
+  const playResX = is1080 ? 1920 : 1280;
+  const playResY = is1080 ? 1080 : 720;
+  const fontSize = is1080 ? 54 : 36;
+  const marginH = is1080 ? 140 : 92;
+  const marginV = is1080 ? 56 : 38;
+  const palette = resolveAssPalette(params.subtitleStyle, is1080 ? 13 : 9);
+
+  return [
+    '[Script Info]',
+    'ScriptType: v4.00+',
+    `PlayResX: ${playResX}`,
+    `PlayResY: ${playResY}`,
+    'WrapStyle: 1',
+    'ScaledBorderAndShadow: yes',
+    '',
+    '[V4+ Styles]',
+    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
+    `Style: LongCaption,${params.bengaliFont},${fontSize},${palette.primaryColor},&H000000FF,${palette.outlineColor},${palette.backColor},-1,0,0,0,100,100,0,0,${palette.borderStyle},${palette.outline},${palette.shadow},2,${marginH},${marginH},${marginV},1`,
+    '',
+    '[Events]',
+    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ];
+}
+
 export function buildLongVideoAssContent(params: {
   scriptText: string;
   durationSec: number;
   bengaliFont: string;
   latinFont: string;
   subtitleStyle?: LongVideoSubtitleStyle;
+  resolution?: LongVideoResolution;
   segments?: ReelSubtitleSegment[];
 }): string {
   const styleMode = params.subtitleStyle || 'pill';
@@ -2160,21 +2210,44 @@ export function buildLongVideoAssContent(params: {
     return '';
   }
 
-  const palette = resolveAssPalette(styleMode, 13);
   return [
-    '[Script Info]',
-    'ScriptType: v4.00+',
-    'PlayResX: 1920',
-    'PlayResY: 1080',
-    'WrapStyle: 1',
-    'ScaledBorderAndShadow: yes',
+    ...buildLongVideoAssHeader({
+      bengaliFont: params.bengaliFont,
+      subtitleStyle: styleMode,
+      resolution: params.resolution || '720p',
+    }),
+    ...dialogues,
     '',
-    '[V4+ Styles]',
-    'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-    `Style: LongCaption,${params.bengaliFont},54,${palette.primaryColor},&H000000FF,${palette.outlineColor},${palette.backColor},-1,0,0,0,100,100,0,0,${palette.borderStyle},${palette.outline},${palette.shadow},2,140,140,56,1`,
-    '',
-    '[Events]',
-    'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text',
+  ].join('\n');
+}
+
+function buildLongVideoClipAssWindow(params: {
+  phrases: TimedAssPhrase[];
+  windowStartSec: number;
+  windowEndSec: number;
+  bengaliFont: string;
+  subtitleStyle: LongVideoSubtitleStyle;
+  resolution: LongVideoResolution;
+}): string {
+  const clipDuration = Math.max(0.1, params.windowEndSec - params.windowStartSec);
+  const dialogues: string[] = [];
+  for (const p of params.phrases) {
+    if (p.end <= params.windowStartSec || p.start >= params.windowEndSec) continue;
+    const localStart = Math.max(0, p.start - params.windowStartSec);
+    const localEnd = Math.min(clipDuration, p.end - params.windowStartSec);
+    if (localEnd - localStart < 0.06) continue;
+    dialogues.push(
+      `Dialogue: 0,${formatAssTimestamp(localStart)},${formatAssTimestamp(localEnd)},LongCaption,,0,0,0,,${p.wrapped}`,
+    );
+  }
+  if (dialogues.length === 0) return '';
+
+  return [
+    ...buildLongVideoAssHeader({
+      bengaliFont: params.bengaliFont,
+      subtitleStyle: params.subtitleStyle,
+      resolution: params.resolution,
+    }),
     ...dialogues,
     '',
   ].join('\n');
@@ -2248,6 +2321,7 @@ function buildLongVideoKenBurnsFilter(
   sceneIndex: number,
   totalFrames: number,
   fps: number,
+  resolution: LongVideoResolution,
 ): string {
   const den = Math.max(1, totalFrames - 1);
   const mode = sceneIndex % 6;
@@ -2282,12 +2356,18 @@ function buildLongVideoKenBurnsFilter(
       break;
   }
 
-  return `scale=2560:1440:force_original_aspect_ratio=increase,crop=2560:1440,setsar=1,zoompan=z='${zExpr}':x='${xExpr}':y='${yExpr}':d=${totalFrames}:s=1920x1080:fps=${fps},format=yuv420p`;
+  const is1080 = resolution === '1080p';
+  const preW = is1080 ? 2560 : 1600;
+  const preH = is1080 ? 1440 : 900;
+  const outW = is1080 ? 1920 : 1280;
+  const outH = is1080 ? 1080 : 720;
+
+  return `scale=${preW}:${preH}:force_original_aspect_ratio=increase,crop=${preW}:${preH},setsar=1,zoompan=z='${zExpr}':x='${xExpr}':y='${yExpr}':d=${totalFrames}:s=${outW}x${outH}:fps=${fps},format=yuv420p`;
 }
 
 /**
- * Renders a horizontal 1920x1080 (16:9) multi-scene `.mp4` Long Video with dynamic Ken Burns motion,
- * synced Bengali subtitles, and voiceover audio ending strictly with zero silent tail.
+ * Renders a horizontal 16:9 (720p or 1080p) multi-scene `.mp4` Long Video in a single encode pass
+ * (Ken Burns motion + synced Bengali subtitles per clip, then `-c:v copy` mux) with zero silent tail.
  */
 export async function renderLongVideo(params: {
   scenes: Array<{ imagePath: string; durationSec: number }>;
@@ -2296,13 +2376,16 @@ export async function renderLongVideo(params: {
   tempDir: string;
   scriptText?: string;
   subtitleStyle?: LongVideoSubtitleStyle;
+  resolution?: LongVideoResolution;
   subtitleSegments?: ReelSubtitleSegment[];
 }): Promise<string> {
   if (params.scenes.length === 0) {
     throw new Error('At least one scene is required to render a Long Video');
   }
 
-  const fps = 25;
+  const fps = 24;
+  const resolution: LongVideoResolution = params.resolution === '1080p' ? '1080p' : '720p';
+  const subtitleStyle: LongVideoSubtitleStyle = params.subtitleStyle || 'pill';
   const audioDuration = await getAudioDurationSec(params.audioPath);
   const totalPlanned = params.scenes.reduce(
     (sum, s) => sum + Math.max(1, s.durationSec),
@@ -2310,60 +2393,113 @@ export async function renderLongVideo(params: {
   );
   const scaleFactor = totalPlanned > 0 ? audioDuration / totalPlanned : 1;
 
-  // Compute exact frame counts so the video stream ends strictly in lockstep with the voice track
+  // Compute exact frame counts and [startSec, endSec] windows so clips & subtitles lock 1:1 to audio
   const totalFramesTarget = Math.max(fps, Math.round(audioDuration * fps));
   let allocatedFrames = 0;
-  const sceneFrameCounts = params.scenes.map((scene, idx) => {
-    if (idx === params.scenes.length - 1) {
-      return Math.max(fps, totalFramesTarget - allocatedFrames);
-    }
-    const rawFrames = Math.max(
-      fps,
-      Math.round(Math.max(1, scene.durationSec) * scaleFactor * fps),
-    );
-    const remainingMin = (params.scenes.length - 1 - idx) * fps;
-    const clamped = Math.max(
-      fps,
-      Math.min(rawFrames, Math.max(fps, totalFramesTarget - allocatedFrames - remainingMin)),
-    );
-    allocatedFrames += clamped;
-    return clamped;
+  let cursorSec = 0;
+  const sceneSchedule = params.scenes.map((scene, idx) => {
+    const rawFrames =
+      idx === params.scenes.length - 1
+        ? Math.max(fps, totalFramesTarget - allocatedFrames)
+        : Math.max(
+            fps,
+            Math.min(
+              Math.max(fps, Math.round(Math.max(1, scene.durationSec) * scaleFactor * fps)),
+              Math.max(fps, totalFramesTarget - allocatedFrames - (params.scenes.length - 1 - idx) * fps),
+            ),
+          );
+    allocatedFrames += rawFrames;
+    const durSec = rawFrames / fps;
+    const windowStartSec = cursorSec;
+    const windowEndSec = windowStartSec + durSec;
+    cursorSec = windowEndSec;
+    return {
+      imagePath: scene.imagePath,
+      frames: rawFrames,
+      durSec,
+      windowStartSec,
+      windowEndSec,
+    };
   });
 
-  // Render animated 1080p Ken Burns scene clips in concurrency-3 batches to keep RAM low & CPU fast
-  const clipPaths: string[] = new Array(params.scenes.length);
+  const fonts = await getActiveOverlayFonts();
+  const hasSubsSource =
+    subtitleStyle !== 'none' &&
+    Boolean(
+      params.scriptText?.trim() ||
+        (params.subtitleSegments && params.subtitleSegments.length > 0),
+    );
+  const phraseTimings = hasSubsSource
+    ? buildSyncedPhraseTimings({
+        scriptText: params.scriptText || '',
+        durationSec: audioDuration,
+        segments: params.subtitleSegments,
+        bengaliFont: fonts.bengaliFont,
+        latinFont: fonts.englishFont,
+        wrapChars: 38,
+      })
+    : [];
+
+  // Single-pass clip encode: Ken Burns motion + per-clip shifted ASS subtitle burn
+  const clipPaths: string[] = new Array(sceneSchedule.length);
   let nextClipIdx = 0;
-  const workers = Math.min(3, params.scenes.length);
+  const workers = Math.min(3, sceneSchedule.length);
   await Promise.all(
     Array.from({ length: workers }, async () => {
-      while (nextClipIdx < params.scenes.length) {
+      while (nextClipIdx < sceneSchedule.length) {
         const idx = nextClipIdx;
         nextClipIdx += 1;
-        const scene = params.scenes[idx];
-        const frames = sceneFrameCounts[idx];
+        const sc = sceneSchedule[idx];
         const clipPath = path.join(params.tempDir, `long-clip-${idx}.mp4`);
-        const vf = buildLongVideoKenBurnsFilter(idx, frames, fps);
-        await runFfmpeg([
-          '-y',
-          '-i',
-          scene.imagePath,
-          '-vf',
-          vf,
-          '-t',
-          (frames / fps).toFixed(3),
-          '-r',
-          String(fps),
-          '-c:v',
-          'libx264',
-          '-preset',
-          'ultrafast',
-          '-crf',
-          '20',
-          '-pix_fmt',
-          'yuv420p',
-          '-an',
-          clipPath,
-        ]);
+        const clipAssPath = path.join(params.tempDir, `long-clip-sub-${idx}.ass`);
+        const baseVf = buildLongVideoKenBurnsFilter(idx, sc.frames, fps, resolution);
+        const clipAssText =
+          phraseTimings.length > 0
+            ? buildLongVideoClipAssWindow({
+                phrases: phraseTimings,
+                windowStartSec: sc.windowStartSec,
+                windowEndSec: sc.windowEndSec,
+                bengaliFont: fonts.bengaliFont,
+                subtitleStyle,
+                resolution,
+              })
+            : '';
+
+        let vf = baseVf;
+        if (clipAssText) {
+          await fs.writeFile(clipAssPath, clipAssText, 'utf8');
+          vf = `${baseVf},${buildAssFilterExpr(clipAssPath)}`;
+        }
+
+        try {
+          await runFfmpeg([
+            '-y',
+            '-i',
+            sc.imagePath,
+            '-vf',
+            vf,
+            '-t',
+            sc.durSec.toFixed(3),
+            '-r',
+            String(fps),
+            '-c:v',
+            'libx264',
+            '-preset',
+            'veryfast',
+            '-crf',
+            '21',
+            '-pix_fmt',
+            'yuv420p',
+            '-video_track_timescale',
+            '24000',
+            '-an',
+            clipPath,
+          ]);
+        } finally {
+          if (clipAssText) {
+            await fs.rm(clipAssPath, { force: true }).catch(() => undefined);
+          }
+        }
         clipPaths[idx] = clipPath;
       }
     }),
@@ -2375,87 +2511,33 @@ export async function renderLongVideo(params: {
   );
   await fs.writeFile(concatClipsPath, concatLines.join('\n'), 'utf8');
 
-  const subtitleStyle = params.subtitleStyle || 'pill';
-  const fonts = await getActiveOverlayFonts();
-  const assText =
-    subtitleStyle !== 'none' &&
-    (params.scriptText?.trim() || (params.subtitleSegments && params.subtitleSegments.length > 0))
-      ? buildLongVideoAssContent({
-          scriptText: params.scriptText || '',
-          durationSec: audioDuration,
-          bengaliFont: fonts.bengaliFont,
-          latinFont: fonts.englishFont,
-          subtitleStyle,
-          segments: params.subtitleSegments,
-        })
-      : '';
-
-  const assPath = path.join(params.tempDir, 'long-subs.ass');
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
   const durStr = audioDuration.toFixed(3);
 
-  try {
-    if (assText) {
-      await fs.writeFile(assPath, assText, 'utf8');
-      await runFfmpeg([
-        '-y',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        concatClipsPath,
-        '-i',
-        params.audioPath,
-        '-vf',
-        buildAssFilterExpr(assPath),
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '21',
-        '-pix_fmt',
-        'yuv420p',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        '-t',
-        durStr,
-        '-shortest',
-        params.outputPath,
-      ]);
-    } else {
-      await runFfmpeg([
-        '-y',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        concatClipsPath,
-        '-i',
-        params.audioPath,
-        '-c:v',
-        'copy',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        '-t',
-        durStr,
-        '-shortest',
-        params.outputPath,
-      ]);
-    }
-  } finally {
-    await fs.rm(assPath, { force: true }).catch(() => undefined);
-  }
+  // Instant zero-reencode video stream concat + AAC audio mux
+  await runFfmpeg([
+    '-y',
+    '-f',
+    'concat',
+    '-safe',
+    '0',
+    '-i',
+    concatClipsPath,
+    '-i',
+    params.audioPath,
+    '-c:v',
+    'copy',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-movflags',
+    '+faststart',
+    '-t',
+    durStr,
+    '-shortest',
+    params.outputPath,
+  ]);
 
   return params.outputPath;
 }

@@ -21,12 +21,18 @@ import {
   ITalkingCharacter,
   IUserProfile,
   LongVideoImagesPerMinute,
+  LongVideoResolution,
   LongVideoSubtitleStyle,
   TalkingCharacterPose,
   UserProfile,
 } from './profile.model.js';
 
-export type { LongVideoImagesPerMinute, LongVideoSubtitleStyle, TalkingCharacterPose };
+export type {
+  LongVideoImagesPerMinute,
+  LongVideoResolution,
+  LongVideoSubtitleStyle,
+  TalkingCharacterPose,
+};
 
 const VALID_POSES = new Set<TalkingCharacterPose>(['closed', 'half', 'open']);
 
@@ -127,6 +133,7 @@ export interface UpdateProfileInput {
   timezone?: string;
   longVideoImagesPerMinute?: LongVideoImagesPerMinute;
   longVideoSubtitleStyle?: LongVideoSubtitleStyle;
+  longVideoResolution?: LongVideoResolution;
   socialLinks?: ISocialLinks;
   clearTalkingCharacter?: boolean;
 }
@@ -140,6 +147,7 @@ const VALID_LONG_VIDEO_SUBTITLE_STYLES = new Set<LongVideoSubtitleStyle>([
   'gold',
   'none',
 ]);
+const VALID_LONG_VIDEO_RESOLUTIONS = new Set<LongVideoResolution>(['720p', '1080p']);
 
 function sanitizeString(val: unknown, maxLen: number): string | undefined {
   if (typeof val !== 'string') return undefined;
@@ -263,6 +271,18 @@ export async function updateUserProfile(
       );
     }
     updateFields.longVideoSubtitleStyle = cleanStyle;
+  }
+
+  if (input.longVideoResolution !== undefined) {
+    const cleanRes = String(input.longVideoResolution).trim() as LongVideoResolution;
+    if (!VALID_LONG_VIDEO_RESOLUTIONS.has(cleanRes)) {
+      throw new AppError(
+        'longVideoResolution must be 720p or 1080p',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    updateFields.longVideoResolution = cleanRes;
   }
 
   if (input.socialLinks && typeof input.socialLinks === 'object') {
@@ -414,21 +434,25 @@ export async function getTalkingCharacterPoseBinary(params: {
 export async function resolveUserLongVideoPreferences(userId?: string): Promise<{
   imagesPerMinute: LongVideoImagesPerMinute;
   subtitleStyle: LongVideoSubtitleStyle;
+  resolution: LongVideoResolution;
 }> {
   const cleanId = userId?.trim();
   if (!cleanId) {
-    return { imagesPerMinute: 6, subtitleStyle: 'pill' };
+    return { imagesPerMinute: 6, subtitleStyle: 'pill', resolution: '720p' };
   }
   const profile = await UserProfile.findOne({ userId: cleanId })
-    .select('longVideoImagesPerMinute longVideoSubtitleStyle')
+    .select('longVideoImagesPerMinute longVideoSubtitleStyle longVideoResolution')
     .lean<{
       longVideoImagesPerMinute?: number;
       longVideoSubtitleStyle?: string;
+      longVideoResolution?: string;
     }>();
   const rawPace = Number(profile?.longVideoImagesPerMinute) as LongVideoImagesPerMinute;
   const rawStyle = profile?.longVideoSubtitleStyle as LongVideoSubtitleStyle;
+  const rawRes = profile?.longVideoResolution as LongVideoResolution;
   return {
     imagesPerMinute: VALID_LONG_VIDEO_PACE.has(rawPace) ? rawPace : 6,
     subtitleStyle: VALID_LONG_VIDEO_SUBTITLE_STYLES.has(rawStyle) ? rawStyle : 'pill',
+    resolution: VALID_LONG_VIDEO_RESOLUTIONS.has(rawRes) ? rawRes : '720p',
   };
 }

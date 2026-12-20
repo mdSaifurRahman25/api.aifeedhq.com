@@ -25,6 +25,8 @@ export function serializeUserProfile(params: {
           ? params.profile.longVideoImagesPerMinute
           : 6,
       longVideoSubtitleStyle: params.profile.longVideoSubtitleStyle || 'pill',
+      longVideoResolution:
+        params.profile.longVideoResolution === '1080p' ? '1080p' : '720p',
       socialLinks: {
         facebook: params.profile.socialLinks?.facebook || '',
         instagram: params.profile.socialLinks?.instagram || '',

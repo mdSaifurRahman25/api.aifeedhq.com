@@ -28,6 +28,7 @@ export interface ITalkingCharacter {
 
 export type LongVideoImagesPerMinute = 6 | 8 | 10;
 export type LongVideoSubtitleStyle = 'pill' | 'yellow' | 'outline' | 'ocean' | 'gold' | 'none';
+export type LongVideoResolution = '720p' | '1080p';
 
 export interface IUserProfile extends Document {
   userId: string;
@@ -37,6 +38,7 @@ export interface IUserProfile extends Document {
   timezone: string;
   longVideoImagesPerMinute: LongVideoImagesPerMinute;
   longVideoSubtitleStyle: LongVideoSubtitleStyle;
+  longVideoResolution: LongVideoResolution;
   socialLinks: ISocialLinks;
   talkingCharacter: ITalkingCharacter;
   createdAt: Date;
@@ -114,6 +116,11 @@ const userProfileSchema = new Schema<IUserProfile>(
       type: String,
       enum: ['pill', 'yellow', 'outline', 'ocean', 'gold', 'none'],
       default: 'pill',
+    },
+    longVideoResolution: {
+      type: String,
+      enum: ['720p', '1080p'],
+      default: '720p',
     },
     socialLinks: { type: socialLinksSchema, default: () => ({}) },
     talkingCharacter: { type: talkingCharacterSchema, default: () => ({}) },

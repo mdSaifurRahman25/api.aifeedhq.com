@@ -29,6 +29,7 @@ import {
   concatAudioClips,
   extractSpeechPoseLevels,
   getAudioDurationSec,
+  LongVideoResolution,
   LongVideoSubtitleStyle,
   MotionGraphicRenderScene,
   ReelAudioMixOptions,
@@ -985,6 +986,7 @@ export async function generateContentForPost(params: {
   longVideoOptions?: {
     imagesPerMinute?: 6 | 8 | 10;
     subtitleStyle?: LongVideoSubtitleStyle;
+    resolution?: LongVideoResolution;
   };
 }): Promise<GeneratedContentOutput> {
   if (params.postType === 'Reel') {
@@ -1145,31 +1147,31 @@ export async function generateContentForPost(params: {
         ? scenesNarration
         : voiceoverCandidate || scenesNarration || plan.caption;
 
-    // 1) Synthesize & silence-trim each natural spoken segment cleanly so audio ends strictly at the final word
+    // 1) Synthesize & silence-trim spoken chunks in parallel batches of 3 for fast ZeoTool generation
     const speechChunks = splitTextIntoSpeechChunks(narration, 900);
-    const trimmedPaths: string[] = [];
-    const rawSegmentMeta: Array<{ text: string; dur: number }> = [];
-    let usedTtsProvider = '';
-    let usedTtsVoice = '';
-
-    for (let i = 0; i < speechChunks.length; i += 1) {
-      const segText = speechChunks[i];
+    const chunkResults = await mapWithConcurrency(speechChunks, 3, async (segText, i) => {
       const rawClip = path.join(tempDir, `long-raw-${i}.mp3`);
       const trimmedClip = path.join(tempDir, `long-trimmed-${i}.mp3`);
       const ttsRes = await synthesizeSpeech(segText, rawClip, params.voiceOverride);
-      if (!usedTtsProvider) {
-        usedTtsProvider = ttsRes.provider;
-        usedTtsVoice = ttsRes.voice || '';
-      }
       await trimSpeechClipAudio({
         inputPath: rawClip,
         outputPath: trimmedClip,
         expectedText: segText,
       });
       const dur = await getAudioDurationSec(trimmedClip);
-      trimmedPaths.push(trimmedClip);
-      rawSegmentMeta.push({ text: segText, dur });
-    }
+      return {
+        text: segText,
+        dur,
+        trimmedClip,
+        provider: ttsRes.provider,
+        voice: ttsRes.voice || '',
+      };
+    });
+
+    const trimmedPaths = chunkResults.map((c) => c.trimmedClip);
+    const rawSegmentMeta = chunkResults.map((c) => ({ text: c.text, dur: c.dur }));
+    const usedTtsProvider = chunkResults[0]?.provider || '';
+    const usedTtsVoice = chunkResults[0]?.voice || '';
 
     const audioPath = path.join(tempDir, 'long-voice.mp3');
     await concatAudioClips({ audioPaths: trimmedPaths, outputPath: audioPath });
@@ -1206,7 +1208,7 @@ export async function generateContentForPost(params: {
     });
 
     const secPerScene = totalAudioDur / Math.max(1, visualPrompts.length);
-    const frameResults = await mapWithConcurrency(visualPrompts, 3, async (prompt, i) => {
+    const frameResults = await mapWithConcurrency(visualPrompts, 5, async (prompt, i) => {
       const framePath = path.join(tempDir, `long-scene-${i}.png`);
       const genImg = await generateImage({
         prompt: prompt || params.topic,
@@ -1317,6 +1319,7 @@ export async function generateContentForPost(params: {
       tempDir,
       scriptText: assets.narration,
       subtitleStyle: params.longVideoOptions?.subtitleStyle || 'pill',
+      resolution: params.longVideoOptions?.resolution || '720p',
       subtitleSegments: assets.subtitleSegments,
     });
 
