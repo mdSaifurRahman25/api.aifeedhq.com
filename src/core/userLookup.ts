@@ -7,6 +7,7 @@ export interface PlatformUserRecord {
   id: string;
   email: string;
   name: string;
+  image?: string;
   emailVerified: boolean;
   platformRole: PlatformRole;
 }
@@ -35,6 +36,7 @@ function mapUserDoc(doc: Record<string, unknown>): PlatformUserRecord {
     id,
     email: typeof doc.email === 'string' ? doc.email.toLowerCase() : '',
     name: typeof doc.name === 'string' ? doc.name : '',
+    image: typeof doc.image === 'string' ? doc.image : '',
     emailVerified: Boolean(doc.emailVerified),
     platformRole: normalizePlatformRole(doc.platformRole),
   };

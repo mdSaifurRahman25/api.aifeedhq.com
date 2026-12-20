@@ -3,11 +3,13 @@ import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors
 import { extractRequestTimeZone } from '../../core/timezone.js';
 import {
   getTalkingCharacterPoseBinary,
+  getUserAvatarBinary,
   getUserProfile,
   TalkingCharacterPose,
   UpdateProfileInput,
   updateUserProfile,
   uploadTalkingCharacterPose,
+  uploadUserAvatar,
 } from './profile.service.js';
 import { serializeUserProfile } from './profile.view.js';
 
@@ -85,5 +87,45 @@ export async function serveProfileCharacterPoseHandler(
     res.status(200).send(buffer);
   } catch (err) {
     sendControllerError(res, err, 'Presenter pose photo not found');
+  }
+}
+
+export async function uploadProfileAvatarHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as { dataUrl?: string };
+    if (!body.dataUrl?.trim()) {
+      throw new AppError('dataUrl is required', 400, 'VALIDATION_ERROR');
+    }
+    const result = await uploadUserAvatar(req.auth!.user, {
+      dataUrl: body.dataUrl,
+      originHint: extractRequestOrigin(req),
+    });
+    sendApiSuccess(req, res, serializeUserProfile(result), 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to upload profile photo');
+  }
+}
+
+export async function serveProfileAvatarHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const userIdParam = Array.isArray(req.params.userId)
+      ? req.params.userId[0]
+      : req.params.userId || '';
+    const { buffer, contentType } = await getUserAvatarBinary(userIdParam);
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader(
+      'Cache-Control',
+      req.query.v ? 'public, max-age=31536000, immutable' : 'no-cache',
+    );
+    res.status(200).send(buffer);
+  } catch (err) {
+    sendControllerError(res, err, 'Profile avatar not found');
   }
 }

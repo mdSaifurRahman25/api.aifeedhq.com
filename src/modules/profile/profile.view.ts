@@ -5,7 +5,10 @@ export function serializeUserProfile(params: {
   user: AuthenticatedUser;
   profile: IUserProfile;
   smtpConfigured: boolean;
+  fallbackAvatarUrl?: string;
 }) {
+  const resolvedAvatarUrl =
+    params.profile.avatarUrl || params.fallbackAvatarUrl || '';
   return {
     user: {
       id: params.user.id,
@@ -13,11 +16,14 @@ export function serializeUserProfile(params: {
       email: params.user.email || '',
       emailVerified: Boolean(params.user.emailVerified),
       platformRole: params.user.platformRole,
+      avatarUrl: resolvedAvatarUrl,
     },
     profile: {
       phone: params.profile.phone || '',
       bio: params.profile.bio || '',
-      avatarUrl: params.profile.avatarUrl || '',
+      avatarUrl: resolvedAvatarUrl,
+      hasCustomAvatar: Boolean(params.profile.avatarUrl),
+      hasGoogleAvatar: Boolean(params.fallbackAvatarUrl),
       timezone: params.profile.timezone || 'UTC',
       longVideoImagesPerMinute:
         params.profile.longVideoImagesPerMinute === 8 ||

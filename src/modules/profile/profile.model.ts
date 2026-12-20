@@ -35,6 +35,8 @@ export interface IUserProfile extends Document {
   phone: string;
   bio: string;
   avatarUrl: string;
+  avatarData?: Buffer;
+  avatarContentType?: string;
   timezone: string;
   longVideoImagesPerMinute: LongVideoImagesPerMinute;
   longVideoSubtitleStyle: LongVideoSubtitleStyle;
@@ -104,12 +106,33 @@ export function extractTalkingCharacterPoseBinary(
   return { buffer, contentType };
 }
 
+export function extractProfileAvatarBinary(
+  profile: Pick<IUserProfile, 'avatarData' | 'avatarContentType'> | undefined | null,
+): { buffer: Buffer; contentType: string } | null {
+  if (!profile?.avatarData) return null;
+  const rawData: unknown = profile.avatarData;
+  const buffer = Buffer.isBuffer(rawData)
+    ? rawData
+    : rawData instanceof Uint8Array
+      ? Buffer.from(rawData)
+      : (rawData as unknown as { buffer?: Buffer | Uint8Array }).buffer
+        ? Buffer.from((rawData as unknown as { buffer: Uint8Array }).buffer)
+        : Buffer.alloc(0);
+  if (buffer.byteLength === 0) return null;
+  return {
+    buffer,
+    contentType: profile.avatarContentType || 'image/jpeg',
+  };
+}
+
 const userProfileSchema = new Schema<IUserProfile>(
   {
     userId: { type: String, required: true, unique: true, index: true },
     phone: { type: String, default: '' },
     bio: { type: String, default: '' },
     avatarUrl: { type: String, default: '' },
+    avatarData: { type: Buffer },
+    avatarContentType: { type: String, default: '' },
     timezone: { type: String, default: '' },
     longVideoImagesPerMinute: { type: Number, enum: [6, 8, 10], default: 6 },
     longVideoSubtitleStyle: {

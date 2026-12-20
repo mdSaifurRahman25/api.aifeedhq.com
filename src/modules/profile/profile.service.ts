@@ -16,6 +16,7 @@ import {
 import { AuthenticatedUser } from '../../middleware/requireAuth.js';
 import { decodeImageDataUrl } from '../content/content.service.js';
 import {
+  extractProfileAvatarBinary,
   extractTalkingCharacterPoseBinary,
   ISocialLinks,
   ITalkingCharacter,
@@ -130,6 +131,7 @@ export interface UpdateProfileInput {
   phone?: string;
   bio?: string;
   avatarUrl?: string;
+  clearAvatar?: boolean;
   timezone?: string;
   longVideoImagesPerMinute?: LongVideoImagesPerMinute;
   longVideoSubtitleStyle?: LongVideoSubtitleStyle;
@@ -196,6 +198,7 @@ export async function getUserProfile(
   user: AuthenticatedUser;
   profile: IUserProfile;
   smtpConfigured: boolean;
+  fallbackAvatarUrl: string;
 }> {
   const [freshUser, profile] = await Promise.all([
     findPlatformUserById(authUser.id),
@@ -215,6 +218,7 @@ export async function getUserProfile(
       : authUser,
     profile,
     smtpConfigured: isSmtpConfigured(),
+    fallbackAvatarUrl: freshUser?.image || '',
   };
 }
 
@@ -235,7 +239,13 @@ export async function updateUserProfile(
   if (bio !== undefined) updateFields.bio = bio;
 
   const avatarUrl = sanitizeString(input.avatarUrl, 500);
-  if (avatarUrl !== undefined) updateFields.avatarUrl = avatarUrl;
+  if (input.clearAvatar === true) {
+    updateFields.avatarUrl = '';
+    updateFields.avatarData = Buffer.alloc(0);
+    updateFields.avatarContentType = '';
+  } else if (avatarUrl !== undefined) {
+    updateFields.avatarUrl = avatarUrl;
+  }
 
   const timezone = sanitizeString(input.timezone, 64);
   if (timezone !== undefined && timezone) {
@@ -429,6 +439,86 @@ export async function getTalkingCharacterPoseBinary(params: {
   }
 
   throw new AppError('Presenter pose photo not found', 404, 'NOT_FOUND');
+}
+
+export async function uploadUserAvatar(
+  authUser: AuthenticatedUser,
+  params: { dataUrl: string; originHint?: string },
+) {
+  const decoded = decodeImageDataUrl(params.dataUrl);
+  if (!decoded || decoded.buffer.byteLength === 0) {
+    throw new AppError(
+      'Invalid avatar image. Please upload a PNG, JPG, or WEBP image.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+  if (decoded.buffer.byteLength > 2 * 1024 * 1024) {
+    throw new AppError(
+      'Avatar photo is too large (max 2MB after compression).',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const contentType =
+    decoded.ext === 'jpg' || decoded.ext === 'jpeg'
+      ? 'image/jpeg'
+      : decoded.ext === 'webp'
+        ? 'image/webp'
+        : 'image/png';
+
+  const base = resolvePoseBaseUrl(params.originHint);
+  let publicUrl = `${base}/api/v1/profile/avatar/${encodeURIComponent(authUser.id)}?v=${Date.now()}`;
+
+  if (isObjectStorageConfigured()) {
+    try {
+      const uploaded = await uploadMediaToObjectStorage({
+        buffer: decoded.buffer,
+        contentType,
+        key: `avatars/${authUser.id}/avatar-${Date.now()}.${decoded.ext}`,
+      });
+      if (uploaded?.url) {
+        publicUrl = uploaded.url;
+      }
+    } catch {
+      // Fallback safely to persistent MongoDB binary serving URL
+    }
+  }
+
+  await UserProfile.findOneAndUpdate(
+    { userId: authUser.id },
+    {
+      $set: {
+        avatarUrl: publicUrl,
+        avatarData: decoded.buffer,
+        avatarContentType: contentType,
+      },
+    },
+    { upsert: true, returnDocument: 'after' },
+  );
+
+  return getUserProfile(authUser, undefined, params.originHint);
+}
+
+export async function getUserAvatarBinary(userId: string): Promise<{
+  buffer: Buffer;
+  contentType: string;
+}> {
+  const cleanUserId = userId.trim();
+  if (!cleanUserId) {
+    throw new AppError('Avatar not found', 404, 'NOT_FOUND');
+  }
+
+  const profile = await UserProfile.findOne({ userId: cleanUserId }).select(
+    'avatarData avatarContentType',
+  );
+  const extracted = extractProfileAvatarBinary(profile);
+  if (extracted) {
+    return extracted;
+  }
+
+  throw new AppError('Avatar not found', 404, 'NOT_FOUND');
 }
 
 export async function resolveUserLongVideoPreferences(userId?: string): Promise<{
