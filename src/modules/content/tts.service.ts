@@ -950,9 +950,18 @@ export async function convertAudioBufferToPlayableMp3(params: {
   }
 }
 
+function getZeoToolAudioJobsPath(suffix = ''): string {
+  const base = getZeoToolBaseUrl();
+  if (base.endsWith('/api/public/v1')) {
+    return `/audio-jobs${suffix}`;
+  }
+  return `/api/public/v1/audio-jobs${suffix}`;
+}
+
 async function normalizeSampleToWavBase64(params: {
   audioBuffer: Buffer;
   fileName: string;
+  trimSilence?: boolean;
 }): Promise<string> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-zt-wav-'));
   try {
@@ -970,6 +979,10 @@ async function normalizeSampleToWavBase64(params: {
       );
     }
 
+    const filterChain = params.trimSilence
+      ? 'highpass=f=80,silenceremove=start_periods=1:start_duration=0.15:start_threshold=-40dB:stop_periods=-1:stop_duration=0.7:stop_threshold=-40dB'
+      : 'highpass=f=80';
+
     await execFileAsync(resolveFfmpegBinary(), [
       '-y',
       '-i',
@@ -979,7 +992,7 @@ async function normalizeSampleToWavBase64(params: {
       '-ar',
       '24000',
       '-af',
-      'highpass=f=80,afftdn=nf=-25,silenceremove=start_periods=1:start_duration=0.15:start_threshold=-40dB:stop_periods=-1:stop_duration=0.6:stop_threshold=-40dB',
+      filterChain,
       '-t',
       '45',
       '-c:a',
@@ -991,9 +1004,9 @@ async function normalizeSampleToWavBase64(params: {
 
     const wavBuf = await fs.readFile(outPath);
     const cleanedDur = await getAudioDurationSec(outPath).catch(() => 0);
-    if (measuredDur > 0.5 && (cleanedDur < 14.8 || wavBuf.byteLength < 1024)) {
+    if (params.trimSilence && measuredDur > 0.5 && (cleanedDur < 14.8 || wavBuf.byteLength < 1024)) {
       throw new AppError(
-        `After trimming silent pauses, only ${Math.max(0, Math.floor(cleanedDur))}s of active speech remained (minimum 15s required). Please speak continuously without long pauses in a quiet room and record 20–45 seconds.`,
+        `After removing background noise and silent gaps, only ${Math.max(0, Math.floor(cleanedDur))}s of clear speech remained (minimum 15s required). Please speak continuously without long pauses in a quiet room and record 20–45 seconds.`,
         400,
         'VALIDATION_ERROR',
       );
@@ -1020,6 +1033,85 @@ async function normalizeSampleToWavBase64(params: {
   }
 }
 
+async function isolateVoiceWithZeoTool(wavBase64: string): Promise<{
+  buffer: Buffer;
+  fileName: string;
+}> {
+  const startData = await zeoToolFetchJson<{ task_id?: string }>(
+    getZeoToolAudioJobsPath(),
+    {
+      method: 'POST',
+      timeoutMs: 65_000,
+      body: JSON.stringify({
+        tool: 'voice_isolator',
+        audio_base64: wavBase64,
+        filename: 'sample.wav',
+      }),
+    },
+  );
+
+  const taskId = (startData.task_id || '').trim();
+  if (!taskId) {
+    throw new AppError(
+      'Voice isolator did not return a job ID.',
+      502,
+      'UPSTREAM_PROVIDER_ERROR',
+    );
+  }
+
+  for (let pollIdx = 0; pollIdx < 22; pollIdx += 1) {
+    if (pollIdx > 0) {
+      await new Promise((resolve) => setTimeout(resolve, 4000));
+    }
+    const statusData = await zeoToolFetchJson<{
+      status?: string;
+      audio_url?: string;
+      error?: string;
+    }>(getZeoToolAudioJobsPath(`/${encodeURIComponent(taskId)}`), {
+      method: 'GET',
+      timeoutMs: 30_000,
+    });
+
+    const status = (statusData.status || '').toLowerCase();
+    if (status === 'completed' && statusData.audio_url?.trim()) {
+      const downloadUrl = resolveZeoToolAssetUrl(statusData.audio_url.trim());
+      const dlRes = await fetchWithNodeIpv4Fallback(downloadUrl, {
+        method: 'GET',
+        headers: { 'User-Agent': 'AIFeedHQ-Server/1.0' },
+        timeoutMs: 45_000,
+      });
+      if (dlRes.status < 200 || dlRes.status >= 300 || dlRes.bodyBuffer.byteLength < 1024) {
+        throw new AppError(
+          `Failed to download isolated voice audio (${dlRes.status}).`,
+          502,
+          'UPSTREAM_PROVIDER_ERROR',
+        );
+      }
+      const lowerUrl = downloadUrl.toLowerCase();
+      const fileName = lowerUrl.includes('.wav')
+        ? 'isolated.wav'
+        : lowerUrl.includes('.m4a')
+          ? 'isolated.m4a'
+          : 'isolated.mp3';
+      return { buffer: dlRes.bodyBuffer, fileName };
+    }
+
+    if (status === 'failed' || status === 'error') {
+      throw new AppError(
+        statusData.error || 'Voice isolator job failed.',
+        502,
+        'UPSTREAM_PROVIDER_ERROR',
+      );
+    }
+  }
+
+  throw new AppError(
+    'Voice isolator timed out while cleaning background noise.',
+    504,
+    'UPSTREAM_PROVIDER_ERROR',
+  );
+}
+
 function sanitizeVoiceEngineMessage(rawMsg: string): string {
   return rawMsg
     .replace(/zeotool/gi, 'Voice Engine')
@@ -1034,12 +1126,14 @@ async function cloneOnZeoTool(params: {
   fileName: string;
   mimeType: string;
 }): Promise<string> {
-  const audioBase64 = await normalizeSampleToWavBase64({
+  // Stage 1 WAV: clean 24kHz mono PCM without harsh denoising or double MP3 loss
+  const rawWavBase64 = await normalizeSampleToWavBase64({
     audioBuffer: params.audioBuffer,
     fileName: params.fileName,
+    trimSilence: false,
   });
 
-  const attemptClone = async (removeNoise: boolean): Promise<string> => {
+  const attemptClone = async (wavB64: string, removeNoise: boolean): Promise<string> => {
     const data = await zeoToolFetchJson<{ voice_id?: string; id?: string }>(
       '/voice-clones',
       {
@@ -1047,7 +1141,7 @@ async function cloneOnZeoTool(params: {
         timeoutMs: 65_000,
         body: JSON.stringify({
           voice_name: params.title.slice(0, 80),
-          audio_base64: audioBase64,
+          audio_base64: wavB64,
           language: 'bn',
           description: 'AIFeedHQ Brand Voice',
           remove_noise: removeNoise,
@@ -1067,14 +1161,38 @@ async function cloneOnZeoTool(params: {
 
   try {
     try {
-      return await attemptClone(true);
+      // Stage 1: Direct clone (zero extra credits for already-clean recordings)
+      return await attemptClone(rawWavBase64, true);
     } catch (firstErr) {
       const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr || '');
-      if (/GENERATION_FAILED|cleaner recording|502/i.test(firstMsg)) {
-        console.warn('[tts:clone] Retrying ZeoTool voice clone with remove_noise=false after:', firstMsg);
-        return await attemptClone(false);
+      if (!/GENERATION_FAILED|cleaner recording|502/i.test(firstMsg)) {
+        throw firstErr;
       }
-      throw firstErr;
+
+      // Stage 2: Rescue noisy recordings with ZeoTool AI Voice Isolator + silence trimming
+      console.warn('[tts:clone] Direct clone failed; running AI Voice Isolator rescue:', firstMsg);
+      let isolatedAudio: { buffer: Buffer; fileName: string } | null = null;
+      try {
+        isolatedAudio = await isolateVoiceWithZeoTool(rawWavBase64);
+      } catch (isoErr) {
+        console.warn(
+          '[tts:clone] AI Voice Isolator rescue skipped:',
+          isoErr instanceof Error ? isoErr.message : isoErr,
+        );
+      }
+
+      if (isolatedAudio) {
+        const isolatedWavBase64 = await normalizeSampleToWavBase64({
+          audioBuffer: isolatedAudio.buffer,
+          fileName: isolatedAudio.fileName,
+          trimSilence: true,
+        });
+        return await attemptClone(isolatedWavBase64, false);
+      }
+
+      // Stage 3: Fallback attempt with raw WAV and remove_noise=false
+      console.warn('[tts:clone] Retrying direct clone with remove_noise=false');
+      return await attemptClone(rawWavBase64, false);
     }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err || '');

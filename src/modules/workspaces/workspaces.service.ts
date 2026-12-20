@@ -648,9 +648,9 @@ export async function uploadWorkspaceBrandVoice(
       id,
       displayVoiceName,
       storedUrl: stored.url,
-      audioBuffer: finalAudioBuffer,
-      cleanFileName: finalCleanFileName,
-      contentType: finalContentType,
+      audioBuffer: rawAudioBuffer,
+      cleanFileName: meta.cleanFileName,
+      contentType: meta.contentType,
     }).catch((err) => {
       console.warn('[tts:async-clone] Background voice training failed:', err instanceof Error ? err.message : err);
     });
@@ -663,9 +663,9 @@ export async function uploadWorkspaceBrandVoice(
     id,
     displayVoiceName,
     storedUrl: stored.url,
-    audioBuffer: finalAudioBuffer,
-    cleanFileName: finalCleanFileName,
-    contentType: finalContentType,
+    audioBuffer: rawAudioBuffer,
+    cleanFileName: meta.cleanFileName,
+    contentType: meta.contentType,
   });
 }
 
