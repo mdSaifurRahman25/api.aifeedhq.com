@@ -962,26 +962,31 @@ async function normalizeSampleToWavBase64(params: {
   audioBuffer: Buffer;
   fileName: string;
   trimSilence?: boolean;
-}): Promise<string> {
+  sampleRate?: 24000 | 44100;
+  normalizeLoudness?: boolean;
+}): Promise<{ base64: string; durationSec: number; rawDurationSec: number }> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-zt-wav-'));
-  try {
-    const ext = path.extname(params.fileName || '') || '.audio';
-    const inPath = path.join(tempDir, `input${ext}`);
-    const outPath = path.join(tempDir, 'sample.wav');
-    await fs.writeFile(inPath, params.audioBuffer);
+  const targetRate = params.sampleRate ?? 44100;
+  const applyLoudnorm = params.normalizeLoudness ?? true;
 
-    const measuredDur = await getAudioDurationSec(inPath).catch(() => 0);
-    if (measuredDur > 0.5 && measuredDur < 14.8) {
-      throw new AppError(
-        `Voice sample is too short (${Math.floor(measuredDur)}s). Please provide 15–60 seconds of clear speech.`,
-        400,
-        'VALIDATION_ERROR',
+  const renderWav = async (
+    inPath: string,
+    outPath: string,
+    withSilenceTrim: boolean,
+  ): Promise<{ buf: Buffer; dur: number }> => {
+    const filters: string[] = ['highpass=f=75'];
+    if (applyLoudnorm) {
+      // Broadcast speech normalization (-16 LUFS) ensures quiet laptop/phone recordings
+      // have consistent speech energy before silence trimming and AI voice cloning.
+      filters.push('loudnorm=I=-16:TP=-1.5:LRA=11');
+    }
+    if (withSilenceTrim) {
+      // Run silence trimming AFTER loudnorm so quiet syllables are never chopped out,
+      // while dead pauses (>0.45s below -38dB) are cleanly compacted.
+      filters.push(
+        'silenceremove=start_periods=1:start_duration=0.1:start_threshold=-38dB:stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB',
       );
     }
-
-    const filterChain = params.trimSilence
-      ? 'highpass=f=80,silenceremove=start_periods=1:start_duration=0.15:start_threshold=-40dB:stop_periods=-1:stop_duration=0.7:stop_threshold=-40dB'
-      : 'highpass=f=80';
 
     await execFileAsync(resolveFfmpegBinary(), [
       '-y',
@@ -990,9 +995,9 @@ async function normalizeSampleToWavBase64(params: {
       '-ac',
       '1',
       '-ar',
-      '24000',
+      String(targetRate),
       '-af',
-      filterChain,
+      filters.join(','),
       '-t',
       '45',
       '-c:a',
@@ -1002,30 +1007,102 @@ async function normalizeSampleToWavBase64(params: {
       outPath,
     ]);
 
-    const wavBuf = await fs.readFile(outPath);
-    const cleanedDur = await getAudioDurationSec(outPath).catch(() => 0);
-    if (params.trimSilence && measuredDur > 0.5 && (cleanedDur < 14.8 || wavBuf.byteLength < 1024)) {
+    const buf = await fs.readFile(outPath);
+    const dur = await getAudioDurationSec(outPath).catch(() => 0);
+    return { buf, dur };
+  };
+
+  try {
+    const ext = path.extname(params.fileName || '') || '.audio';
+    const inPath = path.join(tempDir, `input${ext}`);
+    await fs.writeFile(inPath, params.audioBuffer);
+
+    const measuredDur = await getAudioDurationSec(inPath).catch(() => 0);
+    if (measuredDur > 0.5 && measuredDur < 14.5) {
       throw new AppError(
-        `After removing background noise and silent gaps, only ${Math.max(0, Math.floor(cleanedDur))}s of clear speech remained (minimum 15s required). Please speak continuously without long pauses in a quiet room and record 20–45 seconds.`,
+        `Voice sample is too short (${Math.floor(measuredDur)}s). Please provide 15–60 seconds of clear speech.`,
         400,
         'VALIDATION_ERROR',
       );
     }
-    if (wavBuf.byteLength < 1024 && isWavBuffer(params.audioBuffer) && params.audioBuffer.byteLength <= 10 * 1024 * 1024) {
-      return params.audioBuffer.toString('base64');
-    }
-    if (wavBuf.byteLength > 10 * 1024 * 1024) {
-      throw new AppError(
-        'Normalized WAV voice sample exceeds 10MB limit.',
-        400,
-        'VALIDATION_ERROR',
+
+    let chosen = await renderWav(
+      inPath,
+      path.join(tempDir, 'sample-primary.wav'),
+      Boolean(params.trimSilence),
+    );
+
+    // If silence trimming reduced total duration under 15.2s on a >=15s recording,
+    // automatically fall back to the untrimmed loudnorm WAV so ZeoTool never sees a <15s clip.
+    if (params.trimSilence && chosen.dur < 15.2 && measuredDur >= 14.5) {
+      console.warn(
+        `[tts:clone] Trimmed audio fell to ${chosen.dur.toFixed(1)}s (raw=${measuredDur.toFixed(1)}s); falling back to untrimmed loudnorm WAV`,
+      );
+      chosen = await renderWav(
+        inPath,
+        path.join(tempDir, 'sample-untrimmed.wav'),
+        false,
       );
     }
-    return wavBuf.toString('base64');
+
+    if (chosen.buf.byteLength < 1024 && isWavBuffer(params.audioBuffer) && params.audioBuffer.byteLength <= 10 * 1024 * 1024) {
+      return {
+        base64: params.audioBuffer.toString('base64'),
+        durationSec: measuredDur,
+        rawDurationSec: measuredDur,
+      };
+    }
+
+    // If 44.1kHz WAV somehow exceeds 10MB (unlikely at <=45s mono), retry at 24kHz
+    if (chosen.buf.byteLength > 10 * 1024 * 1024) {
+      const fallback24kPath = path.join(tempDir, 'sample-24k.wav');
+      await execFileAsync(resolveFfmpegBinary(), [
+        '-y',
+        '-i',
+        inPath,
+        '-ac',
+        '1',
+        '-ar',
+        '24000',
+        '-af',
+        'highpass=f=75,loudnorm=I=-16:TP=-1.5:LRA=11',
+        '-t',
+        '45',
+        '-c:a',
+        'pcm_s16le',
+        '-f',
+        'wav',
+        fallback24kPath,
+      ]);
+      const buf24 = await fs.readFile(fallback24kPath);
+      const dur24 = await getAudioDurationSec(fallback24kPath).catch(() => measuredDur);
+      if (buf24.byteLength > 10 * 1024 * 1024) {
+        throw new AppError(
+          'Normalized WAV voice sample exceeds 10MB limit.',
+          400,
+          'VALIDATION_ERROR',
+        );
+      }
+      return {
+        base64: buf24.toString('base64'),
+        durationSec: dur24,
+        rawDurationSec: measuredDur,
+      };
+    }
+
+    return {
+      base64: chosen.buf.toString('base64'),
+      durationSec: chosen.dur || measuredDur,
+      rawDurationSec: measuredDur,
+    };
   } catch (err) {
     if (err instanceof AppError) throw err;
     if (isWavBuffer(params.audioBuffer) && params.audioBuffer.byteLength <= 10 * 1024 * 1024) {
-      return params.audioBuffer.toString('base64');
+      return {
+        base64: params.audioBuffer.toString('base64'),
+        durationSec: 0,
+        rawDurationSec: 0,
+      };
     }
     throw err;
   } finally {
@@ -1126,26 +1203,38 @@ async function cloneOnZeoTool(params: {
   fileName: string;
   mimeType: string;
 }): Promise<string> {
-  // Stage 1 WAV: clean 24kHz mono PCM without harsh denoising or double MP3 loss
-  const rawWavBase64 = await normalizeSampleToWavBase64({
+  // Stage 1 WAV: Broadcast-loudness (-16 LUFS) + gentle pause compaction at 44.1kHz mono PCM
+  const conditioned = await normalizeSampleToWavBase64({
     audioBuffer: params.audioBuffer,
     fileName: params.fileName,
-    trimSilence: false,
+    trimSilence: true,
+    sampleRate: 44100,
+    normalizeLoudness: true,
   });
+  console.info(
+    `[tts:clone] Prepared broadcast WAV: raw=${conditioned.rawDurationSec.toFixed(1)}s, final=${conditioned.durationSec.toFixed(1)}s, b64Len=${conditioned.base64.length}`,
+  );
 
-  const attemptClone = async (wavB64: string, removeNoise: boolean): Promise<string> => {
+  const attemptClone = async (
+    wavB64: string,
+    opts: { removeNoise: boolean; language?: string },
+  ): Promise<string> => {
+    const payload: Record<string, unknown> = {
+      voice_name: params.title.slice(0, 80),
+      audio_base64: wavB64,
+      description: 'AIFeedHQ Brand Voice',
+      remove_noise: opts.removeNoise,
+    };
+    if (opts.language) {
+      payload.language = opts.language;
+    }
+
     const data = await zeoToolFetchJson<{ voice_id?: string; id?: string }>(
       '/voice-clones',
       {
         method: 'POST',
         timeoutMs: 65_000,
-        body: JSON.stringify({
-          voice_name: params.title.slice(0, 80),
-          audio_base64: wavB64,
-          language: 'bn',
-          description: 'AIFeedHQ Brand Voice',
-          remove_noise: removeNoise,
-        }),
+        body: JSON.stringify(payload),
       },
     );
     const voiceId = (data.voice_id || data.id || '').trim();
@@ -1159,41 +1248,86 @@ async function cloneOnZeoTool(params: {
     return voiceId;
   };
 
+  const isRetryableCloneFailure = (err: unknown): boolean => {
+    const msg = err instanceof Error ? err.message : String(err || '');
+    return /GENERATION_FAILED|cleaner recording|502/i.test(msg);
+  };
+
   try {
+    // Stage 1: Direct clone with broadcast-normalized 44.1kHz WAV (zero extra isolator credits)
     try {
-      // Stage 1: Direct clone (zero extra credits for already-clean recordings)
-      return await attemptClone(rawWavBase64, true);
+      return await attemptClone(conditioned.base64, { removeNoise: true, language: 'bn' });
     } catch (firstErr) {
-      const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr || '');
-      if (!/GENERATION_FAILED|cleaner recording|502/i.test(firstMsg)) {
-        throw firstErr;
-      }
-
-      // Stage 2: Rescue noisy recordings with ZeoTool AI Voice Isolator + silence trimming
-      console.warn('[tts:clone] Direct clone failed; running AI Voice Isolator rescue:', firstMsg);
-      let isolatedAudio: { buffer: Buffer; fileName: string } | null = null;
-      try {
-        isolatedAudio = await isolateVoiceWithZeoTool(rawWavBase64);
-      } catch (isoErr) {
-        console.warn(
-          '[tts:clone] AI Voice Isolator rescue skipped:',
-          isoErr instanceof Error ? isoErr.message : isoErr,
-        );
-      }
-
-      if (isolatedAudio) {
-        const isolatedWavBase64 = await normalizeSampleToWavBase64({
-          audioBuffer: isolatedAudio.buffer,
-          fileName: isolatedAudio.fileName,
-          trimSilence: true,
-        });
-        return await attemptClone(isolatedWavBase64, false);
-      }
-
-      // Stage 3: Fallback attempt with raw WAV and remove_noise=false
-      console.warn('[tts:clone] Retrying direct clone with remove_noise=false');
-      return await attemptClone(rawWavBase64, false);
+      if (!isRetryableCloneFailure(firstErr)) throw firstErr;
+      console.warn(
+        '[tts:clone] Stage 1 (conditioned + remove_noise=true + bn) failed:',
+        firstErr instanceof Error ? firstErr.message : firstErr,
+      );
     }
+
+    // Stage 2: Direct clone without ZeoTool's internal denoiser & auto-detect language
+    // (avoids upstream denoiser/language-tag edge-case rejections on already-conditioned speech)
+    try {
+      return await attemptClone(conditioned.base64, { removeNoise: false });
+    } catch (secondErr) {
+      if (!isRetryableCloneFailure(secondErr)) throw secondErr;
+      console.warn(
+        '[tts:clone] Stage 2 (conditioned + remove_noise=false + auto-lang) failed:',
+        secondErr instanceof Error ? secondErr.message : secondErr,
+      );
+    }
+
+    // Stage 3: Full AI Voice Isolator rescue -> re-normalize isolated voice to -16 LUFS -> clone
+    let isolatedWavBase64: string | null = null;
+    try {
+      const isolatorInput = await normalizeSampleToWavBase64({
+        audioBuffer: params.audioBuffer,
+        fileName: params.fileName,
+        trimSilence: false,
+        sampleRate: 24000,
+        normalizeLoudness: true,
+      });
+      const isolatedAudio = await isolateVoiceWithZeoTool(isolatorInput.base64);
+      const conditionedIso = await normalizeSampleToWavBase64({
+        audioBuffer: isolatedAudio.buffer,
+        fileName: isolatedAudio.fileName,
+        trimSilence: true,
+        sampleRate: 44100,
+        normalizeLoudness: true,
+      });
+      isolatedWavBase64 = conditionedIso.base64;
+      console.info(
+        `[tts:clone] Stage 3 AI Voice Isolator succeeded: final=${conditionedIso.durationSec.toFixed(1)}s`,
+      );
+    } catch (isoErr) {
+      console.warn(
+        '[tts:clone] Stage 3 AI Voice Isolator rescue failed:',
+        isoErr instanceof Error ? isoErr.message : isoErr,
+      );
+    }
+
+    if (isolatedWavBase64) {
+      try {
+        return await attemptClone(isolatedWavBase64, { removeNoise: false });
+      } catch (isoCloneErr) {
+        if (!isRetryableCloneFailure(isoCloneErr)) throw isoCloneErr;
+        console.warn(
+          '[tts:clone] Stage 3a (isolated + remove_noise=false) failed; trying remove_noise=true:',
+          isoCloneErr instanceof Error ? isoCloneErr.message : isoCloneErr,
+        );
+        return await attemptClone(isolatedWavBase64, { removeNoise: true });
+      }
+    }
+
+    // Final fallback if isolator was unavailable: try untrimmed broadcast WAV
+    const untrimmed = await normalizeSampleToWavBase64({
+      audioBuffer: params.audioBuffer,
+      fileName: params.fileName,
+      trimSilence: false,
+      sampleRate: 24000,
+      normalizeLoudness: true,
+    });
+    return await attemptClone(untrimmed.base64, { removeNoise: false });
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err || '');
     console.warn('[tts:clone] ZeoTool clone failed:', rawMsg);
