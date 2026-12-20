@@ -1,6 +1,6 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
 
-export type WorkspaceVoiceStatus = 'none' | 'ready' | 'failed';
+export type WorkspaceVoiceStatus = 'none' | 'training' | 'ready' | 'failed';
 export type WorkspaceVoiceMode = 'platform_default' | 'catalog_preset' | 'cloned_brand';
 export type AiBrainSource = 'google_doc' | 'in_app';
 
@@ -56,7 +56,7 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     voiceName: { type: String, default: '', trim: true },
     voiceStatus: {
       type: String,
-      enum: ['none', 'ready', 'failed'],
+      enum: ['none', 'training', 'ready', 'failed'],
       default: 'none',
     },
     voiceError: { type: String, default: '', trim: true },

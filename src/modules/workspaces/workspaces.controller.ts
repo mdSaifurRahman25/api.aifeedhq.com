@@ -89,12 +89,19 @@ export async function saveLegacyWorkspaceHandler(req: Request, res: Response): P
 
 export async function uploadWorkspaceVoiceHandler(req: Request, res: Response): Promise<void> {
   try {
+    const asyncFlag = req.query.async === '1' || req.query.async === 'true';
     const updated = await uploadWorkspaceBrandVoice(
       req.tenant!.id,
       String(req.params.id || ''),
       req.body as WorkspaceVoiceUploadBody,
+      { asyncMode: asyncFlag },
     );
-    sendApiSuccess(req, res, { workspace: serializeWorkspace(updated) });
+    sendApiSuccess(
+      req,
+      res,
+      { workspace: serializeWorkspace(updated) },
+      updated.voiceStatus === 'training' ? 202 : 200,
+    );
   } catch (err) {
     sendControllerError(res, err, 'Failed to train workspace brand voice');
   }

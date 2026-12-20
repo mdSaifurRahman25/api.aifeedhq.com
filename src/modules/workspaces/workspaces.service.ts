@@ -14,6 +14,7 @@ import {
   buildWorkspaceVoicePreviewOverride,
   clearWorkspaceVoiceSyncCooldown,
   cloneVoiceFromAudioBuffer,
+  convertAudioBufferToPlayableMp3,
   synthesizeSpeech,
 } from '../content/tts.service.js';
 import { getAiBrain } from '../google/brain.service.js';
@@ -484,10 +485,80 @@ async function removeLocalVoiceSampleIfAny(sampleUrl?: string): Promise<void> {
   await fs.rm(localPath, { force: true }).catch(() => {});
 }
 
+async function runWorkspaceVoiceCloneAndPersist(params: {
+  tenantId: string;
+  id: string;
+  displayVoiceName: string;
+  storedUrl: string;
+  audioBuffer: Buffer;
+  cleanFileName: string;
+  contentType: string;
+}): Promise<IWorkspaceConfig> {
+  try {
+    const cloned = await cloneVoiceFromAudioBuffer({
+      title: params.displayVoiceName,
+      audioBuffer: params.audioBuffer,
+      fileName: params.cleanFileName,
+      mimeType: params.contentType,
+    });
+
+    const updated = await WorkspaceConfig.findOneAndUpdate(
+      { _id: params.id, tenantId: params.tenantId },
+      {
+        $set: {
+          voiceName: params.displayVoiceName,
+          voiceStatus: 'ready',
+          voiceError: '',
+          voiceSampleUrl: params.storedUrl,
+          voiceMode: 'cloned_brand',
+          voiceFishAudioId: cloned.provider === 'fish-audio' ? cloned.voiceId : '',
+          voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
+          voiceZeoToolId: cloned.provider === 'zeotool' ? cloned.voiceId : '',
+        },
+      },
+      { returnDocument: 'after' },
+    );
+    clearWorkspaceVoiceSyncCooldown(params.id);
+    if (!updated) {
+      throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+    }
+    return updated;
+  } catch (err) {
+    const errMessage =
+      err instanceof AppError
+        ? err.message
+        : 'Voice training failed. Please check the audio quality and try again.';
+
+    await removeLocalVoiceSampleIfAny(params.storedUrl);
+    await WorkspaceConfig.findOneAndUpdate(
+      { _id: params.id, tenantId: params.tenantId },
+      {
+        $set: {
+          voiceName: params.displayVoiceName,
+          voiceStatus: 'failed',
+          voiceError: errMessage,
+          voiceSampleUrl: '',
+          voiceMode: 'platform_default',
+          voiceFishAudioId: '',
+          voiceElevenLabsId: '',
+          voiceZeoToolId: '',
+        },
+      },
+    );
+    clearWorkspaceVoiceSyncCooldown(params.id);
+
+    if (err instanceof AppError) {
+      throw err;
+    }
+    throw new AppError(errMessage, 502, 'UPSTREAM_PROVIDER_ERROR');
+  }
+}
+
 export async function uploadWorkspaceBrandVoice(
   tenantId: string,
   id: string,
   body: WorkspaceVoiceUploadBody,
+  options: { asyncMode?: boolean } = {},
 ): Promise<IWorkspaceConfig> {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
@@ -507,30 +578,41 @@ export async function uploadWorkspaceBrandVoice(
   const detectedMime = dataUrlMatch ? dataUrlMatch[1] : body.mimeType;
   const base64Body = (dataUrlMatch ? dataUrlMatch[2] : rawPayload).replace(/\s+/g, '');
 
-  const { ext, contentType, cleanFileName } = resolveVoiceFileMetadata(
-    body.fileName,
-    detectedMime,
-  );
+  const meta = resolveVoiceFileMetadata(body.fileName, detectedMime);
 
-  const audioBuffer = Buffer.from(base64Body, 'base64');
-  if (audioBuffer.byteLength < 1024) {
+  const rawAudioBuffer = Buffer.from(base64Body, 'base64');
+  if (rawAudioBuffer.byteLength < 1024) {
     throw new AppError('Audio sample is too short or empty.', 400, 'VALIDATION_ERROR');
   }
-  if (audioBuffer.byteLength > MAX_VOICE_BYTES) {
+  if (rawAudioBuffer.byteLength > MAX_VOICE_BYTES) {
     throw new AppError('Audio sample must be 10MB or smaller.', 400, 'VALIDATION_ERROR');
   }
 
+  // Convert browser recordings (.webm/.ogg/.m4a) to MP3 when FFmpeg succeeds so <audio> displays exact duration
+  const convertedMp3 =
+    meta.ext !== '.mp3'
+      ? await convertAudioBufferToPlayableMp3({
+          audioBuffer: rawAudioBuffer,
+          fileName: meta.cleanFileName,
+        })
+      : null;
+
+  const finalExt = convertedMp3 ? convertedMp3.ext : meta.ext;
+  const finalContentType = convertedMp3 ? convertedMp3.contentType : meta.contentType;
+  const finalCleanFileName = convertedMp3 ? convertedMp3.cleanFileName : meta.cleanFileName;
+  const finalAudioBuffer = convertedMp3 ? convertedMp3.buffer : rawAudioBuffer;
+
   const uploadsDir = path.resolve(process.cwd(), 'uploads', 'voices');
   await fs.mkdir(uploadsDir, { recursive: true });
-  const storageFileName = `${id}-${crypto.randomUUID().slice(0, 8)}${ext}`;
+  const storageFileName = `${id}-${crypto.randomUUID().slice(0, 8)}${finalExt}`;
   const localPath = path.join(uploadsDir, storageFileName);
-  await fs.writeFile(localPath, audioBuffer);
+  await fs.writeFile(localPath, finalAudioBuffer);
 
   const stored = await uploadMediaToObjectStorage({
     filePath: localPath,
-    buffer: audioBuffer,
+    buffer: finalAudioBuffer,
     key: `voices/${storageFileName}`,
-    contentType,
+    contentType: finalContentType,
     cleanupLocal: false,
   });
 
@@ -539,48 +621,14 @@ export async function uploadWorkspaceBrandVoice(
   const displayVoiceName =
     (body.voiceName || '').trim().slice(0, 80) || `${workspace.name} Voice`;
 
-  try {
-    const cloned = await cloneVoiceFromAudioBuffer({
-      title: displayVoiceName,
-      audioBuffer,
-      fileName: cleanFileName,
-      mimeType: contentType,
-    });
-
-    const updated = await WorkspaceConfig.findOneAndUpdate(
+  if (options.asyncMode) {
+    const queued = await WorkspaceConfig.findOneAndUpdate(
       { _id: id, tenantId },
       {
         $set: {
           voiceName: displayVoiceName,
-          voiceStatus: 'ready',
+          voiceStatus: 'training',
           voiceError: '',
-          voiceSampleUrl: stored.url,
-          voiceMode: 'cloned_brand',
-          voiceFishAudioId: cloned.provider === 'fish-audio' ? cloned.voiceId : '',
-          voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
-          voiceZeoToolId: cloned.provider === 'zeotool' ? cloned.voiceId : '',
-        },
-      },
-      { returnDocument: 'after' },
-    );
-    clearWorkspaceVoiceSyncCooldown(id);
-    if (!updated) {
-      throw new AppError('Workspace not found', 404, 'NOT_FOUND');
-    }
-    return updated;
-  } catch (err) {
-    const errMessage =
-      err instanceof AppError
-        ? err.message
-        : 'Voice training failed. Please check the audio quality and try again.';
-
-    await WorkspaceConfig.findOneAndUpdate(
-      { _id: id, tenantId },
-      {
-        $set: {
-          voiceName: displayVoiceName,
-          voiceStatus: 'failed',
-          voiceError: errMessage,
           voiceSampleUrl: stored.url,
           voiceMode: 'platform_default',
           voiceFishAudioId: '',
@@ -588,14 +636,37 @@ export async function uploadWorkspaceBrandVoice(
           voiceZeoToolId: '',
         },
       },
+      { returnDocument: 'after' },
     );
     clearWorkspaceVoiceSyncCooldown(id);
-
-    if (err instanceof AppError) {
-      throw err;
+    if (!queued) {
+      throw new AppError('Workspace not found', 404, 'NOT_FOUND');
     }
-    throw new AppError(errMessage, 502, 'UPSTREAM_PROVIDER_ERROR');
+
+    void runWorkspaceVoiceCloneAndPersist({
+      tenantId,
+      id,
+      displayVoiceName,
+      storedUrl: stored.url,
+      audioBuffer: finalAudioBuffer,
+      cleanFileName: finalCleanFileName,
+      contentType: finalContentType,
+    }).catch((err) => {
+      console.warn('[tts:async-clone] Background voice training failed:', err instanceof Error ? err.message : err);
+    });
+
+    return queued;
   }
+
+  return runWorkspaceVoiceCloneAndPersist({
+    tenantId,
+    id,
+    displayVoiceName,
+    storedUrl: stored.url,
+    audioBuffer: finalAudioBuffer,
+    cleanFileName: finalCleanFileName,
+    contentType: finalContentType,
+  });
 }
 
 export async function clearWorkspaceBrandVoice(

@@ -17,6 +17,7 @@ import {
 } from '../workspaces/workspaces.model.js';
 import {
   concatAudioClips,
+  getAudioDurationSec,
   resolveFfmpegBinary,
   trimSpeechClipAudio,
 } from './ffmpeg.service.js';
@@ -358,7 +359,7 @@ async function fetchWithNodeIpv4Fallback(
 
 async function zeoToolFetchJson<T>(
   endpointPath: string,
-  init: RequestInit = {},
+  init: RequestInit & { timeoutMs?: number } = {},
 ): Promise<T> {
   const apiKey = (process.env.ZEOTOOL_API_KEY || '')
     .trim()
@@ -385,7 +386,7 @@ async function zeoToolFetchJson<T>(
     const res = await fetchWithNodeIpv4Fallback(url, {
       ...init,
       headers,
-      timeoutMs: 115_000,
+      timeoutMs: init.timeoutMs ?? 115_000,
     });
 
     if (res.status === 429 && attempt === 0) {
@@ -906,6 +907,49 @@ function isWavBuffer(buf: Buffer): boolean {
   );
 }
 
+export async function convertAudioBufferToPlayableMp3(params: {
+  audioBuffer: Buffer;
+  fileName: string;
+}): Promise<{ buffer: Buffer; ext: '.mp3'; contentType: 'audio/mpeg'; cleanFileName: string } | null> {
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-voice-mp3-'));
+  try {
+    const ext = path.extname(params.fileName || '') || '.audio';
+    const inPath = path.join(tempDir, `input${ext}`);
+    const outPath = path.join(tempDir, 'brand-voice.mp3');
+    await fs.writeFile(inPath, params.audioBuffer);
+    await execFileAsync(resolveFfmpegBinary(), [
+      '-y',
+      '-i',
+      inPath,
+      '-t',
+      '58',
+      '-ac',
+      '1',
+      '-ar',
+      '24000',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '96k',
+      outPath,
+    ]);
+    const mp3Buf = await fs.readFile(outPath);
+    if (mp3Buf.byteLength >= 1024 && mp3Buf.byteLength <= 10 * 1024 * 1024) {
+      return {
+        buffer: mp3Buf,
+        ext: '.mp3',
+        contentType: 'audio/mpeg',
+        cleanFileName: 'brand-voice.mp3',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
 async function normalizeSampleToWavBase64(params: {
   audioBuffer: Buffer;
   fileName: string;
@@ -917,6 +961,15 @@ async function normalizeSampleToWavBase64(params: {
     const outPath = path.join(tempDir, 'sample.wav');
     await fs.writeFile(inPath, params.audioBuffer);
 
+    const measuredDur = await getAudioDurationSec(inPath).catch(() => 0);
+    if (measuredDur > 0.5 && measuredDur < 14.8) {
+      throw new AppError(
+        `Voice sample is too short (${Math.floor(measuredDur)}s). Please provide 15–60 seconds of clear speech.`,
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+
     await execFileAsync(resolveFfmpegBinary(), [
       '-y',
       '-i',
@@ -926,9 +979,9 @@ async function normalizeSampleToWavBase64(params: {
       '-ac',
       '1',
       '-ar',
-      '44100',
+      '24000',
       '-af',
-      'highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=9',
+      'highpass=f=80',
       '-c:a',
       'pcm_s16le',
       '-f',
@@ -980,6 +1033,7 @@ async function cloneOnZeoTool(params: {
       '/voice-clones',
       {
         method: 'POST',
+        timeoutMs: 65_000,
         body: JSON.stringify({
           voice_name: params.title.slice(0, 80),
           audio_base64: audioBase64,
