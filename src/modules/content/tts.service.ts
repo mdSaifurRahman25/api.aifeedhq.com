@@ -958,16 +958,20 @@ function getZeoToolAudioJobsPath(suffix = ''): string {
   return `/api/public/v1/audio-jobs${suffix}`;
 }
 
+const ZEOTOOL_CLONE_MAX_SECONDS = 28;
+
 async function normalizeSampleToWavBase64(params: {
   audioBuffer: Buffer;
   fileName: string;
   trimSilence?: boolean;
   sampleRate?: 24000 | 44100;
   normalizeLoudness?: boolean;
+  maxSeconds?: number;
 }): Promise<{ base64: string; durationSec: number; rawDurationSec: number }> {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-zt-wav-'));
-  const targetRate = params.sampleRate ?? 44100;
+  const targetRate = params.sampleRate ?? 24000;
   const applyLoudnorm = params.normalizeLoudness ?? true;
+  const maxSeconds = Math.min(29, Math.max(15, params.maxSeconds ?? ZEOTOOL_CLONE_MAX_SECONDS));
 
   const renderWav = async (
     inPath: string,
@@ -999,7 +1003,7 @@ async function normalizeSampleToWavBase64(params: {
       '-af',
       filters.join(','),
       '-t',
-      '45',
+      String(maxSeconds),
       '-c:a',
       'pcm_s16le',
       '-f',
@@ -1067,7 +1071,7 @@ async function normalizeSampleToWavBase64(params: {
         '-af',
         'highpass=f=75,loudnorm=I=-16:TP=-1.5:LRA=11',
         '-t',
-        '45',
+        String(maxSeconds),
         '-c:a',
         'pcm_s16le',
         '-f',
@@ -1203,13 +1207,15 @@ async function cloneOnZeoTool(params: {
   fileName: string;
   mimeType: string;
 }): Promise<string> {
-  // Stage 1 WAV: Broadcast-loudness (-16 LUFS) + gentle pause compaction at 44.1kHz mono PCM
+  // Stage 1 WAV: Broadcast-loudness (-16 LUFS) + gentle pause compaction at 24kHz mono PCM,
+  // capped strictly to 28s because ZeoTool's upstream voice cloner rejects clips over 30s.
   const conditioned = await normalizeSampleToWavBase64({
     audioBuffer: params.audioBuffer,
     fileName: params.fileName,
     trimSilence: true,
-    sampleRate: 44100,
+    sampleRate: 24000,
     normalizeLoudness: true,
+    maxSeconds: ZEOTOOL_CLONE_MAX_SECONDS,
   });
   console.info(
     `[tts:clone] Prepared broadcast WAV: raw=${conditioned.rawDurationSec.toFixed(1)}s, final=${conditioned.durationSec.toFixed(1)}s, b64Len=${conditioned.base64.length}`,
@@ -1286,14 +1292,16 @@ async function cloneOnZeoTool(params: {
         trimSilence: false,
         sampleRate: 24000,
         normalizeLoudness: true,
+        maxSeconds: ZEOTOOL_CLONE_MAX_SECONDS,
       });
       const isolatedAudio = await isolateVoiceWithZeoTool(isolatorInput.base64);
       const conditionedIso = await normalizeSampleToWavBase64({
         audioBuffer: isolatedAudio.buffer,
         fileName: isolatedAudio.fileName,
         trimSilence: true,
-        sampleRate: 44100,
+        sampleRate: 24000,
         normalizeLoudness: true,
+        maxSeconds: ZEOTOOL_CLONE_MAX_SECONDS,
       });
       isolatedWavBase64 = conditionedIso.base64;
       console.info(
