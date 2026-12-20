@@ -1,5 +1,19 @@
 import { decryptSecret, maskSecret } from '../../core/crypto.js';
-import { IWorkspaceConfig } from './workspaces.model.js';
+import { IWorkspaceConfig, WorkspaceVoiceMode } from './workspaces.model.js';
+
+function resolveSerializedVoiceMode(doc: IWorkspaceConfig, hasCustomVoice: boolean): WorkspaceVoiceMode {
+  if (
+    doc.voiceMode === 'platform_default' ||
+    doc.voiceMode === 'catalog_preset' ||
+    doc.voiceMode === 'cloned_brand'
+  ) {
+    if (doc.voiceMode === 'cloned_brand' && !hasCustomVoice) {
+      return 'platform_default';
+    }
+    return doc.voiceMode;
+  }
+  return hasCustomVoice ? 'cloned_brand' : 'platform_default';
+}
 
 /**
  * Serializes a workspace document while strictly masking `fbPageAccessToken`.
@@ -29,6 +43,9 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
       voiceStatus: 'none' as const,
       voiceError: '',
       voiceSampleUrl: '',
+      voiceMode: 'platform_default' as const,
+      selectedPlatformVoiceId: '',
+      selectedPlatformVoiceName: '',
     };
   }
 
@@ -38,6 +55,14 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
   } catch {
     decryptedToken = '';
   }
+
+  const hasCustomVoice = Boolean(
+    doc.voiceFishAudioId ||
+      doc.voiceElevenLabsId ||
+      doc.voiceZeoToolId ||
+      doc.voiceSampleUrl,
+  );
+  const voiceMode = resolveSerializedVoiceMode(doc, hasCustomVoice);
 
   return {
     id: doc._id.toString(),
@@ -57,16 +82,14 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     autoPostEnabled: doc.autoPostEnabled,
     autoCommentReplyEnabled: doc.autoCommentReplyEnabled,
     autoInboxReplyEnabled: doc.autoInboxReplyEnabled,
-    hasCustomVoice: Boolean(
-      doc.voiceFishAudioId ||
-        doc.voiceElevenLabsId ||
-        doc.voiceZeoToolId ||
-        doc.voiceSampleUrl,
-    ),
+    hasCustomVoice,
     voiceName: doc.voiceName || '',
     voiceStatus: doc.voiceStatus || 'none',
     voiceError: doc.voiceError || '',
     voiceSampleUrl: doc.voiceSampleUrl || '',
+    voiceMode,
+    selectedPlatformVoiceId: doc.selectedPlatformVoiceId || '',
+    selectedPlatformVoiceName: doc.selectedPlatformVoiceName || '',
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
   };

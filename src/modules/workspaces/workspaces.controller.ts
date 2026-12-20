@@ -1,16 +1,19 @@
 import { Request, Response } from 'express';
 import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { AiBrainDraftInput, generateAiBrainDraft } from '../content/textGenerator.service.js';
+import { listCustomerPlatformVoices } from '../content/tts.service.js';
 import {
   clearWorkspaceBrandVoice,
   createWorkspace,
   deleteWorkspace,
   listTenantWorkspaces,
+  previewWorkspaceVoice,
   resolveTenantWorkspace,
   updateWorkspace,
   uploadWorkspaceBrandVoice,
   upsertLegacyWorkspace,
   WorkspaceInputBody,
+  WorkspaceVoicePreviewBody,
   WorkspaceVoiceUploadBody,
 } from './workspaces.service.js';
 import { serializeWorkspace, serializeWorkspaces } from './workspaces.view.js';
@@ -106,6 +109,35 @@ export async function clearWorkspaceVoiceHandler(req: Request, res: Response): P
     sendApiSuccess(req, res, { workspace: serializeWorkspace(updated) });
   } catch (err) {
     sendControllerError(res, err, 'Failed to clear workspace brand voice');
+  }
+}
+
+export async function listWorkspaceVoiceCatalogHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const search = typeof req.query.search === 'string' ? req.query.search : '';
+    const catalog = await listCustomerPlatformVoices({ search });
+    sendApiSuccess(req, res, catalog);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to load voice catalog');
+  }
+}
+
+export async function previewWorkspaceVoiceHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const result = await previewWorkspaceVoice(
+      req.tenant!.id,
+      String(req.params.id || ''),
+      (req.body || {}) as WorkspaceVoicePreviewBody,
+    );
+    sendApiSuccess(req, res, result);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to generate voice preview');
   }
 }
 

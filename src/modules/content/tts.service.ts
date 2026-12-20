@@ -10,7 +10,11 @@ import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { AppError } from '../../core/errors.js';
 import { getActiveTtsConfig } from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
-import { IWorkspaceConfig, WorkspaceConfig } from '../workspaces/workspaces.model.js';
+import {
+  IWorkspaceConfig,
+  WorkspaceConfig,
+  WorkspaceVoiceMode,
+} from '../workspaces/workspaces.model.js';
 import {
   concatAudioClips,
   resolveFfmpegBinary,
@@ -38,6 +42,22 @@ export interface TtsOverrideConfig {
   ttsElevenLabsModelId?: string;
   ttsZeoToolVoiceId?: string;
   ttsZeoToolModelId?: string;
+}
+
+export interface CustomerPlatformVoiceOption {
+  id: string;
+  name: string;
+  gender: string;
+  locale: string;
+  description: string;
+  isDefault: boolean;
+}
+
+export interface CustomerPlatformVoiceCatalog {
+  engineLabel: string;
+  supportsCustomCloning: boolean;
+  defaultVoiceId: string;
+  voices: CustomerPlatformVoiceOption[];
 }
 
 export interface ZeoToolVoiceItem {
@@ -1112,23 +1132,329 @@ async function syncWorkspaceVoiceToProvider(
   }
 }
 
-const VOICEOVER_POST_TYPES = new Set<PostType>(['Reel', 'Story', 'Long_Video']);
+const VOICE_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+const customerVoiceCatalogCache = new Map<
+  string,
+  { expiresAt: number; payload: CustomerPlatformVoiceCatalog }
+>();
+
+const EDGE_FALLBACK_VOICES: ReadonlyArray<Omit<CustomerPlatformVoiceOption, 'isDefault'>> = [
+  {
+    id: 'bn-BD-PradeepNeural',
+    name: 'Pradeep (Bangladeshi Male)',
+    gender: 'Male',
+    locale: 'bn-BD',
+    description: 'Clear Dhaka Bangladeshi male narrator for Reels & explainers',
+  },
+  {
+    id: 'bn-BD-NabanitaNeural',
+    name: 'Nabanita (Bangladeshi Female)',
+    gender: 'Female',
+    locale: 'bn-BD',
+    description: 'Warm conversational Dhaka female narrator',
+  },
+  {
+    id: 'en-US-AriaNeural',
+    name: 'Aria (English Natural)',
+    gender: 'Female',
+    locale: 'en-US',
+    description: 'Natural conversational English presenter voice',
+  },
+];
+
+function resolveEffectiveEngineForActiveConfig(active: {
+  ttsProvider: TtsProvider;
+}): TtsProvider {
+  if (active.ttsProvider === 'zeotool' && process.env.ZEOTOOL_API_KEY?.trim()) {
+    return 'zeotool';
+  }
+  if (active.ttsProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY?.trim()) {
+    return 'elevenlabs';
+  }
+  if (active.ttsProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY?.trim()) {
+    return 'fish-audio';
+  }
+  return 'edge-tts';
+}
+
+function finalizeCustomerVoiceCatalog(params: {
+  engineLabel: string;
+  supportsCustomCloning: boolean;
+  defaultVoiceId: string;
+  rawVoices: Array<Omit<CustomerPlatformVoiceOption, 'isDefault'>>;
+}): CustomerPlatformVoiceCatalog {
+  const seen = new Set<string>();
+  const deduped: CustomerPlatformVoiceOption[] = [];
+  const defaultId = params.defaultVoiceId.trim();
+
+  for (const voice of params.rawVoices) {
+    const id = voice.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    deduped.push({
+      ...voice,
+      id,
+      isDefault: Boolean(defaultId && id === defaultId),
+    });
+  }
+
+  if (defaultId && !seen.has(defaultId)) {
+    deduped.unshift({
+      id: defaultId,
+      name: 'AIFeedHQ Default Voice',
+      gender: 'Balanced',
+      locale: 'bn',
+      description: 'Recommended platform voice configured by your administrator',
+      isDefault: true,
+    });
+  }
+
+  deduped.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+  return {
+    engineLabel: params.engineLabel,
+    supportsCustomCloning: params.supportsCustomCloning,
+    defaultVoiceId: defaultId,
+    voices: deduped,
+  };
+}
 
 /**
- * Resolves a workspace's white-label trained brand voice for whichever TTS engine Super Admin
- * has currently activated. Immediately returns `undefined` for non-audio post types (`Text`,
- * `Image`, `Carousel`) so image/text posts never trigger audio sync work.
+ * Lists white-labeled preset voices for whichever TTS engine Super Admin has activated.
+ * Never exposes internal vendor names or other tenants' private cloned voices.
  */
-export async function resolveWorkspaceVoiceOverride(
-  workspace: IWorkspaceConfig | null | undefined,
-  postType?: PostType,
-): Promise<TtsOverrideConfig | undefined> {
-  if (!workspace) return undefined;
-  if (postType && !VOICEOVER_POST_TYPES.has(postType)) return undefined;
-
+export async function listCustomerPlatformVoices(params?: {
+  search?: string;
+}): Promise<CustomerPlatformVoiceCatalog> {
   const active = await getActiveTtsConfig();
+  const effectiveEngine = resolveEffectiveEngineForActiveConfig(active);
+  const supportsCustomCloning = Boolean(selectCloningProvider(active.ttsProvider));
+  const defaultVoiceId =
+    effectiveEngine === 'zeotool'
+      ? active.ttsZeoToolVoiceId?.trim() || process.env.ZEOTOOL_VOICE_ID?.trim() || '21m00Tcm4TlvDq8ikWAM'
+      : effectiveEngine === 'elevenlabs'
+        ? active.ttsElevenLabsVoiceId?.trim() || process.env.ELEVENLABS_VOICE_ID?.trim() || '21m00Tcm4TlvDq8ikWAM'
+        : effectiveEngine === 'fish-audio'
+          ? active.ttsFishAudioVoiceId?.trim() || process.env.FISH_AUDIO_VOICE_ID?.trim() || ''
+          : active.ttsEdgeVoice?.trim() || 'bn-BD-PradeepNeural';
 
-  if (active.ttsProvider === 'zeotool' && process.env.ZEOTOOL_API_KEY?.trim()) {
+  const cacheKey = `${effectiveEngine}:${defaultVoiceId}:${supportsCustomCloning ? '1' : '0'}`;
+  const cached = customerVoiceCatalogCache.get(cacheKey);
+  let catalog: CustomerPlatformVoiceCatalog | null =
+    cached && cached.expiresAt > Date.now() ? cached.payload : null;
+
+  if (!catalog) {
+    let rawVoices: Array<Omit<CustomerPlatformVoiceOption, 'isDefault'>> = [];
+
+    if (effectiveEngine === 'zeotool') {
+      try {
+        const bnRes = await listZeoToolVoices({ language: 'bn', limit: 60 });
+        const collected = [...bnRes.voices];
+        if (collected.length < 15) {
+          const globalRes = await listZeoToolVoices({ limit: 40 });
+          collected.push(...globalRes.voices);
+        }
+        rawVoices = collected.map((v) => ({
+          id: v.voice_id,
+          name: v.name || 'AIFeedHQ Host',
+          gender: v.gender || 'Balanced',
+          locale:
+            Array.isArray(v.languages) && v.languages.length > 0
+              ? v.languages.slice(0, 3).join(', ')
+              : v.accent || 'bn',
+          description:
+            [v.gender, v.age, v.accent].filter(Boolean).join(' · ') ||
+            'Studio neural presenter voice',
+        }));
+      } catch (err) {
+        console.warn('[tts:catalog] ZeoTool preset fetch failed:', err instanceof Error ? err.message : err);
+      }
+    } else if (effectiveEngine === 'elevenlabs') {
+      try {
+        const res = await fetch('https://api.elevenlabs.io/v1/voices', {
+          headers: {
+            'xi-api-key': process.env.ELEVENLABS_API_KEY!.trim(),
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(20_000),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            voices?: Array<{
+              voice_id?: string;
+              name?: string;
+              category?: string;
+              labels?: Record<string, string>;
+            }>;
+          };
+          rawVoices = (Array.isArray(data.voices) ? data.voices : [])
+            .slice(0, 60)
+            .map((v) => ({
+              id: v.voice_id || '',
+              name: v.name || 'AIFeedHQ Host',
+              gender: v.labels?.gender || 'Balanced',
+              locale: v.labels?.language || v.labels?.accent || 'Multilingual',
+              description:
+                [v.labels?.gender, v.labels?.age, v.labels?.accent, v.labels?.description]
+                  .filter(Boolean)
+                  .join(' · ') ||
+                v.category ||
+                'Studio neural presenter voice',
+            }));
+        }
+      } catch (err) {
+        console.warn('[tts:catalog] ElevenLabs voice list failed:', err instanceof Error ? err.message : err);
+      }
+    } else if (effectiveEngine === 'fish-audio') {
+      try {
+        const fetchFishModels = async (query: string) => {
+          const res = await fetch(`https://api.fish.audio/model?${query}`, {
+            headers: {
+              Authorization: `Bearer ${process.env.FISH_AUDIO_API_KEY!.trim()}`,
+              Accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(20_000),
+          });
+          if (!res.ok) return [];
+          const data = (await res.json()) as {
+            items?: Array<{
+              _id?: string;
+              title?: string;
+              description?: string;
+              languages?: string[];
+            }>;
+          };
+          return Array.isArray(data.items) ? data.items : [];
+        };
+
+        let items = await fetchFishModels('page_size=30&language=bn&sort_by=task_count');
+        if (items.length < 6) {
+          items = [...items, ...(await fetchFishModels('page_size=30&sort_by=task_count'))];
+        }
+        rawVoices = items.slice(0, 50).map((m) => ({
+          id: m._id || '',
+          name: m.title || 'AIFeedHQ Host',
+          gender: 'Balanced',
+          locale:
+            Array.isArray(m.languages) && m.languages.length > 0
+              ? m.languages.slice(0, 3).join(', ')
+              : 'bn',
+          description: (m.description || '').trim().slice(0, 110) || 'Studio neural presenter voice',
+        }));
+      } catch (err) {
+        console.warn('[tts:catalog] Fish Audio model list failed:', err instanceof Error ? err.message : err);
+      }
+    } else {
+      rawVoices = [...EDGE_FALLBACK_VOICES];
+    }
+
+    catalog = finalizeCustomerVoiceCatalog({
+      engineLabel: effectiveEngine === 'edge-tts' ? 'AIFeedHQ Standard' : 'AIFeedHQ Neural',
+      supportsCustomCloning,
+      defaultVoiceId,
+      rawVoices,
+    });
+    customerVoiceCatalogCache.set(cacheKey, {
+      expiresAt: Date.now() + VOICE_CATALOG_CACHE_TTL_MS,
+      payload: catalog,
+    });
+  }
+
+  const query = params?.search?.trim().toLowerCase() || '';
+  if (!query) {
+    return catalog;
+  }
+
+  return {
+    ...catalog,
+    voices: catalog.voices.filter(
+      (v) =>
+        v.isDefault ||
+        v.name.toLowerCase().includes(query) ||
+        v.gender.toLowerCase().includes(query) ||
+        v.locale.toLowerCase().includes(query) ||
+        v.description.toLowerCase().includes(query),
+    ),
+  };
+}
+
+const VOICEOVER_POST_TYPES = new Set<PostType>(['Reel', 'Story', 'Long_Video']);
+
+export function resolveEffectiveWorkspaceVoiceMode(
+  workspace: IWorkspaceConfig | null | undefined,
+): WorkspaceVoiceMode {
+  if (!workspace) return 'platform_default';
+  const hasCustomVoice = Boolean(
+    workspace.voiceFishAudioId?.trim() ||
+      workspace.voiceElevenLabsId?.trim() ||
+      workspace.voiceZeoToolId?.trim() ||
+      workspace.voiceSampleUrl?.trim(),
+  );
+  if (
+    workspace.voiceMode === 'platform_default' ||
+    workspace.voiceMode === 'catalog_preset' ||
+    workspace.voiceMode === 'cloned_brand'
+  ) {
+    if (workspace.voiceMode === 'cloned_brand' && !hasCustomVoice) {
+      return 'platform_default';
+    }
+    return workspace.voiceMode;
+  }
+  return hasCustomVoice ? 'cloned_brand' : 'platform_default';
+}
+
+function buildCatalogPresetOverride(
+  activeProvider: TtsProvider,
+  presetVoiceId: string | undefined,
+): TtsOverrideConfig | undefined {
+  const cleanId = presetVoiceId?.trim() || '';
+  if (!cleanId) return undefined;
+
+  const isEdgeVoiceId = cleanId.endsWith('Neural') && /^[a-z]{2}-[A-Z]{2}-/.test(cleanId);
+
+  if (activeProvider === 'edge-tts') {
+    return isEdgeVoiceId ? { ttsProvider: 'edge-tts', ttsEdgeVoice: cleanId } : undefined;
+  }
+  if (isEdgeVoiceId) {
+    // Graceful fallback to Super Admin default if engine changed from Edge-TTS to neural provider
+    return undefined;
+  }
+  if (activeProvider === 'zeotool') {
+    return { ttsProvider: 'zeotool', ttsZeoToolVoiceId: cleanId };
+  }
+  if (activeProvider === 'elevenlabs') {
+    return { ttsProvider: 'elevenlabs', ttsElevenLabsVoiceId: cleanId };
+  }
+  if (activeProvider === 'fish-audio') {
+    return { ttsProvider: 'fish-audio', ttsFishAudioVoiceId: cleanId };
+  }
+  return undefined;
+}
+
+export async function buildWorkspaceVoicePreviewOverride(params: {
+  workspace: IWorkspaceConfig;
+  mode?: WorkspaceVoiceMode;
+  catalogVoiceId?: string;
+}): Promise<TtsOverrideConfig | undefined> {
+  const active = await getActiveTtsConfig();
+  const mode = params.mode || resolveEffectiveWorkspaceVoiceMode(params.workspace);
+
+  if (mode === 'platform_default') {
+    return undefined;
+  }
+  if (mode === 'catalog_preset') {
+    return buildCatalogPresetOverride(
+      active.ttsProvider,
+      params.catalogVoiceId ?? params.workspace.selectedPlatformVoiceId,
+    );
+  }
+  return resolveClonedWorkspaceVoiceOverride(params.workspace, active.ttsProvider);
+}
+
+async function resolveClonedWorkspaceVoiceOverride(
+  workspace: IWorkspaceConfig,
+  activeProvider: TtsProvider,
+): Promise<TtsOverrideConfig | undefined> {
+  if (activeProvider === 'zeotool' && process.env.ZEOTOOL_API_KEY?.trim()) {
     const voiceId =
       workspace.voiceZeoToolId?.trim() ||
       (await syncWorkspaceVoiceToProvider(workspace, 'zeotool'));
@@ -1140,7 +1466,7 @@ export async function resolveWorkspaceVoiceOverride(
     }
   }
 
-  if (active.ttsProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY?.trim()) {
+  if (activeProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY?.trim()) {
     const voiceId =
       workspace.voiceFishAudioId?.trim() ||
       (await syncWorkspaceVoiceToProvider(workspace, 'fish-audio'));
@@ -1152,7 +1478,7 @@ export async function resolveWorkspaceVoiceOverride(
     }
   }
 
-  if (active.ttsProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY?.trim()) {
+  if (activeProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY?.trim()) {
     const voiceId =
       workspace.voiceElevenLabsId?.trim() ||
       (await syncWorkspaceVoiceToProvider(workspace, 'elevenlabs'));
@@ -1167,7 +1493,7 @@ export async function resolveWorkspaceVoiceOverride(
   // Only honor legacy cross-vendor workspace clones when Super Admin is on free Edge-TTS;
   // when Super Admin explicitly selects ZeoTool / Fish Audio / ElevenLabs, never hijack it
   // with a different vendor's stored workspace voice ID.
-  if (active.ttsProvider === 'edge-tts') {
+  if (activeProvider === 'edge-tts') {
     if (workspace.voiceZeoToolId?.trim() && process.env.ZEOTOOL_API_KEY?.trim()) {
       return {
         ttsProvider: 'zeotool',
@@ -1189,4 +1515,34 @@ export async function resolveWorkspaceVoiceOverride(
   }
 
   return undefined;
+}
+
+/**
+ * Resolves a workspace's voice selection (`platform_default`, `catalog_preset`, or
+ * `cloned_brand`) for whichever TTS engine Super Admin has currently activated.
+ * Immediately returns `undefined` for non-audio post types (`Text`, `Image`, `Carousel`)
+ * so image/text posts never trigger audio sync work.
+ */
+export async function resolveWorkspaceVoiceOverride(
+  workspace: IWorkspaceConfig | null | undefined,
+  postType?: PostType,
+): Promise<TtsOverrideConfig | undefined> {
+  if (!workspace) return undefined;
+  if (postType && !VOICEOVER_POST_TYPES.has(postType)) return undefined;
+
+  const active = await getActiveTtsConfig();
+  const effectiveMode = resolveEffectiveWorkspaceVoiceMode(workspace);
+
+  if (effectiveMode === 'platform_default') {
+    return undefined;
+  }
+
+  if (effectiveMode === 'catalog_preset') {
+    return buildCatalogPresetOverride(
+      active.ttsProvider,
+      workspace.selectedPlatformVoiceId,
+    );
+  }
+
+  return resolveClonedWorkspaceVoiceOverride(workspace, active.ttsProvider);
 }

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import mongoose from 'mongoose';
 import { encryptSecret } from '../../core/crypto.js';
@@ -10,12 +11,19 @@ import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
 import { syncLegacyFacebookChannelFromWorkspace } from '../channels/channels.service.js';
 import {
+  buildWorkspaceVoicePreviewOverride,
   clearWorkspaceVoiceSyncCooldown,
   cloneVoiceFromAudioBuffer,
+  synthesizeSpeech,
 } from '../content/tts.service.js';
 import { getAiBrain } from '../google/brain.service.js';
 import { UserProfile } from '../profile/profile.model.js';
-import { AiBrainSource, IWorkspaceConfig, WorkspaceConfig } from './workspaces.model.js';
+import {
+  AiBrainSource,
+  IWorkspaceConfig,
+  WorkspaceConfig,
+  WorkspaceVoiceMode,
+} from './workspaces.model.js';
 
 export interface WorkspaceInputBody {
   workspaceId?: string;
@@ -31,6 +39,9 @@ export interface WorkspaceInputBody {
   autoPostEnabled?: boolean;
   autoCommentReplyEnabled?: boolean;
   autoInboxReplyEnabled?: boolean;
+  voiceMode?: WorkspaceVoiceMode;
+  selectedPlatformVoiceId?: string;
+  selectedPlatformVoiceName?: string;
 }
 
 interface WorkspaceUpdateFields {
@@ -46,6 +57,9 @@ interface WorkspaceUpdateFields {
   autoPostEnabled?: boolean;
   autoCommentReplyEnabled?: boolean;
   autoInboxReplyEnabled?: boolean;
+  voiceMode?: WorkspaceVoiceMode;
+  selectedPlatformVoiceId?: string;
+  selectedPlatformVoiceName?: string;
 }
 
 const MAX_IN_APP_BRAIN_CHARS = 30_000;
@@ -109,6 +123,19 @@ function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
   }
   if (typeof body.fbPageAccessToken === 'string' && body.fbPageAccessToken.trim() !== '') {
     updateFields.fbPageAccessToken = encryptSecret(body.fbPageAccessToken.trim());
+  }
+  if (
+    body.voiceMode === 'platform_default' ||
+    body.voiceMode === 'catalog_preset' ||
+    body.voiceMode === 'cloned_brand'
+  ) {
+    updateFields.voiceMode = body.voiceMode;
+  }
+  if (typeof body.selectedPlatformVoiceId === 'string') {
+    updateFields.selectedPlatformVoiceId = body.selectedPlatformVoiceId.trim().slice(0, 120);
+  }
+  if (typeof body.selectedPlatformVoiceName === 'string') {
+    updateFields.selectedPlatformVoiceName = body.selectedPlatformVoiceName.trim().slice(0, 120);
   }
   return updateFields;
 }
@@ -528,6 +555,7 @@ export async function uploadWorkspaceBrandVoice(
           voiceStatus: 'ready',
           voiceError: '',
           voiceSampleUrl: stored.url,
+          voiceMode: 'cloned_brand',
           voiceFishAudioId: cloned.provider === 'fish-audio' ? cloned.voiceId : '',
           voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
           voiceZeoToolId: cloned.provider === 'zeotool' ? cloned.voiceId : '',
@@ -592,6 +620,7 @@ export async function clearWorkspaceBrandVoice(
         voiceStatus: 'none',
         voiceError: '',
         voiceSampleUrl: '',
+        voiceMode: 'platform_default',
         voiceFishAudioId: '',
         voiceElevenLabsId: '',
         voiceZeoToolId: '',
@@ -604,4 +633,87 @@ export async function clearWorkspaceBrandVoice(
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
   return updated;
+}
+
+export interface WorkspaceVoicePreviewBody {
+  text?: string;
+  voiceMode?: WorkspaceVoiceMode;
+  selectedPlatformVoiceId?: string;
+}
+
+const DEFAULT_CUSTOMER_PREVIEW_TEXT =
+  'আসসালামু আলাইকুম, আপনার ব্র্যান্ডের ভিডিও ও রিলস কনটেন্টে এই ভয়েসটি ব্যবহৃত হবে।';
+
+export async function previewWorkspaceVoice(
+  tenantId: string,
+  id: string,
+  body: WorkspaceVoicePreviewBody,
+): Promise<{ audioBase64: string; engineLabel: string }> {
+  if (!mongoose.Types.ObjectId.isValid(id)) {
+    throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
+  }
+
+  const workspace = await WorkspaceConfig.findOne({ _id: id, tenantId });
+  if (!workspace) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  const previewText = (
+    typeof body.text === 'string' && body.text.trim()
+      ? body.text.trim()
+      : DEFAULT_CUSTOMER_PREVIEW_TEXT
+  ).slice(0, 220);
+
+  const requestedMode: WorkspaceVoiceMode | undefined =
+    body.voiceMode === 'platform_default' ||
+    body.voiceMode === 'catalog_preset' ||
+    body.voiceMode === 'cloned_brand'
+      ? body.voiceMode
+      : undefined;
+
+  const hasCustomVoice = Boolean(
+    workspace.voiceZeoToolId?.trim() ||
+      workspace.voiceFishAudioId?.trim() ||
+      workspace.voiceElevenLabsId?.trim() ||
+      workspace.voiceSampleUrl?.trim(),
+  );
+  if (requestedMode === 'cloned_brand' && !hasCustomVoice) {
+    throw new AppError(
+      'Upload or record your brand voice sample first to preview your cloned voice.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  if (requestedMode === 'catalog_preset') {
+    const presetId = (
+      typeof body.selectedPlatformVoiceId === 'string'
+        ? body.selectedPlatformVoiceId
+        : workspace.selectedPlatformVoiceId || ''
+    ).trim();
+    if (!presetId) {
+      throw new AppError('Please select a voice from the catalog first.', 400, 'VALIDATION_ERROR');
+    }
+  }
+
+  const override = await buildWorkspaceVoicePreviewOverride({
+    workspace,
+    mode: requestedMode,
+    catalogVoiceId:
+      typeof body.selectedPlatformVoiceId === 'string'
+        ? body.selectedPlatformVoiceId
+        : undefined,
+  });
+
+  const tempPath = path.join(os.tmpdir(), `aifeedhq-ws-voice-preview-${crypto.randomUUID()}.mp3`);
+  try {
+    const res = await synthesizeSpeech(previewText, tempPath, override);
+    const buf = await fs.readFile(res.filePath);
+    return {
+      audioBase64: `data:audio/mpeg;base64,${buf.toString('base64')}`,
+      engineLabel: res.provider === 'edge-tts' ? 'AIFeedHQ Standard' : 'AIFeedHQ Neural',
+    };
+  } finally {
+    await fs.rm(tempPath, { force: true }).catch(() => undefined);
+  }
 }

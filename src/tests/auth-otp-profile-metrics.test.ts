@@ -1178,7 +1178,28 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             headers: { 'Content-Type': 'audio/mpeg' },
           });
         }
-        return prevFetch(input, init);
+        if (urlStr === 'https://api.elevenlabs.io/v1/voices') {
+        return new Response(
+          JSON.stringify({
+            voices: [
+              {
+                voice_id: 'el-bangla-preset-01',
+                name: 'Dhaka Studio Male',
+                category: 'premade',
+                labels: { gender: 'male', accent: 'Bangladeshi', language: 'bn' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
+        return new Response(Buffer.from('ID3mock-preview-mp3'), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      }
+      return prevFetch(input, init);
       }) as typeof fetch;
 
       const fishTestRes = await apiRequest<{
@@ -1734,6 +1755,27 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
           headers: { 'Content-Type': 'application/json' },
         });
       }
+      if (urlStr === 'https://api.elevenlabs.io/v1/voices') {
+        return new Response(
+          JSON.stringify({
+            voices: [
+              {
+                voice_id: 'el-bangla-preset-01',
+                name: 'Dhaka Studio Male',
+                category: 'premade',
+                labels: { gender: 'male', accent: 'Bangladeshi', language: 'bn' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
+        return new Response(Buffer.from('ID3mock-preview-mp3'), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
+        });
+      }
       return prevFetch(input, init);
     }) as typeof fetch;
 
@@ -1746,6 +1788,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
           voiceName: string;
           voiceStatus: string;
           voiceSampleUrl: string;
+          voiceMode: string;
           voiceFishAudioId?: string;
           voiceElevenLabsId?: string;
         };
@@ -1768,6 +1811,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(wsVoiceView.hasCustomVoice, true);
     assert.equal(wsVoiceView.voiceStatus, 'ready');
     assert.equal(wsVoiceView.voiceName, 'Founder Voice Alpha');
+    assert.equal(wsVoiceView.voiceMode, 'cloned_brand');
     assert.ok(wsVoiceView.voiceSampleUrl.includes('/uploads/voices/'));
 
     // White-label privacy assertion: third-party vendor IDs & names must NEVER appear in API JSON
@@ -1813,10 +1857,80 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
       ttsElevenLabsVoiceId: 'el-ws-clone-202',
     });
 
+    // Verify customer white-labeled voice catalog + non-destructive voiceMode switching + live preview
+    const catalogRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        engineLabel: string;
+        supportsCustomCloning: boolean;
+        voices: Array<{ id: string; name: string; isDefault: boolean }>;
+      };
+    }>('/api/v1/workspaces/voice-catalog', { cookie, tenantId });
+    assert.equal(catalogRes.status, 200, catalogRes.rawText);
+    assert.equal(catalogRes.json.data.supportsCustomCloning, true);
+    assert.equal(/fish|elevenlabs|zeotool/i.test(catalogRes.rawText), false);
+    assert.ok(catalogRes.json.data.voices.some((v) => v.id === 'el-bangla-preset-01'));
+
+    const presetSwitchRes = await apiRequest<{
+      ok: boolean;
+      data: { workspace: { voiceMode: string; selectedPlatformVoiceId: string; hasCustomVoice: boolean } };
+    }>(`/api/v1/workspaces/${encodeURIComponent(wsAId)}`, {
+      method: 'PUT',
+      cookie,
+      tenantId,
+      body: {
+        voiceMode: 'catalog_preset',
+        selectedPlatformVoiceId: 'el-bangla-preset-01',
+        selectedPlatformVoiceName: 'Dhaka Studio Male',
+      },
+    });
+    assert.equal(presetSwitchRes.status, 200, presetSwitchRes.rawText);
+    assert.equal(presetSwitchRes.json.data.workspace.voiceMode, 'catalog_preset');
+    assert.equal(presetSwitchRes.json.data.workspace.hasCustomVoice, true);
+
+    const wsDocPreset = await WorkspaceConfig.findById(wsAId);
+    assert.deepEqual(await resolveWorkspaceVoiceOverride(wsDocPreset, 'Reel'), {
+      ttsProvider: 'elevenlabs',
+      ttsElevenLabsVoiceId: 'el-bangla-preset-01',
+    });
+
+    const previewRes = await apiRequest<{
+      ok: boolean;
+      data: { audioBase64: string; engineLabel: string };
+    }>(`/api/v1/workspaces/${encodeURIComponent(wsAId)}/voice/preview`, {
+      method: 'POST',
+      cookie,
+      tenantId,
+      body: {
+        voiceMode: 'catalog_preset',
+        selectedPlatformVoiceId: 'el-bangla-preset-01',
+        text: 'টেস্ট ভয়েস প্রিভিউ',
+      },
+    });
+    assert.equal(previewRes.status, 200, previewRes.rawText);
+    assert.ok(previewRes.json.data.audioBase64.startsWith('data:audio/mpeg;base64,'));
+    assert.equal(previewRes.json.data.engineLabel, 'AIFeedHQ Neural');
+
+    // Non-destructive switch back to platform_default keeps custom voice intact
+    const defaultSwitchRes = await apiRequest<{
+      ok: boolean;
+      data: { workspace: { voiceMode: string; hasCustomVoice: boolean } };
+    }>(`/api/v1/workspaces/${encodeURIComponent(wsAId)}`, {
+      method: 'PUT',
+      cookie,
+      tenantId,
+      body: { voiceMode: 'platform_default' },
+    });
+    assert.equal(defaultSwitchRes.status, 200, defaultSwitchRes.rawText);
+    assert.equal(defaultSwitchRes.json.data.workspace.voiceMode, 'platform_default');
+    assert.equal(defaultSwitchRes.json.data.workspace.hasCustomVoice, true);
+    const wsDocDefault = await WorkspaceConfig.findById(wsAId);
+    assert.equal(await resolveWorkspaceVoiceOverride(wsDocDefault, 'Reel'), undefined);
+
     // Remove brand voice cleanly
     const delVoiceRes = await apiRequest<{
       ok: boolean;
-      data: { workspace: { hasCustomVoice: boolean; voiceStatus: string; voiceSampleUrl: string } };
+      data: { workspace: { hasCustomVoice: boolean; voiceStatus: string; voiceSampleUrl: string; voiceMode: string } };
     }>(`/api/v1/workspaces/${encodeURIComponent(wsAId)}/voice`, {
       method: 'DELETE',
       cookie,
@@ -1826,6 +1940,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(delVoiceRes.json.data.workspace.hasCustomVoice, false);
     assert.equal(delVoiceRes.json.data.workspace.voiceStatus, 'none');
     assert.equal(delVoiceRes.json.data.workspace.voiceSampleUrl, '');
+    assert.equal(delVoiceRes.json.data.workspace.voiceMode, 'platform_default');
   } finally {
     globalThis.fetch = prevFetch;
     if (prevFishKey === undefined) delete process.env.FISH_AUDIO_API_KEY;
@@ -2082,6 +2197,27 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
         return new Response(JSON.stringify({ id: 'fb_photo_123', post_id: 'fb_instant_img_456' }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      if (urlStr === 'https://api.elevenlabs.io/v1/voices') {
+        return new Response(
+          JSON.stringify({
+            voices: [
+              {
+                voice_id: 'el-bangla-preset-01',
+                name: 'Dhaka Studio Male',
+                category: 'premade',
+                labels: { gender: 'male', accent: 'Bangladeshi', language: 'bn' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
+        return new Response(Buffer.from('ID3mock-preview-mp3'), {
+          status: 200,
+          headers: { 'Content-Type': 'audio/mpeg' },
         });
       }
       return prevFetch(input, init);

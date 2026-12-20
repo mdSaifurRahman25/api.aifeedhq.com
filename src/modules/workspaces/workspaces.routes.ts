@@ -9,6 +9,8 @@ import {
   generateWorkspaceAiBrainHandler,
   getLegacyWorkspaceHandler,
   listWorkspacesHandler,
+  listWorkspaceVoiceCatalogHandler,
+  previewWorkspaceVoiceHandler,
   saveLegacyWorkspaceHandler,
   updateWorkspaceHandler,
   uploadWorkspaceVoiceHandler,
@@ -21,6 +23,7 @@ workspacesRouter.use(requireAuth, requireTenantContext);
 legacyWorkspaceRouter.use(requireAuth, requireTenantContext);
 
 workspacesRouter.get('/', listWorkspacesHandler);
+workspacesRouter.get('/voice-catalog', listWorkspaceVoiceCatalogHandler);
 workspacesRouter.post(
   '/brain/generate',
   requireTenantRole(['TENANT_ADMIN']),
@@ -32,6 +35,11 @@ workspacesRouter.post(
   '/:id/voice',
   requireTenantRole(['TENANT_ADMIN']),
   uploadWorkspaceVoiceHandler,
+);
+workspacesRouter.post(
+  '/:id/voice/preview',
+  requireTenantRole(['TENANT_ADMIN']),
+  previewWorkspaceVoiceHandler,
 );
 workspacesRouter.delete(
   '/:id/voice',

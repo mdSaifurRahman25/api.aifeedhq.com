@@ -1,6 +1,7 @@
 import mongoose, { Document, Model, Schema } from 'mongoose';
 
 export type WorkspaceVoiceStatus = 'none' | 'ready' | 'failed';
+export type WorkspaceVoiceMode = 'platform_default' | 'catalog_preset' | 'cloned_brand';
 export type AiBrainSource = 'google_doc' | 'in_app';
 
 export interface IWorkspaceConfig extends Document {
@@ -22,6 +23,9 @@ export interface IWorkspaceConfig extends Document {
   voiceStatus: WorkspaceVoiceStatus;
   voiceError: string;
   voiceSampleUrl: string;
+  voiceMode: WorkspaceVoiceMode;
+  selectedPlatformVoiceId: string;
+  selectedPlatformVoiceName: string;
   voiceFishAudioId: string;
   voiceElevenLabsId: string;
   voiceZeoToolId: string;
@@ -57,6 +61,13 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     },
     voiceError: { type: String, default: '', trim: true },
     voiceSampleUrl: { type: String, default: '', trim: true },
+    voiceMode: {
+      type: String,
+      enum: ['platform_default', 'catalog_preset', 'cloned_brand'],
+      default: 'platform_default',
+    },
+    selectedPlatformVoiceId: { type: String, default: '', trim: true },
+    selectedPlatformVoiceName: { type: String, default: '', trim: true },
     voiceFishAudioId: { type: String, default: '', trim: true },
     voiceElevenLabsId: { type: String, default: '', trim: true },
     voiceZeoToolId: { type: String, default: '', trim: true },
