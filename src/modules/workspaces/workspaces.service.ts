@@ -503,7 +503,7 @@ export async function uploadWorkspaceBrandVoice(
     throw new AppError('Audio sample payload is required', 400, 'VALIDATION_ERROR');
   }
 
-  const dataUrlMatch = /^data:([^;]+);base64,(.*)$/is.exec(rawPayload);
+  const dataUrlMatch = /^data:([^;,]+)(?:;[^,]*)?;base64,(.*)$/is.exec(rawPayload);
   const detectedMime = dataUrlMatch ? dataUrlMatch[1] : body.mimeType;
   const base64Body = (dataUrlMatch ? dataUrlMatch[2] : rawPayload).replace(/\s+/g, '');
 

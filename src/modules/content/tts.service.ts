@@ -922,11 +922,13 @@ async function normalizeSampleToWavBase64(params: {
       '-i',
       inPath,
       '-t',
-      '58',
+      '45',
       '-ac',
       '1',
       '-ar',
-      '24000',
+      '44100',
+      '-af',
+      'highpass=f=80,loudnorm=I=-16:TP=-1.5:LRA=9',
       '-c:a',
       'pcm_s16le',
       '-f',
@@ -973,7 +975,7 @@ async function cloneOnZeoTool(params: {
     fileName: params.fileName,
   });
 
-  try {
+  const attemptClone = async (removeNoise: boolean): Promise<string> => {
     const data = await zeoToolFetchJson<{ voice_id?: string; id?: string }>(
       '/voice-clones',
       {
@@ -983,7 +985,7 @@ async function cloneOnZeoTool(params: {
           audio_base64: audioBase64,
           language: 'bn',
           description: 'AIFeedHQ Brand Voice',
-          remove_noise: true,
+          remove_noise: removeNoise,
         }),
       },
     );
@@ -996,6 +998,19 @@ async function cloneOnZeoTool(params: {
       );
     }
     return voiceId;
+  };
+
+  try {
+    try {
+      return await attemptClone(true);
+    } catch (firstErr) {
+      const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr || '');
+      if (/GENERATION_FAILED|cleaner recording|502/i.test(firstMsg)) {
+        console.warn('[tts:clone] Retrying ZeoTool voice clone with remove_noise=false after:', firstMsg);
+        return await attemptClone(false);
+      }
+      throw firstErr;
+    }
   } catch (err) {
     const rawMsg = err instanceof Error ? err.message : String(err || '');
     console.warn('[tts:clone] ZeoTool clone failed:', rawMsg);
