@@ -25,6 +25,7 @@ import {
   resolveWorkspaceBrainContent,
 } from '../workspaces/workspaces.service.js';
 import {
+  alignSegmentsToSpeechAudio,
   checkFfmpegAvailable,
   concatAudioClips,
   extractSpeechPoseLevels,
@@ -538,55 +539,44 @@ async function synthesizeReelAudioTimeline(params: {
   ttsProvider: string;
   ttsVoice: string;
 }> {
-  const allHaveNarration = params.items.every((s) => Boolean(s.narration?.trim()));
-  if (allHaveNarration) {
-    const slideClips = await Promise.all(
-      params.items.map(async (item, idx) => {
-        const rawClip = path.join(params.tempDir, `slide-raw-${idx}.mp3`);
-        const pacedClip = path.join(params.tempDir, `slide-paced-${idx}.mp3`);
-        const narration = item.narration!.trim();
-        const ttsRes = await synthesizeSpeech(narration, rawClip, params.voiceOverride);
-        const finalClip = await trimSpeechClipAudio({
-          inputPath: rawClip,
-          outputPath: pacedClip,
-          speed: params.voiceSpeed,
-          expectedText: narration,
-        });
-        const dur = await getAudioDurationSec(finalClip);
-        return { finalClip, dur, narration, ttsRes };
-      }),
-    );
-
-    await concatAudioClips({
-      audioPaths: slideClips.map((c) => c.finalClip),
-      outputPath: params.audioPath,
-    });
-
-    let cursor = 0;
-    const subtitleSegments: ReelSubtitleSegment[] = slideClips.map((clip) => {
-      const startSec = cursor;
-      const endSec = cursor + clip.dur;
-      cursor = endSec;
-      return { text: clip.narration, startSec, endSec };
-    });
-
-    const firstTts = slideClips[0]?.ttsRes;
-    return {
-      sceneDurationsSec: slideClips.map((c) => c.dur),
-      subtitleSegments,
-      ttsProvider: firstTts?.provider || '',
-      ttsVoice: firstTts?.voice || '',
-    };
-  }
+  const allHaveNarration =
+    params.items.length > 0 && params.items.every((s) => Boolean(s.narration?.trim()));
+  // Synthesize the full Reel narration in one continuous TTS call so voice tone/pitch stays uniform across scenes
+  const spokenScript = allHaveNarration
+    ? params.items.map((s) => s.narration!.trim()).join(' ')
+    : params.cleanScript;
 
   const rawFull = path.join(params.tempDir, 'reel-voice-raw.mp3');
-  const ttsRes = await synthesizeSpeech(params.cleanScript, rawFull, params.voiceOverride);
+  const ttsRes = await synthesizeSpeech(spokenScript, rawFull, params.voiceOverride);
   await trimSpeechClipAudio({
     inputPath: rawFull,
     outputPath: params.audioPath,
     speed: params.voiceSpeed,
-    expectedText: params.cleanScript,
+    expectedText: spokenScript,
   });
+
+  if (allHaveNarration) {
+    const aligned = await alignSegmentsToSpeechAudio({
+      audioPath: params.audioPath,
+      items: params.items.map((item) => ({
+        text: item.narration!.trim(),
+        ...(typeof item.durationSec === 'number' && item.durationSec > 0
+          ? { weightHintSec: item.durationSec }
+          : {}),
+      })),
+    });
+    return {
+      sceneDurationsSec: aligned.map((seg) => seg.durationSec),
+      subtitleSegments: aligned.map((seg) => ({
+        text: seg.text,
+        startSec: seg.startSec,
+        endSec: seg.endSec,
+      })),
+      ttsProvider: ttsRes.provider,
+      ttsVoice: ttsRes.voice || '',
+    };
+  }
+
   const totalDur = await getAudioDurationSec(params.audioPath);
   const weights = params.items.map((s) =>
     s.narration?.trim()
@@ -1147,9 +1137,9 @@ export async function generateContentForPost(params: {
         ? scenesNarration
         : voiceoverCandidate || scenesNarration || plan.caption;
 
-    // 1) Synthesize & silence-trim spoken chunks in parallel batches of 3 for fast ZeoTool generation
-    const speechChunks = splitTextIntoSpeechChunks(narration, 900);
-    const chunkResults = await mapWithConcurrency(speechChunks, 3, async (segText, i) => {
+    // 1) Synthesize large continuous voice chunks (3800 chars <= ZeoTool's 5000 limit -> 1-2 calls) for consistent prosody
+    const speechChunks = splitTextIntoSpeechChunks(narration, 3800);
+    const chunkResults = await mapWithConcurrency(speechChunks, 2, async (segText, i) => {
       const rawClip = path.join(tempDir, `long-raw-${i}.mp3`);
       const trimmedClip = path.join(tempDir, `long-trimmed-${i}.mp3`);
       const ttsRes = await synthesizeSpeech(segText, rawClip, params.voiceOverride);
@@ -1158,10 +1148,7 @@ export async function generateContentForPost(params: {
         outputPath: trimmedClip,
         expectedText: segText,
       });
-      const dur = await getAudioDurationSec(trimmedClip);
       return {
-        text: segText,
-        dur,
         trimmedClip,
         provider: ttsRes.provider,
         voice: ttsRes.voice || '',
@@ -1169,7 +1156,6 @@ export async function generateContentForPost(params: {
     });
 
     const trimmedPaths = chunkResults.map((c) => c.trimmedClip);
-    const rawSegmentMeta = chunkResults.map((c) => ({ text: c.text, dur: c.dur }));
     const usedTtsProvider = chunkResults[0]?.provider || '';
     const usedTtsVoice = chunkResults[0]?.voice || '';
 
@@ -1177,17 +1163,17 @@ export async function generateContentForPost(params: {
     await concatAudioClips({ audioPaths: trimmedPaths, outputPath: audioPath });
     const totalAudioDur = await getAudioDurationSec(audioPath);
 
-    // Normalize subtitle timestamps strictly against final concatenated audio duration
-    const sumRawDur = rawSegmentMeta.reduce((acc, s) => acc + Math.max(0.2, s.dur), 0) || 1;
-    let cursor = 0;
-    const subtitleSegments: ReelSubtitleSegment[] = rawSegmentMeta.map((seg, idx) => {
-      const startSec = cursor;
-      const scaledDur = (Math.max(0.2, seg.dur) * totalAudioDur) / sumRawDur;
-      const endSec =
-        idx === rawSegmentMeta.length - 1 ? totalAudioDur : Math.min(totalAudioDur, startSec + scaledDur);
-      cursor = endSec;
-      return { text: seg.text, startSec, endSec };
+    // Build readable subtitle blocks and snap timestamps to real speech pauses via FFmpeg silencedetect
+    const subtitleTexts = splitTextIntoSpeechChunks(narration, 280);
+    const alignedSubtitles = await alignSegmentsToSpeechAudio({
+      audioPath,
+      items: subtitleTexts.map((text) => ({ text })),
     });
+    const subtitleSegments: ReelSubtitleSegment[] = alignedSubtitles.map((seg) => ({
+      text: seg.text,
+      startSec: seg.startSec,
+      endSec: seg.endSec,
+    }));
 
     // 2) Calculate exact image count from user's profile Images-Per-Minute setting (6, 8, or 10/min)
     const pace = params.longVideoOptions?.imagesPerMinute;

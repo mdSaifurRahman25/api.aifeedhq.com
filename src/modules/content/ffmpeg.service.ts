@@ -325,6 +325,7 @@ export async function trimSpeechClipAudio(params: {
     'silenceremove=start_periods=1:start_duration=0.04:start_threshold=-34dB',
     'areverse',
     ...(needsTempo ? [`atempo=${clampedSpeed.toFixed(2)}`] : []),
+    'loudnorm=I=-16:TP=-1.5:LRA=9',
   ].join(',');
 
   await runFfmpeg([
@@ -458,7 +459,8 @@ export async function trimSpeechClipAudio(params: {
 }
 
 /**
- * Joins multiple slide MP3 clips cleanly into one continuous narration MP3 track.
+ * Joins multiple MP3 clips cleanly with uniform loudness (`-16 LUFS`) and smooth 25ms crossfades
+ * so voice volume and prosody transitions stay seamless across chunk boundaries.
  */
 export async function concatAudioClips(params: {
   audioPaths: string[];
@@ -475,17 +477,24 @@ export async function concatAudioClips(params: {
   }
   const inputArgs: string[] = [];
   const normParts: string[] = [];
-  const concatInputs: string[] = [];
   for (let i = 0; i < params.audioPaths.length; i += 1) {
     inputArgs.push('-i', params.audioPaths[i]);
     normParts.push(`[${i}:a]aresample=24000,aformat=sample_fmts=fltp:channel_layouts=mono[a${i}]`);
-    concatInputs.push(`[a${i}]`);
   }
+
+  let prevLabel = 'a0';
+  const fadeParts: string[] = [];
+  for (let i = 1; i < params.audioPaths.length; i += 1) {
+    const outLabel = i === params.audioPaths.length - 1 ? 'ajoined' : `amix${i}`;
+    fadeParts.push(`[${prevLabel}][a${i}]acrossfade=d=0.025:c1=tri:c2=tri[${outLabel}]`);
+    prevLabel = outLabel;
+  }
+
   await runFfmpeg([
     '-y',
     ...inputArgs,
     '-filter_complex',
-    `${normParts.join(';')};${concatInputs.join('')}concat=n=${params.audioPaths.length}:v=0:a=1[aout]`,
+    `${normParts.join(';')};${fadeParts.join(';')};[${prevLabel}]loudnorm=I=-16:TP=-1.5:LRA=9[aout]`,
     '-map',
     '[aout]',
     '-c:a',
@@ -495,6 +504,137 @@ export async function concatAudioClips(params: {
     params.outputPath,
   ]);
   return params.outputPath;
+}
+
+/**
+ * Detects natural spoken pauses inside a continuous narration MP3 using FFmpeg `silencedetect`.
+ */
+async function detectSpeechPauseMidpoints(
+  audioPath: string,
+  totalDurationSec: number,
+): Promise<number[]> {
+  try {
+    const ffmpeg = resolveFfmpegBinary();
+    const { stderr } = await execFileAsync(
+      ffmpeg,
+      [
+        '-i',
+        audioPath,
+        '-af',
+        'silencedetect=noise=-32dB:d=0.18',
+        '-f',
+        'null',
+        process.platform === 'win32' ? 'NUL' : '/dev/null',
+      ],
+      { maxBuffer: 8 * 1024 * 1024, timeout: 45_000 },
+    );
+
+    const midpoints: number[] = [];
+    let pendingStart: number | null = null;
+    for (const line of (stderr || '').split(/\r?\n/)) {
+      const startMatch = /silence_start:\s*([0-9.]+)/.exec(line);
+      if (startMatch) {
+        const s = Number.parseFloat(startMatch[1]);
+        if (Number.isFinite(s)) pendingStart = s;
+        continue;
+      }
+      const endMatch = /silence_end:\s*([0-9.]+)/.exec(line);
+      if (endMatch) {
+        const e = Number.parseFloat(endMatch[1]);
+        if (Number.isFinite(e)) {
+          const mid = pendingStart !== null ? (pendingStart + e) / 2 : e;
+          if (mid > 0.25 && mid < totalDurationSec - 0.25) {
+            midpoints.push(mid);
+          }
+        }
+        pendingStart = null;
+      }
+    }
+    return midpoints;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Aligns an ordered list of text segments (`Reel` cards or `Long_Video` subtitle sentences) to a
+ * single continuous voiceover MP3 by matching character weights to natural spoken pauses.
+ */
+export async function alignSegmentsToSpeechAudio(params: {
+  audioPath: string;
+  items: Array<{ text: string; weightHintSec?: number }>;
+}): Promise<Array<{ text: string; startSec: number; endSec: number; durationSec: number }>> {
+  const totalDurationSec = await getAudioDurationSec(params.audioPath);
+  if (params.items.length === 0) return [];
+  if (params.items.length === 1) {
+    return [
+      {
+        text: params.items[0].text,
+        startSec: 0,
+        endSec: totalDurationSec,
+        durationSec: totalDurationSec,
+      },
+    ];
+  }
+
+  const pauses = await detectSpeechPauseMidpoints(params.audioPath, totalDurationSec);
+  const weights = params.items.map((item) => {
+    const chars = stripEmojisAndHashtags(item.text).replace(/\s+/g, '').length;
+    if (chars > 0) return chars;
+    return typeof item.weightHintSec === 'number' && item.weightHintSec > 0
+      ? item.weightHintSec * 12
+      : 40;
+  });
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0) || 1;
+
+  const minSegDur = Math.min(0.45, (totalDurationSec * 0.5) / params.items.length);
+  const results: Array<{ text: string; startSec: number; endSec: number; durationSec: number }> = [];
+  let cursor = 0;
+  let cumWeight = 0;
+
+  for (let i = 0; i < params.items.length; i += 1) {
+    cumWeight += weights[i];
+    if (i === params.items.length - 1) {
+      results.push({
+        text: params.items[i].text,
+        startSec: cursor,
+        endSec: totalDurationSec,
+        durationSec: Math.max(0.2, totalDurationSec - cursor),
+      });
+      break;
+    }
+
+    const remainingCount = params.items.length - 1 - i;
+    const minAllowed = cursor + minSegDur;
+    const maxAllowed = totalDurationSec - remainingCount * minSegDur;
+    const rawTarget = (totalDurationSec * cumWeight) / totalWeight;
+    const clampedTarget = Math.min(maxAllowed, Math.max(minAllowed, rawTarget));
+
+    let chosenEnd = clampedTarget;
+    if (pauses.length > 0) {
+      const searchLo = Math.max(minAllowed, clampedTarget - 2.2);
+      const searchHi = Math.min(maxAllowed, clampedTarget + 2.2);
+      let bestDist = Number.POSITIVE_INFINITY;
+      for (const p of pauses) {
+        if (p < searchLo || p > searchHi) continue;
+        const dist = Math.abs(p - clampedTarget);
+        if (dist < bestDist) {
+          bestDist = dist;
+          chosenEnd = p;
+        }
+      }
+    }
+
+    results.push({
+      text: params.items[i].text,
+      startSec: cursor,
+      endSec: chosenEnd,
+      durationSec: Math.max(0.2, chosenEnd - cursor),
+    });
+    cursor = chosenEnd;
+  }
+
+  return results;
 }
 
 function splitCaptionPhrasesWeighted(rawText: string): Array<{ text: string; weight: number }> {

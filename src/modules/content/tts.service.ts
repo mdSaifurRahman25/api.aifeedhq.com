@@ -365,7 +365,7 @@ async function zeoToolFetchJson<T>(
     const res = await fetchWithNodeIpv4Fallback(url, {
       ...init,
       headers,
-      timeoutMs: 90_000,
+      timeoutMs: 115_000,
     });
 
     if (res.status === 429 && attempt === 0) {
@@ -482,6 +482,9 @@ async function synthesizeZeoToolChunkBuffer(params: {
     text: params.text,
     model: params.modelId,
     ...(hasBengali ? { language_code: 'bn' } : {}),
+    stability: parseClampedEnvFloat(process.env.ZEOTOOL_STABILITY, 0.68, 0, 1),
+    similarity_boost: parseClampedEnvFloat(process.env.ZEOTOOL_SIMILARITY_BOOST, 0.78, 0, 1),
+    style: parseClampedEnvFloat(process.env.ZEOTOOL_STYLE, 0.15, 0, 1),
   };
 
   const data = await zeoToolFetchJson<{ audio_url?: string }>('/text-to-speech', {
@@ -527,26 +530,42 @@ async function synthesizeWithZeoTool(params: {
     process.env.ZEOTOOL_TTS_MODEL?.trim() ||
     'eleven_v4';
 
-  const chunks = splitTextIntoSpeechChunks(params.text, 1600);
-  if (chunks.length === 1) {
-    const buf = await synthesizeZeoToolChunkBuffer({
-      text: chunks[0],
+  // ZeoTool /v1/text-to-speech supports up to 5000 chars per call; use large 4000-char segments
+  // to preserve consistent prosody and tone, with automatic 2000-char retry if a large call times out.
+  const primaryChunks = splitTextIntoSpeechChunks(params.text, 4000);
+  const fetchSegmentBuffer = async (chunkText: string): Promise<Buffer> =>
+    synthesizeZeoToolChunkBuffer({
+      text: chunkText,
       voiceId,
       modelId,
     });
-    await fs.writeFile(params.outputPath, buf);
-    return;
+
+  if (primaryChunks.length === 1) {
+    try {
+      const buf = await fetchSegmentBuffer(primaryChunks[0]);
+      await fs.writeFile(params.outputPath, buf);
+      return;
+    } catch (err) {
+      if (primaryChunks[0].length <= 2100) {
+        throw err;
+      }
+      console.warn(
+        '[tts:zeotool] Single large synthesis failed; retrying in 2000-char chunks:',
+        err instanceof Error ? err.message : err,
+      );
+      await synthesizeChunkedMp3({
+        chunks: splitTextIntoSpeechChunks(primaryChunks[0], 2000),
+        outputPath: params.outputPath,
+        synthesizeChunk: fetchSegmentBuffer,
+      });
+      return;
+    }
   }
 
   await synthesizeChunkedMp3({
-    chunks,
+    chunks: primaryChunks,
     outputPath: params.outputPath,
-    synthesizeChunk: (chunkText) =>
-      synthesizeZeoToolChunkBuffer({
-        text: chunkText,
-        voiceId,
-        modelId,
-      }),
+    synthesizeChunk: fetchSegmentBuffer,
   });
 }
 
