@@ -582,6 +582,7 @@ export async function uploadWorkspaceBrandVoice(
           voiceStatus: 'failed',
           voiceError: errMessage,
           voiceSampleUrl: stored.url,
+          voiceMode: 'platform_default',
           voiceFishAudioId: '',
           voiceElevenLabsId: '',
           voiceZeoToolId: '',
@@ -674,12 +675,11 @@ export async function previewWorkspaceVoice(
   const hasCustomVoice = Boolean(
     workspace.voiceZeoToolId?.trim() ||
       workspace.voiceFishAudioId?.trim() ||
-      workspace.voiceElevenLabsId?.trim() ||
-      workspace.voiceSampleUrl?.trim(),
+      workspace.voiceElevenLabsId?.trim(),
   );
   if (requestedMode === 'cloned_brand' && !hasCustomVoice) {
     throw new AppError(
-      'Upload or record your brand voice sample first to preview your cloned voice.',
+      'Upload or record a 15–60 second voice sample and complete training first.',
       400,
       'VALIDATION_ERROR',
     );

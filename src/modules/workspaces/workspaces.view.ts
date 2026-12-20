@@ -59,8 +59,7 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
   const hasCustomVoice = Boolean(
     doc.voiceFishAudioId ||
       doc.voiceElevenLabsId ||
-      doc.voiceZeoToolId ||
-      doc.voiceSampleUrl,
+      doc.voiceZeoToolId,
   );
   const voiceMode = resolveSerializedVoiceMode(doc, hasCustomVoice);
 

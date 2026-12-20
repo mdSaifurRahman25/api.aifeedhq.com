@@ -989,13 +989,17 @@ async function cloneOnZeoTool(params: {
     }
     return voiceId;
   } catch (err) {
-    if (err instanceof AppError) throw err;
-    console.warn(
-      '[tts:clone] ZeoTool clone failed:',
-      err instanceof Error ? err.message : err,
-    );
+    const rawMsg = err instanceof Error ? err.message : String(err || '');
+    console.warn('[tts:clone] ZeoTool clone failed:', rawMsg);
+    if (/15[\s\u2013-]+60|duration|too short|invalid_request/i.test(rawMsg)) {
+      throw new AppError(
+        'Please provide 15–60 seconds of clear speech (recommended 20–45s) and try again.',
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
     throw new AppError(
-      'Voice training could not be completed right now. Please ensure sample is 15-60s clear speech and try again.',
+      'Voice training could not be completed right now. Please upload or record 15–60 seconds of clear speech and try again.',
       502,
       'UPSTREAM_PROVIDER_ERROR',
     );
@@ -1209,7 +1213,13 @@ function finalizeCustomerVoiceCatalog(params: {
     });
   }
 
-  deduped.sort((a, b) => Number(b.isDefault) - Number(a.isDefault));
+  deduped.sort((a, b) => {
+    const defDiff = Number(b.isDefault) - Number(a.isDefault);
+    if (defDiff !== 0) return defDiff;
+    const aBn = a.locale.toLowerCase().includes('bn') ? 1 : 0;
+    const bBn = b.locale.toLowerCase().includes('bn') ? 1 : 0;
+    return bBn - aBn;
+  });
   return {
     engineLabel: params.engineLabel,
     supportsCustomCloning: params.supportsCustomCloning,
