@@ -974,14 +974,14 @@ async function normalizeSampleToWavBase64(params: {
       '-y',
       '-i',
       inPath,
-      '-t',
-      '45',
       '-ac',
       '1',
       '-ar',
       '24000',
       '-af',
-      'highpass=f=80',
+      'highpass=f=80,afftdn=nf=-25,silenceremove=start_periods=1:start_duration=0.15:start_threshold=-40dB:stop_periods=-1:stop_duration=0.6:stop_threshold=-40dB',
+      '-t',
+      '45',
       '-c:a',
       'pcm_s16le',
       '-f',
@@ -990,9 +990,20 @@ async function normalizeSampleToWavBase64(params: {
     ]);
 
     const wavBuf = await fs.readFile(outPath);
+    const cleanedDur = await getAudioDurationSec(outPath).catch(() => 0);
+    if (measuredDur > 0.5 && (cleanedDur < 14.8 || wavBuf.byteLength < 1024)) {
+      throw new AppError(
+        `After trimming silent pauses, only ${Math.max(0, Math.floor(cleanedDur))}s of active speech remained (minimum 15s required). Please speak continuously without long pauses in a quiet room and record 20–45 seconds.`,
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+    if (wavBuf.byteLength < 1024 && isWavBuffer(params.audioBuffer) && params.audioBuffer.byteLength <= 10 * 1024 * 1024) {
+      return params.audioBuffer.toString('base64');
+    }
     if (wavBuf.byteLength > 10 * 1024 * 1024) {
       throw new AppError(
-        'Normalized WAV voice sample exceeds ZeoTool 10MB limit.',
+        'Normalized WAV voice sample exceeds 10MB limit.',
         400,
         'VALIDATION_ERROR',
       );
