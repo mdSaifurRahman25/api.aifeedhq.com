@@ -12,12 +12,16 @@ import {
   listWorkspaceVoiceCatalogHandler,
   previewWorkspaceVoiceHandler,
   saveLegacyWorkspaceHandler,
+  serveWorkspaceVoiceSampleHandler,
   updateWorkspaceHandler,
   uploadWorkspaceVoiceHandler,
 } from './workspaces.controller.js';
 
 export const workspacesRouter = Router();
 export const legacyWorkspaceRouter = Router();
+
+// Public media endpoint so HTML <audio src="..."> elements can play persistent workspace voice samples across deploys
+workspacesRouter.get('/:id/voice/sample', serveWorkspaceVoiceSampleHandler);
 
 workspacesRouter.use(requireAuth, requireTenantContext);
 legacyWorkspaceRouter.use(requireAuth, requireTenantContext);

@@ -1812,7 +1812,25 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(wsVoiceView.voiceStatus, 'ready');
     assert.equal(wsVoiceView.voiceName, 'Founder Voice Alpha');
     assert.equal(wsVoiceView.voiceMode, 'cloned_brand');
-    assert.ok(wsVoiceView.voiceSampleUrl.includes('/uploads/voices/'));
+    assert.ok(
+      wsVoiceView.voiceSampleUrl.includes(`/api/v1/workspaces/${encodeURIComponent(wsAId)}/voice/sample`),
+      `Expected persistent voice sample URL, got: ${wsVoiceView.voiceSampleUrl}`,
+    );
+
+    // Verify the persistent MongoDB-backed audio sample serves 200 + HTTP 206 Range requests
+    const samplePath = new URL(wsVoiceView.voiceSampleUrl).pathname + new URL(wsVoiceView.voiceSampleUrl).search;
+    const sampleGetRes = await prevFetch(`${baseUrl}${samplePath}`);
+    assert.equal(sampleGetRes.status, 200);
+    assert.equal(sampleGetRes.headers.get('accept-ranges'), 'bytes');
+    assert.ok((sampleGetRes.headers.get('content-type') || '').startsWith('audio/'));
+    const sampleBytes = Buffer.from(await sampleGetRes.arrayBuffer());
+    assert.ok(sampleBytes.byteLength >= 1024);
+
+    const sampleRangeRes = await prevFetch(`${baseUrl}${samplePath}`, {
+      headers: { Range: 'bytes=0-15' },
+    });
+    assert.equal(sampleRangeRes.status, 206);
+    assert.equal(Buffer.from(await sampleRangeRes.arrayBuffer()).byteLength, 16);
 
     // White-label privacy assertion: third-party vendor IDs & names must NEVER appear in API JSON
     assert.equal(wsVoiceView.voiceFishAudioId, undefined);
@@ -1941,6 +1959,10 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(delVoiceRes.json.data.workspace.voiceStatus, 'none');
     assert.equal(delVoiceRes.json.data.workspace.voiceSampleUrl, '');
     assert.equal(delVoiceRes.json.data.workspace.voiceMode, 'platform_default');
+
+    // After deletion, the persistent sample endpoint must return 404
+    const deletedSampleRes = await prevFetch(`${baseUrl}${samplePath}`);
+    assert.equal(deletedSampleRes.status, 404);
   } finally {
     globalThis.fetch = prevFetch;
     if (prevFishKey === undefined) delete process.env.FISH_AUDIO_API_KEY;

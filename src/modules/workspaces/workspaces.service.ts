@@ -5,7 +5,12 @@ import path from 'node:path';
 import mongoose from 'mongoose';
 import { encryptSecret } from '../../core/crypto.js';
 import { AppError } from '../../core/errors.js';
-import { uploadMediaToObjectStorage } from '../../core/storage.js';
+import {
+  getPublicBaseUrl,
+  isObjectStorageConfigured,
+  resolveManagedMediaLocalPath,
+  uploadMediaToObjectStorage,
+} from '../../core/storage.js';
 import { isValidIanaTimeZone } from '../../core/timezone.js';
 import { assertWorkspaceQuotaAvailable } from '../billing/quota.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
@@ -21,6 +26,7 @@ import { getAiBrain } from '../google/brain.service.js';
 import { UserProfile } from '../profile/profile.model.js';
 import {
   AiBrainSource,
+  extractWorkspaceVoiceSampleBinary,
   IWorkspaceConfig,
   WorkspaceConfig,
   WorkspaceContentLanguage,
@@ -286,10 +292,94 @@ export async function resolveWorkspaceEffectiveTimeZone(
   return 'UTC';
 }
 
+function resolveVoiceSampleBaseUrl(originHint?: string): string {
+  const configured = getPublicBaseUrl();
+  if (
+    originHint &&
+    (configured.includes('localhost') || configured.includes('127.0.0.1')) &&
+    !originHint.includes('localhost') &&
+    !originHint.includes('127.0.0.1')
+  ) {
+    return originHint.replace(/\/+$/, '');
+  }
+  return configured;
+}
+
+function buildPersistentVoiceSamplePublicUrl(
+  workspaceId: string,
+  originHint?: string,
+  version = Date.now(),
+): string {
+  const base = resolveVoiceSampleBaseUrl(originHint);
+  return `${base}/api/v1/workspaces/${encodeURIComponent(workspaceId)}/voice/sample?v=${version}`;
+}
+
+function inferAudioContentTypeFromPath(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.wav') return 'audio/wav';
+  if (ext === '.m4a') return 'audio/mp4';
+  if (ext === '.ogg') return 'audio/ogg';
+  if (ext === '.webm') return 'audio/webm';
+  return 'audio/mpeg';
+}
+
+async function migrateLegacyLocalVoiceSampleIfPresent(
+  workspace: IWorkspaceConfig,
+  originHint?: string,
+): Promise<void> {
+  const currentUrl = workspace.voiceSampleUrl?.trim() || '';
+  if (!currentUrl.includes('/uploads/voices/')) {
+    return;
+  }
+
+  // If binary sample is already persisted in MongoDB (e.g. pre-redeploy backfill), just upgrade the URL
+  if (workspace.voiceSampleContentType?.trim()) {
+    const nextUrl = buildPersistentVoiceSamplePublicUrl(workspace._id.toString(), originHint);
+    await WorkspaceConfig.updateOne(
+      { _id: workspace._id },
+      { $set: { voiceSampleUrl: nextUrl } },
+    );
+    workspace.voiceSampleUrl = nextUrl;
+    return;
+  }
+
+  const localPath = resolveManagedMediaLocalPath(undefined, currentUrl);
+  if (!localPath) return;
+
+  try {
+    const buf = await fs.readFile(localPath);
+    if (buf.byteLength > 0 && buf.byteLength <= MAX_VOICE_BYTES) {
+      const contentType = inferAudioContentTypeFromPath(localPath);
+      const nextUrl = buildPersistentVoiceSamplePublicUrl(workspace._id.toString(), originHint);
+      await WorkspaceConfig.updateOne(
+        { _id: workspace._id },
+        {
+          $set: {
+            voiceSampleData: buf,
+            voiceSampleContentType: contentType,
+            voiceSampleUrl: nextUrl,
+          },
+        },
+      );
+      workspace.voiceSampleUrl = nextUrl;
+      workspace.voiceSampleContentType = contentType;
+    }
+  } catch {
+    // Legacy local file already removed on ephemeral container disk
+  }
+}
+
 export async function listTenantWorkspaces(
   tenantId: string,
+  originHint?: string,
 ): Promise<IWorkspaceConfig[]> {
-  return WorkspaceConfig.find({ tenantId }).sort({ createdAt: 1 });
+  const workspaces = await WorkspaceConfig.find({ tenantId }).sort({ createdAt: 1 });
+  for (const ws of workspaces) {
+    if (ws.voiceSampleUrl?.includes('/uploads/voices/')) {
+      await migrateLegacyLocalVoiceSampleIfPresent(ws, originHint);
+    }
+  }
+  return workspaces;
 }
 
 export async function createWorkspace(
@@ -506,6 +596,8 @@ async function runWorkspaceVoiceCloneAndPersist(params: {
   id: string;
   displayVoiceName: string;
   storedUrl: string;
+  voiceSampleData?: Buffer;
+  voiceSampleContentType?: string;
   audioBuffer: Buffer;
   cleanFileName: string;
   contentType: string;
@@ -518,20 +610,27 @@ async function runWorkspaceVoiceCloneAndPersist(params: {
       mimeType: params.contentType,
     });
 
+    const updateDoc: Record<string, unknown> = {
+      $set: {
+        voiceName: params.displayVoiceName,
+        voiceStatus: 'ready',
+        voiceError: '',
+        voiceSampleUrl: params.storedUrl,
+        voiceSampleContentType: params.voiceSampleData
+          ? params.voiceSampleContentType || 'audio/mpeg'
+          : '',
+        voiceMode: 'cloned_brand',
+        voiceFishAudioId: cloned.provider === 'fish-audio' ? cloned.voiceId : '',
+        voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
+        voiceZeoToolId: cloned.provider === 'zeotool' ? cloned.voiceId : '',
+        ...(params.voiceSampleData ? { voiceSampleData: params.voiceSampleData } : {}),
+      },
+      ...(!params.voiceSampleData ? { $unset: { voiceSampleData: 1 } } : {}),
+    };
+
     const updated = await WorkspaceConfig.findOneAndUpdate(
       { _id: params.id, tenantId: params.tenantId },
-      {
-        $set: {
-          voiceName: params.displayVoiceName,
-          voiceStatus: 'ready',
-          voiceError: '',
-          voiceSampleUrl: params.storedUrl,
-          voiceMode: 'cloned_brand',
-          voiceFishAudioId: cloned.provider === 'fish-audio' ? cloned.voiceId : '',
-          voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
-          voiceZeoToolId: cloned.provider === 'zeotool' ? cloned.voiceId : '',
-        },
-      },
+      updateDoc,
       { returnDocument: 'after' },
     );
     clearWorkspaceVoiceSyncCooldown(params.id);
@@ -554,10 +653,14 @@ async function runWorkspaceVoiceCloneAndPersist(params: {
           voiceStatus: 'failed',
           voiceError: errMessage,
           voiceSampleUrl: '',
+          voiceSampleContentType: '',
           voiceMode: 'platform_default',
           voiceFishAudioId: '',
           voiceElevenLabsId: '',
           voiceZeoToolId: '',
+        },
+        $unset: {
+          voiceSampleData: 1,
         },
       },
     );
@@ -574,7 +677,7 @@ export async function uploadWorkspaceBrandVoice(
   tenantId: string,
   id: string,
   body: WorkspaceVoiceUploadBody,
-  options: { asyncMode?: boolean } = {},
+  options: { asyncMode?: boolean; originHint?: string } = {},
 ): Promise<IWorkspaceConfig> {
   if (!mongoose.Types.ObjectId.isValid(id)) {
     throw new AppError('Invalid workspace ID', 400, 'VALIDATION_ERROR');
@@ -615,22 +718,27 @@ export async function uploadWorkspaceBrandVoice(
 
   const finalExt = convertedMp3 ? convertedMp3.ext : meta.ext;
   const finalContentType = convertedMp3 ? convertedMp3.contentType : meta.contentType;
-  const finalCleanFileName = convertedMp3 ? convertedMp3.cleanFileName : meta.cleanFileName;
   const finalAudioBuffer = convertedMp3 ? convertedMp3.buffer : rawAudioBuffer;
 
-  const uploadsDir = path.resolve(process.cwd(), 'uploads', 'voices');
-  await fs.mkdir(uploadsDir, { recursive: true });
-  const storageFileName = `${id}-${crypto.randomUUID().slice(0, 8)}${finalExt}`;
-  const localPath = path.join(uploadsDir, storageFileName);
-  await fs.writeFile(localPath, finalAudioBuffer);
+  let storedUrl = '';
+  let persistedSampleData: Buffer | undefined;
+  let persistedSampleContentType = '';
 
-  const stored = await uploadMediaToObjectStorage({
-    filePath: localPath,
-    buffer: finalAudioBuffer,
-    key: `voices/${storageFileName}`,
-    contentType: finalContentType,
-    cleanupLocal: false,
-  });
+  if (isObjectStorageConfigured()) {
+    const storageFileName = `${id}-${crypto.randomUUID().slice(0, 8)}${finalExt}`;
+    const stored = await uploadMediaToObjectStorage({
+      buffer: finalAudioBuffer,
+      key: `voices/${storageFileName}`,
+      contentType: finalContentType,
+      cleanupLocal: true,
+    });
+    storedUrl = stored.url;
+  } else {
+    // Persist directly in MongoDB so brand voice samples survive ephemeral Docker/Coolify container redeploys
+    persistedSampleData = finalAudioBuffer;
+    persistedSampleContentType = finalContentType;
+    storedUrl = buildPersistentVoiceSamplePublicUrl(id, options.originHint);
+  }
 
   await removeLocalVoiceSampleIfAny(workspace.voiceSampleUrl);
 
@@ -638,20 +746,24 @@ export async function uploadWorkspaceBrandVoice(
     (body.voiceName || '').trim().slice(0, 80) || `${workspace.name} Voice`;
 
   if (options.asyncMode) {
+    const queuedUpdate: Record<string, unknown> = {
+      $set: {
+        voiceName: displayVoiceName,
+        voiceStatus: 'training',
+        voiceError: '',
+        voiceSampleUrl: storedUrl,
+        voiceSampleContentType: persistedSampleContentType,
+        voiceMode: 'platform_default',
+        voiceFishAudioId: '',
+        voiceElevenLabsId: '',
+        voiceZeoToolId: '',
+        ...(persistedSampleData ? { voiceSampleData: persistedSampleData } : {}),
+      },
+      ...(!persistedSampleData ? { $unset: { voiceSampleData: 1 } } : {}),
+    };
     const queued = await WorkspaceConfig.findOneAndUpdate(
       { _id: id, tenantId },
-      {
-        $set: {
-          voiceName: displayVoiceName,
-          voiceStatus: 'training',
-          voiceError: '',
-          voiceSampleUrl: stored.url,
-          voiceMode: 'platform_default',
-          voiceFishAudioId: '',
-          voiceElevenLabsId: '',
-          voiceZeoToolId: '',
-        },
-      },
+      queuedUpdate,
       { returnDocument: 'after' },
     );
     clearWorkspaceVoiceSyncCooldown(id);
@@ -663,7 +775,9 @@ export async function uploadWorkspaceBrandVoice(
       tenantId,
       id,
       displayVoiceName,
-      storedUrl: stored.url,
+      storedUrl,
+      voiceSampleData: persistedSampleData,
+      voiceSampleContentType: persistedSampleContentType,
       audioBuffer: rawAudioBuffer,
       cleanFileName: meta.cleanFileName,
       contentType: meta.contentType,
@@ -678,11 +792,60 @@ export async function uploadWorkspaceBrandVoice(
     tenantId,
     id,
     displayVoiceName,
-    storedUrl: stored.url,
+    storedUrl,
+    voiceSampleData: persistedSampleData,
+    voiceSampleContentType: persistedSampleContentType,
     audioBuffer: rawAudioBuffer,
     cleanFileName: meta.cleanFileName,
     contentType: meta.contentType,
   });
+}
+
+export async function getWorkspaceVoiceSampleBinary(
+  workspaceId: string,
+): Promise<{ buffer: Buffer; contentType: string }> {
+  const cleanId = workspaceId.trim();
+  if (!mongoose.Types.ObjectId.isValid(cleanId)) {
+    throw new AppError('Voice sample not found', 404, 'NOT_FOUND');
+  }
+
+  const workspace = await WorkspaceConfig.findById(cleanId)
+    .select('+voiceSampleData voiceSampleContentType voiceSampleUrl')
+    .lean<Pick<IWorkspaceConfig, 'voiceSampleData' | 'voiceSampleContentType' | 'voiceSampleUrl'>>();
+
+  if (!workspace) {
+    throw new AppError('Voice sample not found', 404, 'NOT_FOUND');
+  }
+
+  const bin = extractWorkspaceVoiceSampleBinary(workspace);
+  if (bin) {
+    return bin;
+  }
+
+  // Fallback for legacy local disk files still present on a running container
+  const localPath = resolveManagedMediaLocalPath(undefined, workspace.voiceSampleUrl);
+  if (localPath) {
+    try {
+      const buffer = await fs.readFile(localPath);
+      if (buffer.byteLength > 0) {
+        const contentType = inferAudioContentTypeFromPath(localPath);
+        void WorkspaceConfig.updateOne(
+          { _id: cleanId },
+          {
+            $set: {
+              voiceSampleData: buffer,
+              voiceSampleContentType: contentType,
+            },
+          },
+        ).catch(() => {});
+        return { buffer, contentType };
+      }
+    } catch {
+      // File already wiped on container redeploy
+    }
+  }
+
+  throw new AppError('Voice sample not found', 404, 'NOT_FOUND');
 }
 
 export async function clearWorkspaceBrandVoice(
@@ -708,10 +871,14 @@ export async function clearWorkspaceBrandVoice(
         voiceStatus: 'none',
         voiceError: '',
         voiceSampleUrl: '',
+        voiceSampleContentType: '',
         voiceMode: 'platform_default',
         voiceFishAudioId: '',
         voiceElevenLabsId: '',
         voiceZeoToolId: '',
+      },
+      $unset: {
+        voiceSampleData: 1,
       },
     },
     { returnDocument: 'after' },

@@ -11,6 +11,7 @@ import { AppError } from '../../core/errors.js';
 import { getActiveTtsConfig } from '../admin/platformSettings.service.js';
 import { PostType } from '../posts/posts.model.js';
 import {
+  extractWorkspaceVoiceSampleBinary,
   IWorkspaceConfig,
   WorkspaceConfig,
   WorkspaceVoiceMode,
@@ -1456,7 +1457,9 @@ async function syncWorkspaceVoiceToProvider(
   workspace: IWorkspaceConfig,
   provider: 'zeotool' | 'fish-audio' | 'elevenlabs',
 ): Promise<string | null> {
-  if (!workspace.voiceSampleUrl?.trim()) return null;
+  if (!workspace.voiceSampleUrl?.trim() && !workspace.voiceSampleContentType?.trim()) {
+    return null;
+  }
   const cooldownKey = `${workspace._id.toString()}:${provider}`;
   const retryAfter = failedVoiceSyncCooldowns.get(cooldownKey);
   if (retryAfter && Date.now() < retryAfter) {
@@ -1464,7 +1467,25 @@ async function syncWorkspaceVoiceToProvider(
   }
 
   try {
-    const { buffer, mimeType } = await loadSampleAudioBuffer(workspace.voiceSampleUrl);
+    let buffer: Buffer;
+    let mimeType: string;
+
+    const storedDoc = await WorkspaceConfig.findById(workspace._id)
+      .select('+voiceSampleData voiceSampleContentType')
+      .lean<Pick<IWorkspaceConfig, 'voiceSampleData' | 'voiceSampleContentType'>>();
+    const storedBin = extractWorkspaceVoiceSampleBinary(storedDoc);
+
+    if (storedBin) {
+      buffer = storedBin.buffer;
+      mimeType = storedBin.contentType;
+    } else if (workspace.voiceSampleUrl?.trim()) {
+      const loaded = await loadSampleAudioBuffer(workspace.voiceSampleUrl);
+      buffer = loaded.buffer;
+      mimeType = loaded.mimeType;
+    } else {
+      return null;
+    }
+
     const cloned = await cloneVoiceFromAudioBuffer({
       title: workspace.voiceName || workspace.name || `ws-${crypto.randomUUID().slice(0, 6)}`,
       audioBuffer: buffer,

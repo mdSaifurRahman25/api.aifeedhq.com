@@ -6,6 +6,7 @@ import {
   clearWorkspaceBrandVoice,
   createWorkspace,
   deleteWorkspace,
+  getWorkspaceVoiceSampleBinary,
   listTenantWorkspaces,
   previewWorkspaceVoice,
   resolveTenantWorkspace,
@@ -18,9 +19,16 @@ import {
 } from './workspaces.service.js';
 import { serializeWorkspace, serializeWorkspaces } from './workspaces.view.js';
 
+function extractRequestOrigin(req: Request): string | undefined {
+  const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
+  if (!host) return undefined;
+  const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
+  return `${proto}://${host}`;
+}
+
 export async function listWorkspacesHandler(req: Request, res: Response): Promise<void> {
   try {
-    const configs = await listTenantWorkspaces(req.tenant!.id);
+    const configs = await listTenantWorkspaces(req.tenant!.id, extractRequestOrigin(req));
     sendApiSuccess(req, res, serializeWorkspaces(configs));
   } catch (err) {
     sendControllerError(res, err, 'Failed to load workspaces');
@@ -94,7 +102,7 @@ export async function uploadWorkspaceVoiceHandler(req: Request, res: Response): 
       req.tenant!.id,
       String(req.params.id || ''),
       req.body as WorkspaceVoiceUploadBody,
-      { asyncMode: asyncFlag },
+      { asyncMode: asyncFlag, originHint: extractRequestOrigin(req) },
     );
     sendApiSuccess(
       req,
@@ -104,6 +112,53 @@ export async function uploadWorkspaceVoiceHandler(req: Request, res: Response): 
     );
   } catch (err) {
     sendControllerError(res, err, 'Failed to train workspace brand voice');
+  }
+}
+
+export async function serveWorkspaceVoiceSampleHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const idParam = Array.isArray(req.params.id) ? req.params.id[0] : req.params.id || '';
+    const { buffer, contentType } = await getWorkspaceVoiceSampleBinary(idParam);
+    const total = buffer.byteLength;
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader(
+      'Cache-Control',
+      req.query.v ? 'public, max-age=31536000, immutable' : 'no-cache',
+    );
+
+    const rangeHeader = req.headers.range;
+    if (rangeHeader && /^bytes=\d*-\d*$/i.test(rangeHeader.trim())) {
+      const [startStr, endStr] = rangeHeader.trim().replace(/^bytes=/i, '').split('-');
+      let start = startStr ? Number.parseInt(startStr, 10) : 0;
+      let end = endStr ? Number.parseInt(endStr, 10) : total - 1;
+      if (!startStr && endStr) {
+        const suffixLen = Number.parseInt(endStr, 10);
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      }
+      if (Number.isNaN(start) || Number.isNaN(end) || start > end || start >= total) {
+        res.setHeader('Content-Range', `bytes */${total}`);
+        res.status(416).end();
+        return;
+      }
+      end = Math.min(end, total - 1);
+      const chunk = buffer.subarray(start, end + 1);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+      res.setHeader('Content-Length', String(chunk.byteLength));
+      res.status(206).send(chunk);
+      return;
+    }
+
+    res.setHeader('Content-Length', String(total));
+    res.status(200).send(buffer);
+  } catch (err) {
+    sendControllerError(res, err, 'Voice sample not found');
   }
 }
 

@@ -25,6 +25,8 @@ export interface IWorkspaceConfig extends Document {
   voiceStatus: WorkspaceVoiceStatus;
   voiceError: string;
   voiceSampleUrl: string;
+  voiceSampleData?: Buffer;
+  voiceSampleContentType?: string;
   voiceMode: WorkspaceVoiceMode;
   selectedPlatformVoiceId: string;
   selectedPlatformVoiceName: string;
@@ -68,6 +70,8 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     },
     voiceError: { type: String, default: '', trim: true },
     voiceSampleUrl: { type: String, default: '', trim: true },
+    voiceSampleData: { type: Buffer, select: false },
+    voiceSampleContentType: { type: String, default: '', trim: true },
     voiceMode: {
       type: String,
       enum: ['platform_default', 'catalog_preset', 'cloned_brand'],
@@ -87,6 +91,28 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
 
 workspaceConfigSchema.index({ tenantId: 1, createdAt: 1 });
 workspaceConfigSchema.index({ userId: 1, createdAt: 1 });
+
+export function extractWorkspaceVoiceSampleBinary(
+  workspace:
+    | Pick<IWorkspaceConfig, 'voiceSampleData' | 'voiceSampleContentType'>
+    | undefined
+    | null,
+): { buffer: Buffer; contentType: string } | null {
+  if (!workspace?.voiceSampleData) return null;
+  const rawData: unknown = workspace.voiceSampleData;
+  const buffer = Buffer.isBuffer(rawData)
+    ? rawData
+    : rawData instanceof Uint8Array
+      ? Buffer.from(rawData)
+      : (rawData as { buffer?: Buffer | Uint8Array }).buffer
+        ? Buffer.from((rawData as { buffer: Uint8Array }).buffer)
+        : Buffer.alloc(0);
+  if (buffer.byteLength === 0) return null;
+  return {
+    buffer,
+    contentType: workspace.voiceSampleContentType?.trim() || 'audio/mpeg',
+  };
+}
 
 export const WorkspaceConfig: Model<IWorkspaceConfig> =
   (mongoose.models.WorkspaceConfig as Model<IWorkspaceConfig>) ||
