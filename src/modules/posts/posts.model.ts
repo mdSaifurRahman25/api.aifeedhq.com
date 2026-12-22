@@ -31,6 +31,7 @@ export interface IPostLog extends Document {
   mediaPath: string;
   mediaUrl: string;
   mediaUrls?: string[];
+  studioPayload?: Record<string, unknown> | null;
   scheduledTime: Date;
   fbPostId: string;
   status: PostStatus;
@@ -73,6 +74,7 @@ const postLogSchema = new Schema<IPostLog>(
     mediaPath: { type: String, default: '' },
     mediaUrl: { type: String, default: '' },
     mediaUrls: { type: [String], default: [] },
+    studioPayload: { type: Schema.Types.Mixed, default: null },
     scheduledTime: { type: Date, required: true, index: true },
     fbPostId: { type: String, default: '' },
     status: {

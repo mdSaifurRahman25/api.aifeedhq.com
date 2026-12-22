@@ -7,7 +7,9 @@ import {
 import { AppError } from '../../core/errors.js';
 import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
 import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
+import { refundTenantCredits } from '../billing/credit.service.js';
 import { reserveFreeTextDraftQuota, reservePostQuota } from '../billing/quota.service.js';
+import { executeQueuedVideoStudioJob } from '../studio/studioVideo.service.js';
 import {
   acquireDistributedLock,
   enqueueRedisJobId,
@@ -169,6 +171,7 @@ export interface BulkScheduleItemInput {
   mediaPath?: string;
   mediaUrl?: string;
   mediaUrls?: string[];
+  studioPayload?: Record<string, unknown>;
   scheduledTime?: Date;
 }
 
@@ -255,6 +258,7 @@ export async function scheduleBulkInAppPosts(params: {
         mediaUrls: Array.isArray(item.mediaUrls)
           ? item.mediaUrls.map((u) => u.trim()).filter(Boolean).slice(0, 10)
           : [],
+        studioPayload: item.studioPayload || null,
         scheduledTime: item.scheduledTime || new Date(),
         status: 'QUEUED',
         workerLockOwner: '',
@@ -943,29 +947,47 @@ export async function executeClaimedPostJob(
       voiceMs = Date.now() - voiceStartMs;
 
       const genStartMs = Date.now();
-      const generated = await generateContentForPost({
-        postType: job.postType,
-        topic: job.topic,
-        brainContent: brain.content,
-        voiceOverride,
-        longVideoOptions,
-      });
-      genMs = Date.now() - genStartMs;
+      if (job.studioPayload && (job.postType === 'Reel' || job.postType === 'Long_Video')) {
+        const studioRendered = await executeQueuedVideoStudioJob({
+          job,
+          workspace,
+          brainContent: brain.content,
+          voiceOverride,
+        });
+        genMs = Date.now() - genStartMs;
+        if (!caption) caption = studioRendered.caption;
+        mediaPath = studioRendered.mediaPath;
+        mediaUrl = studioRendered.mediaUrl;
+        usedImageModel = studioRendered.usedImageModel || usedImageModel;
+        usedTtsProvider = studioRendered.usedTtsProvider || usedTtsProvider;
+        usedTtsVoice = studioRendered.usedTtsVoice || usedTtsVoice;
+        generationCostUsd = studioRendered.generationCostUsd;
+        costIsEstimated = studioRendered.costIsEstimated;
+      } else {
+        const generated = await generateContentForPost({
+          postType: job.postType,
+          topic: job.topic,
+          brainContent: brain.content,
+          voiceOverride,
+          longVideoOptions,
+        });
+        genMs = Date.now() - genStartMs;
 
-      if (!caption) {
-        caption = generated.caption;
+        if (!caption) {
+          caption = generated.caption;
+        }
+        if (!mediaPath && !mediaUrl && (!mediaUrls || mediaUrls.length === 0)) {
+          mediaPath = generated.mediaPath;
+          mediaUrl = generated.mediaUrl;
+          mediaUrls = generated.mediaUrls;
+        }
+        usedTextModel = generated.usedTextModel || usedTextModel;
+        usedImageModel = generated.usedImageModel || usedImageModel;
+        usedTtsProvider = generated.usedTtsProvider || usedTtsProvider;
+        usedTtsVoice = generated.usedTtsVoice || usedTtsVoice;
+        generationCostUsd = generated.generationCostUsd ?? generationCostUsd;
+        costIsEstimated = generated.costIsEstimated ?? costIsEstimated;
       }
-      if (!mediaPath && !mediaUrl && (!mediaUrls || mediaUrls.length === 0)) {
-        mediaPath = generated.mediaPath;
-        mediaUrl = generated.mediaUrl;
-        mediaUrls = generated.mediaUrls;
-      }
-      usedTextModel = generated.usedTextModel || usedTextModel;
-      usedImageModel = generated.usedImageModel || usedImageModel;
-      usedTtsProvider = generated.usedTtsProvider || usedTtsProvider;
-      usedTtsVoice = generated.usedTtsVoice || usedTtsVoice;
-      generationCostUsd = generated.generationCostUsd ?? generationCostUsd;
-      costIsEstimated = generated.costIsEstimated ?? costIsEstimated;
     }
 
     const publishStartMs = Date.now();
@@ -1024,6 +1046,15 @@ export async function executeClaimedPostJob(
   } catch (err) {
     if (job.channelId) {
       await markChannelTokenExpiredIfAuthError(job.channelId, err);
+    }
+    const studioCreditKey = (job.studioPayload as { creditDebitKey?: string } | null)?.creditDebitKey;
+    if (studioCreditKey && job.tenantId) {
+      await refundTenantCredits({
+        tenantId: job.tenantId,
+        userId: job.userId,
+        originalIdempotencyKey: studioCreditKey,
+        reason: `Auto-refunded credits after background ${job.postType} render failure.`,
+      }).catch(() => undefined);
     }
     const rawErr = err instanceof Error ? err.message : String(err);
     const workspace = await WorkspaceConfig.findById(job.workspaceId).catch(() => null);

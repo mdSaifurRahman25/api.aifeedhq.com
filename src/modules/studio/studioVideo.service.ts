@@ -1,0 +1,816 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { AppError } from '../../core/errors.js';
+import {
+  isObjectStorageConfigured,
+  uploadMediaToObjectStorage,
+} from '../../core/storage.js';
+import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
+import { getEffectiveAiPlatformSettings } from '../admin/platformSettings.service.js';
+import {
+  debitTenantCredits,
+  getTenantCreditWallet,
+  refundTenantCredits,
+} from '../billing/credit.service.js';
+import { renderMotionGraphicsReelAsset } from '../content/content.service.js';
+import {
+  cleanRecordedVoiceAudio,
+  getAudioDurationSec,
+  HybridSceneClipSpec,
+  LongVideoResolution,
+  LongVideoSubtitleStyle,
+  probeVideoClipDurationSec,
+  ReelMotionBackdropTheme,
+  renderHybridTimelineVideo,
+} from '../content/ffmpeg.service.js';
+import {
+  matchFinanceSceneForText,
+  resolveFinanceSceneAssetPath,
+} from '../content/financeLibrary.js';
+import { generateImage } from '../content/imageGenerator.service.js';
+import {
+  generateMotionGraphicsScript,
+  generatePostPlan,
+} from '../content/textGenerator.service.js';
+import {
+  getAvailableTtsProvider,
+  resolveWorkspaceVoiceOverride,
+  synthesizeSpeech,
+  TtsOverrideConfig,
+} from '../content/tts.service.js';
+import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
+import { IPostLog, PostType } from '../posts/posts.model.js';
+import {
+  scheduleBulkInAppPosts,
+} from '../posts/posts.service.js';
+import { IWorkspaceConfig } from '../workspaces/workspaces.model.js';
+import {
+  resolveTenantWorkspace,
+  resolveWorkspaceBrainContent,
+} from '../workspaces/workspaces.service.js';
+import { transcribeAudioWithGemini } from './geminiStt.service.js';
+
+export type VideoVisualMode = '2d_animation' | 'ai_images' | 'hybrid';
+export type VideoVoiceSource = 'ai' | 'recorded';
+
+export interface StudioVideoSceneInput {
+  headline?: string;
+  visualPrompt?: string;
+  narration?: string;
+  durationSec?: number;
+  mediaKind?: '2d' | 'ai_image' | 'custom_image' | 'custom_clip';
+  presetCharacterId?: string;
+  sceneVisualId?: string;
+  customImageUrl?: string;
+  customImagePath?: string;
+  customClipUrl?: string;
+  customClipPath?: string;
+}
+
+export interface QueuedStudioVideoPayload {
+  visualMode: VideoVisualMode;
+  voiceSource: VideoVoiceSource;
+  customAudioPath?: string;
+  customAudioUrl?: string;
+  voiceoverScript?: string;
+  scenes: StudioVideoSceneInput[];
+  resolution?: LongVideoResolution;
+  subtitleStyle?: LongVideoSubtitleStyle;
+  backdropTheme?: ReelMotionBackdropTheme;
+  creditDebitKey?: string;
+  creditsCharged?: number;
+}
+
+const UPLOADS_TEMP_DIR = path.resolve(process.cwd(), 'uploads', 'temp');
+const UPLOADS_AUDIOS_DIR = path.resolve(process.cwd(), 'uploads', 'audios');
+
+function decodeAudioDataUrl(dataUrl: string): { ext: string; mimeType: string; buffer: Buffer } {
+  const match = dataUrl
+    .trim()
+    .match(/^data:(audio\/[a-z0-9.+-]+|video\/webm)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) {
+    throw new AppError(
+      'Invalid audio recording payload. Expected base64 MP3, WebM, WAV, or M4A audio.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+  const mime = match[1].toLowerCase();
+  const ext = mime.includes('webm')
+    ? 'webm'
+    : mime.includes('wav')
+      ? 'wav'
+      : mime.includes('ogg')
+        ? 'ogg'
+        : mime.includes('m4a') || mime.includes('mp4')
+          ? 'm4a'
+          : 'mp3';
+  const buffer = Buffer.from(match[2].replace(/\s+/g, ''), 'base64');
+  if (buffer.byteLength === 0 || buffer.byteLength > 24 * 1024 * 1024) {
+    throw new AppError('Voice recording must be between 1 byte and 24 MB.', 400, 'VALIDATION_ERROR');
+  }
+  return { ext, mimeType: mime === 'video/webm' ? 'audio/webm' : mime, buffer };
+}
+
+export async function processRecordedStudioVoice(params: {
+  tenantId: string;
+  userId: string;
+  workspaceId: string;
+  topic: string;
+  postType: 'Reel' | 'Long_Video';
+  audioDataUrl: string;
+}) {
+  const cleanTopic = params.topic.trim();
+  if (!cleanTopic) {
+    throw new AppError('Topic is required before recording voiceover.', 400, 'VALIDATION_ERROR');
+  }
+  assertContentPolicyAllowed({ topic: cleanTopic });
+
+  const ws = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
+  if (!ws) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  const decoded = decodeAudioDataUrl(params.audioDataUrl);
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-stt-'));
+  const rawInputPath = path.join(tempDir, `raw-voice.${decoded.ext}`);
+  const audioFilename = `studio-voice-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.mp3`;
+  const cleanedPath = path.join(UPLOADS_AUDIOS_DIR, audioFilename);
+
+  try {
+    await fs.writeFile(rawInputPath, decoded.buffer);
+    const cleaned = await cleanRecordedVoiceAudio({
+      inputPath: rawInputPath,
+      outputPath: cleanedPath,
+    });
+    const cleanedBuffer = await fs.readFile(cleaned.outputPath);
+    const stored = await uploadMediaToObjectStorage({
+      filePath: cleaned.outputPath,
+      key: `audios/${audioFilename}`,
+      contentType: 'audio/mpeg',
+    });
+
+    const stt = await transcribeAudioWithGemini({
+      audioBuffer: cleanedBuffer,
+      mimeType: 'audio/mp3',
+      topic: cleanTopic,
+      isLongVideo: params.postType === 'Long_Video',
+    });
+
+    assertContentPolicyAllowed({
+      topic: cleanTopic,
+      caption: stt.transcript,
+    });
+
+    await recordAiCostTelemetry({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      workspaceId: ws._id.toString(),
+      postType: params.postType,
+      action: 'studio_voice_stt_clean',
+      topic: cleanTopic,
+      creditsCharged: 0,
+      items: [
+        {
+          component: 'stt',
+          provider: 'gemini',
+          model: stt.model,
+          units: Math.max(1, Math.round(cleaned.durationSec)),
+          unitLabel: 'sec',
+          costUsd: stt.estimatedCostUsd,
+          isEstimated: true,
+        },
+      ],
+    }).catch(() => undefined);
+
+    return {
+      audioUrl: stored.url,
+      audioPath: stored.filePath,
+      durationSec: Math.round(cleaned.durationSec * 10) / 10,
+      transcript: stt.transcript,
+      suggestedCaption: stt.suggestedCaption,
+      scenes: stt.scenes,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+export async function planStudioVideoScript(params: {
+  tenantId: string;
+  userId: string;
+  workspaceId: string;
+  postType: 'Reel' | 'Long_Video';
+  topic: string;
+  instructions?: string;
+  visualMode: VideoVisualMode;
+}) {
+  const cleanTopic = params.topic.trim();
+  if (!cleanTopic) {
+    throw new AppError('Topic is required', 400, 'VALIDATION_ERROR');
+  }
+  assertContentPolicyAllowed({ topic: cleanTopic, instructions: params.instructions });
+
+  const ws = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
+  if (!ws) {
+    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+  const brain = await resolveWorkspaceBrainContent(ws, { tenantId: params.tenantId });
+
+  if (params.postType === 'Reel') {
+    const motion = await generateMotionGraphicsScript({
+      brainContent: brain.content,
+      topic: cleanTopic,
+      instructions: params.instructions,
+    });
+    await recordAiCostTelemetry({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      workspaceId: ws._id.toString(),
+      postType: 'Reel',
+      action: 'studio_reel_plan_script',
+      topic: cleanTopic,
+      creditsCharged: 0,
+      items: [
+        {
+          component: 'llm',
+          provider: 'openrouter',
+          model: '',
+          units: 1,
+          unitLabel: 'plan',
+          costUsd: 0.0002,
+          isEstimated: true,
+        },
+      ],
+    }).catch(() => undefined);
+
+    return {
+      caption: motion.caption,
+      voiceoverScript: motion.voiceoverScript,
+      scenes: motion.motionScenes.map((sc) => ({
+        headline: sc.headline,
+        visualPrompt: sc.subtext || sc.headline,
+        narration: sc.narration,
+        durationSec: sc.durationSec || 5,
+        mediaKind:
+          params.visualMode === '2d_animation'
+            ? ('2d' as const)
+            : ('ai_image' as const),
+        presetCharacterId: 'guide-explaining',
+        sceneVisualId: sc.sceneVisualId,
+      })),
+    };
+  }
+
+  const plan = await generatePostPlan({
+    brainContent: brain.content,
+    postType: 'Long_Video',
+    topic: cleanTopic,
+    instructions: params.instructions,
+  });
+
+  await recordAiCostTelemetry({
+    tenantId: params.tenantId,
+    userId: params.userId,
+    workspaceId: ws._id.toString(),
+    postType: 'Long_Video',
+    action: 'studio_long_plan_script',
+    topic: cleanTopic,
+    creditsCharged: 0,
+    items: [
+      {
+        component: 'llm',
+        provider: plan.provider,
+        model: plan.model || '',
+        units: 1,
+        unitLabel: 'plan',
+        costUsd: 0.0004,
+        isEstimated: true,
+      },
+    ],
+  }).catch(() => undefined);
+
+  const usedIds = new Set<string>();
+  const scenes = (plan.scenes || []).map((sc, idx) => {
+    const matched = matchFinanceSceneForText(sc.narration || sc.visualPrompt || cleanTopic, idx, usedIds);
+    return {
+      headline: `Scene ${idx + 1}`,
+      visualPrompt: sc.visualPrompt,
+      narration: sc.narration,
+      durationSec: sc.durationSec || 18,
+      mediaKind:
+        params.visualMode === '2d_animation'
+          ? ('2d' as const)
+          : ('ai_image' as const),
+      presetCharacterId: 'guide-explaining',
+      sceneVisualId: matched.sceneVisualId,
+    };
+  });
+
+  return {
+    caption: plan.caption,
+    voiceoverScript: plan.voiceoverScript || plan.caption,
+    scenes,
+  };
+}
+
+export async function uploadEphemeralStudioVideoMedia(params: {
+  mediaKind: 'image' | 'clip';
+  mimeType: string;
+  buffer: Buffer;
+}): Promise<{ mediaUrl: string; mediaPath: string; mediaKind: 'image' | 'clip'; durationSec?: number }> {
+  if (params.buffer.byteLength === 0) {
+    throw new AppError('Empty file upload', 400, 'VALIDATION_ERROR');
+  }
+  const maxBytes = params.mediaKind === 'clip' ? 30 * 1024 * 1024 : 5 * 1024 * 1024;
+  if (params.buffer.byteLength > maxBytes) {
+    throw new AppError(
+      params.mediaKind === 'clip'
+        ? 'B-roll video clip must be 30 MB or smaller.'
+        : 'Custom studio image must be 5 MB or smaller.',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+
+  const cleanMime = params.mimeType.split(';')[0].trim().toLowerCase();
+  const ext =
+    params.mediaKind === 'clip'
+      ? cleanMime.includes('webm')
+        ? 'webm'
+        : cleanMime.includes('quicktime')
+          ? 'mov'
+          : 'mp4'
+      : cleanMime.includes('jpeg') || cleanMime.includes('jpg')
+        ? 'jpg'
+        : cleanMime.includes('webp')
+          ? 'webp'
+          : 'png';
+
+  const filename = `eph-${params.mediaKind}-${Date.now()}-${crypto.randomUUID().slice(0, 8)}.${ext}`;
+  await fs.mkdir(UPLOADS_TEMP_DIR, { recursive: true });
+  const localPath = path.join(UPLOADS_TEMP_DIR, filename);
+  await fs.writeFile(localPath, params.buffer);
+
+  let durationSec: number | undefined;
+  if (params.mediaKind === 'clip') {
+    durationSec = await probeVideoClipDurationSec(localPath).catch(() => 0);
+    if (durationSec > 18) {
+      await fs.rm(localPath, { force: true }).catch(() => undefined);
+      throw new AppError(
+        `B-roll clip is ${durationSec.toFixed(1)}s. Please trim clips to 2–15 seconds before uploading.`,
+        400,
+        'VALIDATION_ERROR',
+      );
+    }
+  }
+
+  const stored = await uploadMediaToObjectStorage({
+    filePath: localPath,
+    key: `temp/${filename}`,
+    contentType: cleanMime || (params.mediaKind === 'clip' ? 'video/mp4' : 'image/png'),
+  });
+
+  return {
+    mediaUrl: stored.url,
+    mediaPath: stored.filePath,
+    mediaKind: params.mediaKind,
+    ...(durationSec ? { durationSec: Math.round(durationSec * 10) / 10 } : {}),
+  };
+}
+
+export async function estimateStudioVideoCredits(params: {
+  tenantId: string;
+  workspaceId: string;
+  postType: 'Reel' | 'Long_Video';
+  voiceSource: VideoVoiceSource;
+  voiceoverScript?: string;
+  scenes: StudioVideoSceneInput[];
+}) {
+  const [ws, settings, walletSummary] = await Promise.all([
+    resolveTenantWorkspace(params.tenantId, params.workspaceId),
+    getEffectiveAiPlatformSettings(),
+    getTenantCreditWallet(params.tenantId),
+  ]);
+  const voiceOverride = await resolveWorkspaceVoiceOverride(ws, params.postType);
+  const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
+  const isPaidVoice =
+    params.voiceSource === 'ai' &&
+    (effectiveProvider === 'zeotool' ||
+      effectiveProvider === 'fish-audio' ||
+      effectiveProvider === 'elevenlabs');
+
+  const cp = settings.creditPricing;
+  const aiImageScenes = params.scenes.filter((s) => s.mediaKind === 'ai_image').length;
+
+  let baseCredits = params.postType === 'Long_Video' ? cp.longVideoBase : cp.reel2dBase;
+  if (isPaidVoice) {
+    if (params.postType === 'Long_Video') {
+      const words = (params.voiceoverScript || '').trim().split(/\s+/).filter(Boolean).length;
+      const mins = Math.max(1, Math.ceil(words / 145));
+      baseCredits += mins * cp.longVideoPaidVoicePerMin;
+    } else {
+      baseCredits += cp.reelPaidVoiceExtra;
+    }
+  }
+  const imageCredits = aiImageScenes * cp.imageGenerate;
+  const totalCredits = Math.max(1, baseCredits + imageCredits);
+
+  return {
+    creditsNeeded: totalCredits,
+    isPaidVoice,
+    voiceProvider: params.voiceSource === 'recorded' ? 'recorded' : effectiveProvider,
+    aiImageScenes,
+    wallet: {
+      subscriptionCredits: walletSummary.wallet.subscriptionCredits || 0,
+      topupCredits: walletSummary.wallet.topupCredits || 0,
+      totalBalance: walletSummary.totalBalance,
+    },
+  };
+}
+
+export async function queueStudioVideoJob(params: {
+  tenantId: string;
+  userId: string;
+  workspaceId: string;
+  channelIds: string[];
+  postType: 'Reel' | 'Long_Video';
+  topic: string;
+  caption: string;
+  voiceSource: VideoVoiceSource;
+  customAudioPath?: string;
+  customAudioUrl?: string;
+  voiceoverScript?: string;
+  visualMode: VideoVisualMode;
+  scenes: StudioVideoSceneInput[];
+  resolution?: LongVideoResolution;
+  subtitleStyle?: LongVideoSubtitleStyle;
+  backdropTheme?: ReelMotionBackdropTheme;
+  publishNow: boolean;
+  scheduledTime?: Date;
+}) {
+  const cleanTopic = params.topic.trim();
+  if (!cleanTopic) {
+    throw new AppError('Topic is required', 400, 'VALIDATION_ERROR');
+  }
+  if (!Array.isArray(params.scenes) || params.scenes.length === 0) {
+    throw new AppError('At least one visual scene is required.', 400, 'VALIDATION_ERROR');
+  }
+  if (params.voiceSource === 'recorded' && !params.customAudioPath && !params.customAudioUrl) {
+    throw new AppError('Recorded voice audio is missing.', 400, 'VALIDATION_ERROR');
+  }
+  if (params.voiceSource === 'ai' && !params.voiceoverScript?.trim()) {
+    throw new AppError('Voiceover script is required for AI voice generation.', 400, 'VALIDATION_ERROR');
+  }
+
+  // Hybrid custom upload caps per Video
+  const customImagesCount = params.scenes.filter((s) => s.mediaKind === 'custom_image').length;
+  const customClipsCount = params.scenes.filter((s) => s.mediaKind === 'custom_clip').length;
+  if (params.postType === 'Reel') {
+    if (customImagesCount > 10) {
+      throw new AppError('Reels support up to 10 custom image uploads per render.', 400, 'VALIDATION_ERROR');
+    }
+    if (customClipsCount > 6) {
+      throw new AppError('Reels support up to 6 B-roll video clips per render.', 400, 'VALIDATION_ERROR');
+    }
+  } else {
+    if (customImagesCount > 30) {
+      throw new AppError('Long Video supports up to 30 custom image uploads per render.', 400, 'VALIDATION_ERROR');
+    }
+    if (customClipsCount > 15) {
+      throw new AppError('Long Video supports up to 15 B-roll video clips per render.', 400, 'VALIDATION_ERROR');
+    }
+  }
+
+  assertContentPolicyAllowed({
+    topic: cleanTopic,
+    caption: params.caption,
+    script: params.voiceoverScript,
+  });
+
+  const est = await estimateStudioVideoCredits({
+    tenantId: params.tenantId,
+    workspaceId: params.workspaceId,
+    postType: params.postType,
+    voiceSource: params.voiceSource,
+    voiceoverScript: params.voiceoverScript,
+    scenes: params.scenes,
+  });
+
+  const debitKey = `studio-vid:${params.tenantId}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+  await debitTenantCredits({
+    tenantId: params.tenantId,
+    userId: params.userId,
+    amount: est.creditsNeeded,
+    action: `studio_${params.postType.toLowerCase()}_queue`,
+    idempotencyKey: debitKey,
+    referenceType: params.postType,
+    description: `Queued ${params.postType} Studio render (${params.visualMode}): ${cleanTopic.slice(0, 50)}`,
+  });
+
+  const studioPayload: QueuedStudioVideoPayload = {
+    visualMode: params.visualMode,
+    voiceSource: params.voiceSource,
+    customAudioPath: params.customAudioPath,
+    customAudioUrl: params.customAudioUrl,
+    voiceoverScript: params.voiceoverScript,
+    scenes: params.scenes,
+    resolution: params.resolution,
+    subtitleStyle: params.subtitleStyle,
+    backdropTheme: params.backdropTheme,
+    creditDebitKey: debitKey,
+    creditsCharged: est.creditsNeeded,
+  };
+
+  try {
+    const jobs = await scheduleBulkInAppPosts({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      workspaceId: params.workspaceId,
+      channelIds: params.channelIds,
+      items: [
+        {
+          postType: params.postType,
+          topic: cleanTopic,
+          caption: params.caption.trim() || cleanTopic,
+          scheduledTime: params.publishNow ? new Date() : params.scheduledTime || new Date(),
+          studioPayload: studioPayload as unknown as Record<string, unknown>,
+        },
+      ],
+    });
+    const updatedWallet = await getTenantCreditWallet(params.tenantId);
+    return {
+      jobs,
+      creditsCharged: est.creditsNeeded,
+      wallet: {
+        subscriptionCredits: updatedWallet.wallet.subscriptionCredits || 0,
+        topupCredits: updatedWallet.wallet.topupCredits || 0,
+        totalBalance: updatedWallet.totalBalance,
+      },
+    };
+  } catch (err) {
+    await refundTenantCredits({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      originalIdempotencyKey: debitKey,
+      reason: `Auto-refunded ${est.creditsNeeded} credit(s) after queue rejection.`,
+    }).catch(() => undefined);
+    throw err;
+  }
+}
+
+async function resolveLocalFileForHybridAsset(params: {
+  filePath?: string;
+  fileUrl?: string;
+  fallbackPath: string;
+}): Promise<string> {
+  if (params.filePath) {
+    const exists = await fs
+      .access(params.filePath)
+      .then(() => true)
+      .catch(() => false);
+    if (exists) return params.filePath;
+  }
+  if (params.fileUrl && (params.fileUrl.startsWith('http://') || params.fileUrl.startsWith('https://'))) {
+    const res = await fetch(params.fileUrl, { signal: AbortSignal.timeout(45_000) });
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer());
+      await fs.writeFile(params.fallbackPath, buf);
+      return params.fallbackPath;
+    }
+  }
+  throw new AppError('Could not load uploaded studio media asset for background render', 400, 'VALIDATION_ERROR');
+}
+
+/**
+ * Executes a background-queued `Reel` or `Long_Video` created from Creative Studio v2.
+ * Supports recorded audio OR AI TTS + 2D Animation, AI Images, or Hybrid Custom/B-Roll clips.
+ */
+export async function executeQueuedVideoStudioJob(params: {
+  job: IPostLog;
+  workspace: IWorkspaceConfig | null;
+  brainContent: string;
+  voiceOverride?: TtsOverrideConfig;
+}): Promise<{
+  caption: string;
+  mediaPath: string;
+  mediaUrl: string;
+  usedImageModel: string;
+  usedTtsProvider: string;
+  usedTtsVoice: string;
+  generationCostUsd: number;
+  costIsEstimated: boolean;
+}> {
+  const payload = params.job.studioPayload as unknown as QueuedStudioVideoPayload;
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-studio-bg-'));
+  const cleanUpLocalPaths: string[] = [];
+
+  try {
+    const postType: PostType = params.job.postType;
+    const isLong = postType === 'Long_Video';
+    const aspectRatio = isLong ? '16:9' : '9:16';
+
+    // 1. Resolve voiceover audio
+    let audioPath = '';
+    let usedTtsProvider = payload.voiceSource === 'recorded' ? 'recorded' : '';
+    let usedTtsVoice = payload.voiceSource === 'recorded' ? 'user-mic' : '';
+
+    if (payload.voiceSource === 'recorded') {
+      audioPath = await resolveLocalFileForHybridAsset({
+        filePath: payload.customAudioPath,
+        fileUrl: payload.customAudioUrl,
+        fallbackPath: path.join(tempDir, 'recorded-voice.mp3'),
+      });
+      if (payload.customAudioPath && payload.customAudioPath.includes('uploads')) {
+        cleanUpLocalPaths.push(payload.customAudioPath);
+      }
+    } else {
+      const script = payload.voiceoverScript?.trim() || params.job.generatedContent || params.job.topic;
+      audioPath = path.join(tempDir, 'tts-voice.mp3');
+      const ttsRes = await synthesizeSpeech(script, audioPath, params.voiceOverride);
+      usedTtsProvider = ttsRes.provider;
+      usedTtsVoice = ttsRes.voice || '';
+    }
+
+    const voiceDuration = await getAudioDurationSec(audioPath);
+
+    // 2. If Reel + pure 2D Animation + AI Voice (default Motion Graphics Reel Studio)
+    if (
+      !isLong &&
+      payload.visualMode === '2d_animation' &&
+      payload.voiceSource === 'ai'
+    ) {
+      const usedSceneIds = new Set<string>();
+      const rendered = await renderMotionGraphicsReelAsset({
+        voiceoverScript: payload.voiceoverScript || params.job.topic,
+        voiceOverride: params.voiceOverride,
+        backdropTheme: payload.backdropTheme,
+        scenes: payload.scenes.map((sc, idx) => {
+          const matched = matchFinanceSceneForText(sc.narration || sc.headline || '', idx, usedSceneIds);
+          return {
+            headline: sc.headline || `Point ${idx + 1}`,
+            subtext: sc.visualPrompt,
+            narration: sc.narration || sc.headline || '',
+            durationSec: sc.durationSec || Math.max(4, voiceDuration / Math.max(1, payload.scenes.length)),
+            presetCharacterId: sc.presetCharacterId || 'guide-explaining',
+            sceneVisualId: sc.sceneVisualId || matched.sceneVisualId,
+            visualEffect: matched.visualEffect,
+          };
+        }),
+      });
+      return {
+        caption: params.job.generatedContent || params.job.topic,
+        mediaPath: rendered.mediaPath,
+        mediaUrl: rendered.mediaUrl,
+        usedImageModel: '',
+        usedTtsProvider,
+        usedTtsVoice,
+        generationCostUsd: usedTtsProvider === 'edge-tts' ? 0 : 0.005,
+        costIsEstimated: true,
+      };
+    }
+
+    // 3. Build Hybrid / AI Images / Recorded-Audio Timeline Clips
+    const clipSpecs: HybridSceneClipSpec[] = [];
+    let totalImgCostUsd = 0;
+    let usedImgModel = '';
+    const usedIds = new Set<string>();
+
+    for (let idx = 0; idx < payload.scenes.length; idx += 1) {
+      const sc = payload.scenes[idx];
+      const dur = Math.max(2, Number(sc.durationSec) || voiceDuration / Math.max(1, payload.scenes.length));
+      const kind =
+        sc.mediaKind ||
+        (payload.visualMode === '2d_animation' ? '2d' : 'ai_image');
+
+      if (kind === 'custom_clip' && (sc.customClipPath || sc.customClipUrl)) {
+        const resolved = await resolveLocalFileForHybridAsset({
+          filePath: sc.customClipPath,
+          fileUrl: sc.customClipUrl,
+          fallbackPath: path.join(tempDir, `broll-${idx}.mp4`),
+        });
+        if (sc.customClipPath?.includes('temp')) cleanUpLocalPaths.push(sc.customClipPath);
+        clipSpecs.push({ kind: 'video', filePath: resolved, durationSec: dur });
+      } else if (kind === 'custom_image' && (sc.customImagePath || sc.customImageUrl)) {
+        const resolved = await resolveLocalFileForHybridAsset({
+          filePath: sc.customImagePath,
+          fileUrl: sc.customImageUrl,
+          fallbackPath: path.join(tempDir, `cimg-${idx}.png`),
+        });
+        if (sc.customImagePath?.includes('temp')) cleanUpLocalPaths.push(sc.customImagePath);
+        clipSpecs.push({ kind: 'image', filePath: resolved, durationSec: dur });
+      } else if (kind === '2d') {
+        const matched = matchFinanceSceneForText(
+          sc.narration || sc.visualPrompt || params.job.topic,
+          idx,
+          usedIds,
+        );
+        const sceneId = sc.sceneVisualId || matched.sceneVisualId;
+        const assetPath = resolveFinanceSceneAssetPath(sceneId) || resolveFinanceSceneAssetPath('fin-01');
+        if (assetPath) {
+          clipSpecs.push({ kind: 'image', filePath: assetPath, durationSec: dur });
+        } else {
+          const outImg = path.join(tempDir, `fallback-2d-${idx}.png`);
+          const gen = await generateImage({
+            prompt: sc.visualPrompt || params.job.topic,
+            aspectRatio,
+            outputFilePath: outImg,
+          });
+          totalImgCostUsd += gen.costUsd ?? 0;
+          usedImgModel = usedImgModel || gen.model || '';
+          clipSpecs.push({ kind: 'image', filePath: outImg, durationSec: dur });
+        }
+      } else {
+        const outImg = path.join(tempDir, `ai-scene-${idx}.png`);
+        const gen = await generateImage({
+          prompt: sc.visualPrompt || `${params.job.topic} scene ${idx + 1}`,
+          aspectRatio,
+          outputFilePath: outImg,
+        });
+        totalImgCostUsd += gen.costUsd ?? 0;
+        usedImgModel = usedImgModel || gen.model || '';
+        clipSpecs.push({ kind: 'image', filePath: outImg, durationSec: dur });
+      }
+    }
+
+    const filename = `${isLong ? 'video' : 'reel'}-studio-${Date.now()}-${crypto.randomUUID().slice(0, 6)}.mp4`;
+    const subDir = isLong ? 'videos' : 'reels';
+    const outPath = path.resolve(process.cwd(), 'uploads', subDir, filename);
+
+    await renderHybridTimelineVideo({
+      scenes: clipSpecs,
+      aspectRatio,
+      resolution: payload.resolution || '720p',
+      audioPath,
+      outputPath: outPath,
+      tempDir,
+      scriptText: payload.voiceoverScript || '',
+      subtitleStyle: payload.subtitleStyle || 'pill',
+    });
+
+    const stored = await uploadMediaToObjectStorage({
+      filePath: outPath,
+      key: `${subDir}/${filename}`,
+      contentType: 'video/mp4',
+    });
+
+    if (isObjectStorageConfigured()) {
+      cleanUpLocalPaths.push(outPath);
+    }
+
+    const ttsCostEst = usedTtsProvider === 'edge-tts' || usedTtsProvider === 'recorded' ? 0 : 0.005;
+
+    await recordAiCostTelemetry({
+      tenantId: params.job.tenantId,
+      userId: params.job.userId,
+      workspaceId: params.job.workspaceId,
+      postLogId: params.job._id.toString(),
+      postType,
+      action: `studio_${postType.toLowerCase()}_background_render`,
+      topic: params.job.topic,
+      creditsCharged: payload.creditsCharged || 0,
+      items: [
+        ...(totalImgCostUsd > 0
+          ? [
+              {
+                component: 'image' as const,
+                provider: 'runware',
+                model: usedImgModel,
+                units: payload.scenes.filter((s) => s.mediaKind === 'ai_image').length || 1,
+                unitLabel: 'images',
+                costUsd: totalImgCostUsd,
+                isEstimated: false,
+              },
+            ]
+          : []),
+        {
+          component: 'tts' as const,
+          provider: usedTtsProvider || 'edge-tts',
+          model: usedTtsVoice,
+          units: Math.max(1, Math.round(voiceDuration)),
+          unitLabel: 'sec',
+          costUsd: ttsCostEst,
+          isEstimated: true,
+        },
+      ],
+    }).catch(() => undefined);
+
+    return {
+      caption: params.job.generatedContent || params.job.topic,
+      mediaPath: stored.filePath,
+      mediaUrl: stored.url,
+      usedImageModel: usedImgModel,
+      usedTtsProvider,
+      usedTtsVoice,
+      generationCostUsd: totalImgCostUsd + ttsCostEst,
+      costIsEstimated: true,
+    };
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    for (const p of cleanUpLocalPaths) {
+      await fs.rm(p, { force: true }).catch(() => undefined);
+    }
+  }
+}

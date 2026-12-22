@@ -3023,3 +3023,345 @@ export async function renderImageWithHeadlineOverlay(params: {
     await fs.rm(assPath, { force: true }).catch(() => undefined);
   }
 }
+
+/**
+ * Cleans a user's recorded voice audio using FFmpeg highpass/afftdn noise reduction,
+ * dead-air silence compression, and EBU R128 loudnorm, saving a clean MP3 file.
+ */
+export async function cleanRecordedVoiceAudio(params: {
+  inputPath: string;
+  outputPath: string;
+}): Promise<{ outputPath: string; durationSec: number }> {
+  await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
+  const primaryFilter =
+    'highpass=f=80,lowpass=f=12000,afftdn=nf=-22,silenceremove=stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB,loudnorm=I=-16:TP=-1.5:LRA=11';
+  const fallbackFilter =
+    'highpass=f=80,lowpass=f=12000,silenceremove=stop_periods=-1:stop_duration=0.45:stop_threshold=-38dB,loudnorm';
+
+  try {
+    await runFfmpeg([
+      '-y',
+      '-i',
+      params.inputPath,
+      '-af',
+      primaryFilter,
+      '-vn',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      params.outputPath,
+    ]);
+  } catch {
+    await runFfmpeg([
+      '-y',
+      '-i',
+      params.inputPath,
+      '-af',
+      fallbackFilter,
+      '-vn',
+      '-c:a',
+      'libmp3lame',
+      '-b:a',
+      '128k',
+      params.outputPath,
+    ]);
+  }
+
+  const durationSec = await getAudioDurationSec(params.outputPath);
+  return { outputPath: params.outputPath, durationSec };
+}
+
+export async function probeVideoClipDurationSec(videoPath: string): Promise<number> {
+  const ffprobe = resolveFfprobeBinary();
+  const { stdout } = await execFileAsync(ffprobe, [
+    '-v',
+    'error',
+    '-show_entries',
+    'format=duration',
+    '-of',
+    'default=noprint_wrappers=1:nokey=1',
+    videoPath,
+  ]);
+  const parsed = Number.parseFloat(stdout.trim());
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export interface HybridSceneClipSpec {
+  kind: 'image' | 'video';
+  filePath: string;
+  durationSec: number;
+}
+
+const XFADE_TRANSITIONS = ['fade', 'smoothleft', 'wipeleft', 'dissolve', 'fadeblack'] as const;
+
+/**
+ * Renders either vertical (9:16) Reel or horizontal (16:9) Long_Video from a mixed timeline
+ * of AI/custom images and user B-roll video clips, applying Ken Burns motion, normalized scaling,
+ * smooth `xfade` transitions, synced subtitles, and voice muxing.
+ */
+export async function renderHybridTimelineVideo(params: {
+  scenes: HybridSceneClipSpec[];
+  aspectRatio: '9:16' | '16:9';
+  resolution?: LongVideoResolution;
+  audioPath: string;
+  outputPath: string;
+  tempDir: string;
+  scriptText?: string;
+  subtitleStyle?: LongVideoSubtitleStyle;
+  subtitleSegments?: ReelSubtitleSegment[];
+}): Promise<string> {
+  if (params.scenes.length === 0) {
+    throw new Error('At least one visual scene is required to render video');
+  }
+
+  const fps = 24;
+  const dims =
+    params.aspectRatio === '9:16'
+      ? { width: 1080, height: 1920 }
+      : params.resolution === '1080p'
+        ? { width: 1920, height: 1080 }
+        : { width: 1280, height: 720 };
+
+  const audioDuration = await getAudioDurationSec(params.audioPath);
+  const totalPlanned = params.scenes.reduce((sum, s) => sum + Math.max(1.2, s.durationSec), 0) || audioDuration;
+  const scaleFactor = totalPlanned > 0 ? audioDuration / totalPlanned : 1;
+
+  const useXfade = params.scenes.length >= 2 && params.scenes.length <= 12;
+  const xfadeDur = useXfade ? 0.35 : 0;
+
+  let cursor = 0;
+  const schedule = params.scenes.map((sc, idx) => {
+    const targetDur = Math.max(1.5, Math.max(1.2, sc.durationSec) * scaleFactor);
+    const startSec = cursor;
+    cursor += targetDur;
+    const endSec = idx === params.scenes.length - 1 ? audioDuration : cursor;
+    const encodeDur =
+      useXfade && idx < params.scenes.length - 1 ? targetDur + xfadeDur : Math.max(1.5, endSec - startSec);
+    return {
+      ...sc,
+      encodeDur,
+      displayDur: Math.max(1.5, endSec - startSec),
+      startSec,
+      endSec,
+    };
+  });
+
+  const clipPaths: string[] = [];
+  for (let idx = 0; idx < schedule.length; idx += 1) {
+    const sc = schedule[idx];
+    const clipPath = path.join(params.tempDir, `hybrid-clip-${idx}.mp4`);
+    if (sc.kind === 'video') {
+      await runFfmpeg([
+        '-y',
+        '-stream_loop',
+        '-1',
+        '-i',
+        sc.filePath,
+        '-t',
+        sc.encodeDur.toFixed(3),
+        '-vf',
+        `scale=${dims.width}:${dims.height}:force_original_aspect_ratio=increase,crop=${dims.width}:${dims.height},setsar=1,fps=${fps},format=yuv420p`,
+        '-r',
+        String(fps),
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '21',
+        '-an',
+        clipPath,
+      ]);
+    } else {
+      const frames = Math.max(fps, Math.round(sc.encodeDur * fps));
+      const zoomExpr =
+        idx % 2 === 0
+          ? `min(zoom+0.0012,1.16)`
+          : `if(lte(zoom,1.0),1.16,max(1.001,zoom-0.0012))`;
+      const vf = `scale=${dims.width * 2}:${dims.height * 2}:force_original_aspect_ratio=increase,crop=${dims.width * 2}:${dims.height * 2},zoompan=z='${zoomExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${dims.width}x${dims.height}:fps=${fps},format=yuv420p`;
+      await runFfmpeg([
+        '-y',
+        '-i',
+        sc.filePath,
+        '-vf',
+        vf,
+        '-t',
+        sc.encodeDur.toFixed(3),
+        '-r',
+        String(fps),
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '21',
+        '-an',
+        clipPath,
+      ]);
+    }
+    clipPaths.push(clipPath);
+  }
+
+  const fonts = await getActiveOverlayFonts();
+  const subtitleStyle = params.subtitleStyle || 'pill';
+  const hasSubsSource =
+    subtitleStyle !== 'none' &&
+    Boolean(params.scriptText?.trim() || (params.subtitleSegments && params.subtitleSegments.length > 0));
+
+  let assPath = '';
+  if (hasSubsSource) {
+    const assText =
+      params.aspectRatio === '9:16'
+        ? buildReelAssContent({
+            scriptText: params.scriptText || '',
+            durationSec: audioDuration,
+            bengaliFont: fonts.bengaliFont,
+            latinFont: fonts.englishFont,
+            subtitleOptions: {
+              style: subtitleStyle === 'yellow' ? 'yellow' : subtitleStyle === 'outline' ? 'outline' : 'pill',
+              segments: params.subtitleSegments,
+            },
+          })
+        : buildLongVideoAssContent({
+            scriptText: params.scriptText || '',
+            durationSec: audioDuration,
+            bengaliFont: fonts.bengaliFont,
+            latinFont: fonts.englishFont,
+            subtitleStyle,
+            resolution: params.resolution || '720p',
+            segments: params.subtitleSegments,
+          });
+    assPath = path.join(params.tempDir, 'hybrid-subs.ass');
+    await fs.writeFile(assPath, assText, 'utf8');
+  }
+
+  await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
+  const durStr = audioDuration.toFixed(3);
+
+  try {
+    if (useXfade && clipPaths.length >= 2) {
+      const inputArgs: string[] = [];
+      for (const cp of clipPaths) {
+        inputArgs.push('-i', cp);
+      }
+      inputArgs.push('-i', params.audioPath);
+      const audioIdx = clipPaths.length;
+
+      const filterSteps: string[] = [];
+      let prevLabel = '[0:v]';
+      let offsetCursor = 0;
+      for (let i = 1; i < clipPaths.length; i += 1) {
+        offsetCursor += schedule[i - 1].displayDur;
+        const offset = Math.max(0.2, offsetCursor);
+        const trans = XFADE_TRANSITIONS[(i - 1) % XFADE_TRANSITIONS.length];
+        const outLabel = i === clipPaths.length - 1 && !assPath ? '[vout]' : `[vx${i}]`;
+        filterSteps.push(
+          `${prevLabel}[${i}:v]xfade=transition=${trans}:duration=${xfadeDur.toFixed(2)}:offset=${offset.toFixed(3)}${outLabel}`,
+        );
+        prevLabel = outLabel;
+      }
+
+      if (assPath) {
+        filterSteps.push(`${prevLabel}${buildAssFilterExpr(assPath)}[vout]`);
+      }
+
+      await runFfmpeg([
+        '-y',
+        ...inputArgs,
+        '-filter_complex',
+        filterSteps.join(';'),
+        '-map',
+        '[vout]',
+        '-map',
+        `${audioIdx}:a`,
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '21',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        '-t',
+        durStr,
+        '-shortest',
+        params.outputPath,
+      ]);
+      return params.outputPath;
+    }
+
+    // Single clip or >12 clips: concat + optional subtitle burn + audio mux
+    const concatPath = path.join(params.tempDir, 'hybrid-concat.txt');
+    const lines = clipPaths.map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`);
+    await fs.writeFile(concatPath, lines.join('\n'), 'utf8');
+
+    if (assPath) {
+      await runFfmpeg([
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatPath,
+        '-i',
+        params.audioPath,
+        '-vf',
+        buildAssFilterExpr(assPath),
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '21',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        '-t',
+        durStr,
+        '-shortest',
+        params.outputPath,
+      ]);
+    } else {
+      await runFfmpeg([
+        '-y',
+        '-f',
+        'concat',
+        '-safe',
+        '0',
+        '-i',
+        concatPath,
+        '-i',
+        params.audioPath,
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        '-t',
+        durStr,
+        '-shortest',
+        params.outputPath,
+      ]);
+    }
+
+    return params.outputPath;
+  } finally {
+    if (assPath) {
+      await fs.rm(assPath, { force: true }).catch(() => undefined);
+    }
+  }
+}

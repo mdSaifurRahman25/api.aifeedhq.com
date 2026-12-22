@@ -9,6 +9,11 @@ import {
   studioGenerateTextHandler,
   studioRegenerateCarouselSlideHandler,
   studioUploadBatchHandler,
+  studioVideoEstimateHandler,
+  studioVideoPlanScriptHandler,
+  studioVideoQueueHandler,
+  studioVideoUploadEphemeralHandler,
+  studioVideoVoiceRecordHandler,
 } from './studio.controller.js';
 
 export const studioRouter = Router();
@@ -45,4 +50,33 @@ studioRouter.post(
   '/media/upload-batch',
   rateLimitByTenant({ keyPrefix: 'studio-upload-batch', limit: 20, windowSeconds: 60 }),
   studioUploadBatchHandler,
+);
+
+studioRouter.post(
+  '/video/voice-record',
+  rateLimitByTenant({ keyPrefix: 'studio-voice-rec', limit: 15, windowSeconds: 60 }),
+  studioVideoVoiceRecordHandler,
+);
+
+studioRouter.post(
+  '/video/plan-script',
+  rateLimitByTenant({ keyPrefix: 'studio-video-plan', limit: 25, windowSeconds: 60 }),
+  studioVideoPlanScriptHandler,
+);
+
+studioRouter.post(
+  '/video/estimate',
+  studioVideoEstimateHandler,
+);
+
+studioRouter.post(
+  '/video/upload-ephemeral',
+  rateLimitByTenant({ keyPrefix: 'studio-video-eph', limit: 35, windowSeconds: 60 }),
+  studioVideoUploadEphemeralHandler,
+);
+
+studioRouter.post(
+  '/video/queue',
+  rateLimitByTenant({ keyPrefix: 'studio-video-queue', limit: 20, windowSeconds: 60 }),
+  studioVideoQueueHandler,
 );

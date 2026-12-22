@@ -80,7 +80,14 @@ export function createApp(): Express {
     '/api/v1/vault/assets',
     express.json({ limit: '24mb' }),
   );
-  app.use('/api/v1/studio', express.json({ limit: '24mb' }));
+  app.post(
+    '/api/v1/studio/video/upload-ephemeral',
+    express.raw({
+      type: ['video/*', 'image/*', 'audio/*', 'application/octet-stream'],
+      limit: '35mb',
+    }),
+  );
+  app.use('/api/v1/studio', express.json({ limit: '28mb' }));
   app.use(
     express.json({
       verify: (req, _res, buf) => {
