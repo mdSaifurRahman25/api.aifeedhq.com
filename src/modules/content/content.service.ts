@@ -229,6 +229,11 @@ export interface ImageDraftAssetOutput {
   imagePrompt: string;
   aspectRatio: ImageAspectRatio;
   imageDataUrl: string;
+  usedImageProvider?: string;
+  usedImageModel?: string;
+  imageCostUsd?: number;
+  imageCostIsEstimated?: boolean;
+  usedTextModel?: string;
 }
 
 /**
@@ -250,7 +255,11 @@ export async function generateImageDraftAsset(params: {
   existingHeadline?: string;
 }): Promise<ImageDraftAssetOutput> {
   const aspectRatio: ImageAspectRatio =
-    params.aspectRatio === '1:1' || params.aspectRatio === '9:16' || params.aspectRatio === '16:9'
+    params.aspectRatio === '1:1' ||
+    params.aspectRatio === '4:5' ||
+    params.aspectRatio === '2:3' ||
+    params.aspectRatio === '9:16' ||
+    params.aspectRatio === '16:9'
       ? params.aspectRatio
       : params.postType === 'Story'
         ? '9:16'
@@ -276,7 +285,7 @@ export async function generateImageDraftAsset(params: {
   const rawPath = path.join(tempDir, 'draft.png');
 
   try {
-    await generateImage({
+    const genImg = await generateImage({
       prompt,
       aspectRatio,
       outputFilePath: rawPath,
@@ -301,6 +310,11 @@ export async function generateImageDraftAsset(params: {
       imagePrompt: prompt,
       aspectRatio,
       imageDataUrl,
+      usedImageProvider: genImg.provider,
+      usedImageModel: genImg.model || '',
+      imageCostUsd: genImg.costUsd ?? 0,
+      imageCostIsEstimated: genImg.costIsEstimated !== false,
+      usedTextModel: plan.model || '',
     };
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);

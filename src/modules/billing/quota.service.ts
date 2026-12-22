@@ -1,3 +1,4 @@
+import { consumeRateLimit } from '../../config/redis.js';
 import { AppError } from '../../core/errors.js';
 import { findPlatformUserById } from '../../core/userLookup.js';
 import { SocialPlatform } from '../../channels/types.js';
@@ -20,6 +21,8 @@ export interface DefaultPlanSeed {
   description: string;
   priceBdt: number;
   priceUsd: number;
+  monthlyCredits: number;
+  vaultLimitMb: number;
   monthlyPostLimit: number;
   monthlyReplyLimit: number;
   maxWorkspaces: number;
@@ -30,10 +33,12 @@ export interface DefaultPlanSeed {
 export const DEFAULT_PLANS: DefaultPlanSeed[] = [
   {
     code: 'free',
-    name: 'Free Starter',
-    description: 'Try autonomous AI scheduling & replies on 1 workspace.',
+    name: 'Free',
+    description: '5 Free AI credits (via Telegram verification) & 10 posts/month on 1 workspace.',
     priceBdt: 0,
     priceUsd: 0,
+    monthlyCredits: 5,
+    vaultLimitMb: 0,
     monthlyPostLimit: 10,
     monthlyReplyLimit: 30,
     maxWorkspaces: 1,
@@ -43,9 +48,11 @@ export const DEFAULT_PLANS: DefaultPlanSeed[] = [
   {
     code: 'starter',
     name: 'Starter',
-    description: 'Consistent daily publishing for growing brands.',
-    priceBdt: 1490,
-    priceUsd: 15,
+    description: '50 monthly AI credits, 15 MB Brand Vault & consistent multi-channel publishing.',
+    priceBdt: 2249,
+    priceUsd: 17.99,
+    monthlyCredits: 50,
+    vaultLimitMb: 15,
     monthlyPostLimit: 60,
     monthlyReplyLimit: 300,
     maxWorkspaces: 3,
@@ -54,10 +61,12 @@ export const DEFAULT_PLANS: DefaultPlanSeed[] = [
   },
   {
     code: 'growth',
-    name: 'Growth',
-    description: 'Multi-channel automation with higher AI & video quotas.',
-    priceBdt: 3990,
-    priceUsd: 39,
+    name: 'Creator / Growth',
+    description: '150 monthly AI credits, 50 MB Brand Vault & multi-channel automation.',
+    priceBdt: 6249,
+    priceUsd: 49.99,
+    monthlyCredits: 150,
+    vaultLimitMb: 50,
     monthlyPostLimit: 250,
     monthlyReplyLimit: 1500,
     maxWorkspaces: 10,
@@ -65,11 +74,34 @@ export const DEFAULT_PLANS: DefaultPlanSeed[] = [
     allowedPlatforms: ['facebook', 'instagram', 'linkedin', 'x'],
   },
   {
+    code: 'professional',
+    name: 'Professional',
+    description: '400 monthly AI credits, 75 MB Brand Vault & all 6 social channels.',
+    priceBdt: 14999,
+    priceUsd: 119.99,
+    monthlyCredits: 400,
+    vaultLimitMb: 75,
+    monthlyPostLimit: 500,
+    monthlyReplyLimit: 4000,
+    maxWorkspaces: 20,
+    maxChannels: 40,
+    allowedPlatforms: [
+      'facebook',
+      'instagram',
+      'linkedin',
+      'pinterest',
+      'x',
+      'tiktok',
+    ],
+  },
+  {
     code: 'agency',
     name: 'Agency',
-    description: 'High-volume multi-brand automation across all 6 channels.',
-    priceBdt: 9990,
-    priceUsd: 99,
+    description: '1,500 monthly AI credits, 100 MB Brand Vault & high-volume agency scale.',
+    priceBdt: 49875,
+    priceUsd: 399,
+    monthlyCredits: 1500,
+    vaultLimitMb: 100,
     monthlyPostLimit: 1000,
     monthlyReplyLimit: 10000,
     maxWorkspaces: 50,
@@ -88,7 +120,7 @@ export const DEFAULT_PLANS: DefaultPlanSeed[] = [
 let plansSeeded = false;
 
 /**
- * Ensures the 4 canonical SaaS plans exist in MongoDB (idempotent).
+ * Ensures the 5 canonical SaaS plans exist and stay synced in MongoDB (idempotent).
  */
 export async function ensureDefaultPlans(): Promise<void> {
   if (plansSeeded) {
@@ -99,14 +131,10 @@ export async function ensureDefaultPlans(): Promise<void> {
   for (const seed of DEFAULT_PLANS) {
     await Plan.findOneAndUpdate(
       { code: seed.code },
-      { $setOnInsert: { ...seed, isActive: true } },
+      { $set: { ...seed, isActive: true } },
       { upsert: true, returnDocument: 'after' },
     );
   }
-  await Plan.updateOne(
-    { code: 'free', allowedPlatforms: { $nin: ['instagram'] } },
-    { $addToSet: { allowedPlatforms: 'instagram' } },
-  );
   plansSeeded = true;
 }
 
@@ -181,7 +209,9 @@ export async function ensureTenantBillingState(tenantId: string): Promise<{
     nowMs > subscription.currentPeriodEnd.getTime() + GRACE_PERIOD_MS &&
     (subscription.status === 'past_due' ||
       subscription.status === 'cancelled' ||
-      ((subscription.provider === 'eps' || subscription.provider === 'promo') &&
+      ((subscription.provider === 'eps' ||
+        subscription.provider === 'kelviq' ||
+        subscription.provider === 'promo') &&
         subscription.status === 'active'))
   ) {
     subscription.planCode = 'free';
@@ -225,6 +255,8 @@ export async function ensureTenantBillingState(tenantId: string): Promise<{
       ...plan.toObject(),
       name: 'Super Admin (Unlimited)',
       description: 'Unlimited platform access reserved strictly for SUPER_ADMIN accounts.',
+      monthlyCredits: SUPER_ADMIN_UNLIMITED_LIMIT,
+      vaultLimitMb: 10240,
       monthlyPostLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
       monthlyReplyLimit: SUPER_ADMIN_UNLIMITED_LIMIT,
       maxWorkspaces: SUPER_ADMIN_UNLIMITED_LIMIT,
@@ -293,6 +325,42 @@ export async function reservePostQuota(tenantId: string): Promise<IUsageLedger> 
   }
 
   return updated;
+}
+
+export const FREE_DAILY_TEXT_DRAFT_LIMIT = 3;
+
+/**
+ * Prevents bots/free accounts from spamming unlimited free AI Text drafts (`0 credits`).
+ * Free accounts get `FREE_DAILY_TEXT_DRAFT_LIMIT` (3/day) + `monthlyPostLimit` (10/month).
+ */
+export async function reserveFreeTextDraftQuota(tenantId: string): Promise<void> {
+  if (!tenantId || (await isSuperAdminTenant(tenantId))) return;
+  const { plan, ledger } = await ensureTenantBillingState(tenantId);
+  if (plan.code !== 'free') return;
+
+  if (ledger.postsUsed >= ledger.postLimit) {
+    throw new AppError(
+      `Free monthly post limit (${ledger.postsUsed}/${ledger.postLimit}) reached. Upgrade to continue.`,
+      402,
+      'QUOTA_EXCEEDED',
+      { limit: ledger.postLimit, used: ledger.postsUsed, resource: 'posts' },
+    );
+  }
+
+  const dayKey = new Date().toISOString().slice(0, 10);
+  const rl = await consumeRateLimit(
+    `free-text-draft:${tenantId}:${dayKey}`,
+    FREE_DAILY_TEXT_DRAFT_LIMIT,
+    86_400,
+  );
+  if (!rl.allowed) {
+    throw new AppError(
+      `Free plan daily AI text draft limit (${FREE_DAILY_TEXT_DRAFT_LIMIT}/day) reached. Upgrade for unlimited AI text drafts.`,
+      429,
+      'QUOTA_EXCEEDED',
+      { limit: FREE_DAILY_TEXT_DRAFT_LIMIT, resource: 'free_text_drafts' },
+    );
+  }
 }
 
 /**

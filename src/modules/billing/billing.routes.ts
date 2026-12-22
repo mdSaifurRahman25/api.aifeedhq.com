@@ -9,9 +9,13 @@ import {
   epsCallbackHandler,
   epsIpnHandler,
   getBillingSummaryHandler,
+  getCreditsOverviewHandler,
+  kelviqWebhookHandler,
   listPlansHandler,
   stripeWebhookHandler,
+  validateCouponHandler,
   verifyEpsPaymentHandler,
+  verifyKelviqPaymentHandler,
 } from './billing.controller.js';
 
 export const billingRouter = Router();
@@ -21,6 +25,7 @@ billingRouter.get('/plans', listPlansHandler);
 billingRouter.get('/eps/callback', epsCallbackHandler);
 billingRouter.post('/eps/callback', epsCallbackHandler);
 billingRouter.post('/eps/ipn', epsIpnHandler);
+billingRouter.post('/kelviq/webhook', kelviqWebhookHandler);
 billingRouter.post('/stripe/webhook', stripeWebhookHandler);
 
 // Authenticated tenant billing routes
@@ -29,6 +34,18 @@ billingRouter.get(
   requireAuth,
   requireTenantContext,
   getBillingSummaryHandler,
+);
+billingRouter.get(
+  '/credits',
+  requireAuth,
+  requireTenantContext,
+  getCreditsOverviewHandler,
+);
+billingRouter.post(
+  '/coupons/validate',
+  requireAuth,
+  requireTenantContext,
+  validateCouponHandler,
 );
 billingRouter.post(
   '/checkout',
@@ -51,4 +68,11 @@ billingRouter.post(
   requireTenantContext,
   requireTenantRole(['TENANT_ADMIN']),
   verifyEpsPaymentHandler,
+);
+billingRouter.post(
+  '/kelviq/verify',
+  requireAuth,
+  requireTenantContext,
+  requireTenantRole(['TENANT_ADMIN']),
+  verifyKelviqPaymentHandler,
 );

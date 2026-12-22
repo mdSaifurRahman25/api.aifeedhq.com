@@ -2,21 +2,31 @@ import { Router } from 'express';
 import { requirePlatformRole } from '../../middleware/rbac.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import {
+  adminGrantAiCreditsHandler,
+  createCouponAdminHandler,
   getAdminCostSummaryHandler,
   getAiSettingsHandler,
   getStorageSummaryHandler,
+  getTelegramWebhookAdminHandler,
   getTenantDiagnosticsHandler,
   grantTenantCreditsHandler,
   listAdminTenantsHandler,
+  listAffiliatesAdminHandler,
   listAuditLogsHandler,
+  listCouponsAdminHandler,
   listPlatformUsersHandler,
   listRecentCreditGrantsHandler,
   listZeoToolVoicesHandler,
   overrideTenantQuotaHandler,
+  processWithdrawalAdminHandler,
   retryPostJobHandler,
   runStorageCleanNowHandler,
+  setTelegramWebhookAdminHandler,
   testTtsVoiceHandler,
+  updateAffiliateAdminHandler,
   updateAiSettingsHandler,
+  updateCommissionAdminHandler,
+  updateCouponAdminHandler,
   updatePlatformUserRoleHandler,
   updateTenantStatusHandler,
 } from './admin.controller.js';
@@ -94,4 +104,54 @@ adminRouter.post(
   '/storage/clean-now',
   requirePlatformRole(['SUPER_ADMIN']),
   runStorageCleanNowHandler,
+);
+adminRouter.post(
+  '/tenants/:tenantId/ai-credits/grant',
+  requirePlatformRole(['SUPER_ADMIN']),
+  adminGrantAiCreditsHandler,
+);
+adminRouter.get(
+  '/coupons',
+  requirePlatformRole(['SUPER_ADMIN']),
+  listCouponsAdminHandler,
+);
+adminRouter.post(
+  '/coupons',
+  requirePlatformRole(['SUPER_ADMIN']),
+  createCouponAdminHandler,
+);
+adminRouter.patch(
+  '/coupons/:couponId',
+  requirePlatformRole(['SUPER_ADMIN']),
+  updateCouponAdminHandler,
+);
+adminRouter.get(
+  '/affiliates',
+  requirePlatformRole(['SUPER_ADMIN']),
+  listAffiliatesAdminHandler,
+);
+adminRouter.patch(
+  '/affiliates/:affiliateId',
+  requirePlatformRole(['SUPER_ADMIN']),
+  updateAffiliateAdminHandler,
+);
+adminRouter.patch(
+  '/commissions/:commissionId',
+  requirePlatformRole(['SUPER_ADMIN']),
+  updateCommissionAdminHandler,
+);
+adminRouter.post(
+  '/withdrawals/:withdrawalId/process',
+  requirePlatformRole(['SUPER_ADMIN']),
+  processWithdrawalAdminHandler,
+);
+adminRouter.get(
+  '/telegram/webhook',
+  requirePlatformRole(['SUPER_ADMIN']),
+  getTelegramWebhookAdminHandler,
+);
+adminRouter.post(
+  '/telegram/webhook',
+  requirePlatformRole(['SUPER_ADMIN']),
+  setTelegramWebhookAdminHandler,
 );

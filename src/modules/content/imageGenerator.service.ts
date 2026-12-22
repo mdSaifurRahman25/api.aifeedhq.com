@@ -7,12 +7,18 @@ import {
 } from '../../core/storage.js';
 import {
   estimateCostForImageModel,
+  getActiveOpenRouterImageFallbackConfig,
   getActiveRunwareModels,
 } from '../admin/platformSettings.service.js';
+import {
+  OpenRouterImageError,
+  parseSourceImagesForOpenRouter,
+  requestOpenRouterImage,
+} from './openrouterImage.service.js';
 import { AiConfigError } from './textGenerator.service.js';
 
-export type ImageProvider = 'runware' | 'gemini';
-export type ImageAspectRatio = '1:1' | '9:16' | '16:9';
+export type ImageProvider = 'runware' | 'openrouter' | 'gemini';
+export type ImageAspectRatio = '1:1' | '4:5' | '2:3' | '9:16' | '16:9';
 export type ImageOutputFormat = 'PNG' | 'JPG' | 'WEBP';
 
 export interface PromptSanitizeOptions {
@@ -74,6 +80,7 @@ export function getRunwareModelChain(): string[] {
 
 export function getAvailableImageProvider(): ImageProvider | null {
   if (process.env.RUNWARE_API_KEY?.trim()) return 'runware';
+  if (process.env.OPENROUTER_API_KEY?.trim()) return 'openrouter';
   if (process.env.GEMINI_API_KEY?.trim()) return 'gemini';
   return null;
 }
@@ -99,20 +106,28 @@ function dimensionsForAspect(
   if (lower.startsWith('meta:muse')) {
     if (aspectRatio === '9:16') return { width: 1152, height: 2048 };
     if (aspectRatio === '16:9') return { width: 2048, height: 1152 };
+    if (aspectRatio === '4:5') return { width: 1408, height: 1792 };
+    if (aspectRatio === '2:3') return { width: 1280, height: 1920 };
     return { width: 1600, height: 1600 };
   }
   if (lower.startsWith('openai:')) {
-    if (aspectRatio === '9:16') return { width: 1024, height: 1536 };
+    if (aspectRatio === '9:16' || aspectRatio === '2:3' || aspectRatio === '4:5') {
+      return { width: 1024, height: 1536 };
+    }
     if (aspectRatio === '16:9') return { width: 1536, height: 1024 };
     return { width: 1024, height: 1024 };
   }
   if (lower.startsWith('google:4@3')) {
     if (aspectRatio === '9:16') return { width: 768, height: 1376 };
     if (aspectRatio === '16:9') return { width: 1376, height: 768 };
+    if (aspectRatio === '4:5') return { width: 896, height: 1152 };
+    if (aspectRatio === '2:3') return { width: 832, height: 1248 };
     return { width: 1024, height: 1024 };
   }
   if (aspectRatio === '9:16') return { width: 768, height: 1344 };
   if (aspectRatio === '16:9') return { width: 1344, height: 768 };
+  if (aspectRatio === '4:5') return { width: 896, height: 1152 };
+  if (aspectRatio === '2:3') return { width: 832, height: 1248 };
   return { width: 1024, height: 1024 };
 }
 
@@ -331,6 +346,65 @@ async function generateWithRunware(
   throw new Error(`All Runware models failed (${failures.join(' | ')})`);
 }
 
+async function generateWithOpenRouterFallback(
+  prompt: string,
+  aspectRatio: ImageAspectRatio,
+  options?: { allowText?: boolean; referenceImages?: string[] },
+): Promise<{
+  buffer: Buffer;
+  model: string;
+  costUsd: number;
+  costIsEstimated: boolean;
+}> {
+  const apiKey = process.env.OPENROUTER_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('OPENROUTER_API_KEY is not configured');
+  }
+
+  const fallbackCfg = await getActiveOpenRouterImageFallbackConfig();
+  if (!fallbackCfg.enabled) {
+    throw new Error('OpenRouter image fallback is disabled by Super Admin');
+  }
+
+  const safePrompt = sanitizeImagePromptForDiffusion(prompt, {
+    isProprietary: true,
+    allowText: options?.allowText,
+  });
+  const sourceImages =
+    options?.referenceImages && options.referenceImages.length > 0
+      ? await parseSourceImagesForOpenRouter(options.referenceImages)
+      : undefined;
+
+  const failures: string[] = [];
+  for (const modelCfg of fallbackCfg.models) {
+    try {
+      const res = await requestOpenRouterImage({
+        model: modelCfg.id,
+        prompt: safePrompt,
+        aspectRatio,
+        quality: fallbackCfg.quality,
+        sourceImages: sourceImages && sourceImages.length > 0 ? sourceImages : undefined,
+      });
+      const hasExact = typeof res.costUsd === 'number' && Number.isFinite(res.costUsd);
+      return {
+        buffer: res.buffer,
+        model: `openrouter:${modelCfg.id}`,
+        costUsd: hasExact ? res.costUsd! : modelCfg.estimatedCostPerImageUsd ?? 0.04,
+        costIsEstimated: !hasExact,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      failures.push(`${modelCfg.id}: ${msg}`);
+      console.warn(`[image:openrouter] ${msg}`);
+      if (err instanceof OpenRouterImageError && err.skipRemainingModels) {
+        break;
+      }
+    }
+  }
+
+  throw new Error(`All OpenRouter fallback image models failed (${failures.join(' | ')})`);
+}
+
 async function generateWithGeminiImagen(
   prompt: string,
   aspectRatio: ImageAspectRatio,
@@ -340,6 +414,8 @@ async function generateWithGeminiImagen(
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model,
   )}:predict?key=${encodeURIComponent(apiKey)}`;
+  const geminiAspect =
+    aspectRatio === '4:5' || aspectRatio === '2:3' ? '3:4' : aspectRatio;
 
   const res = await fetch(url, {
     method: 'POST',
@@ -348,7 +424,7 @@ async function generateWithGeminiImagen(
       instances: [{ prompt }],
       parameters: {
         sampleCount: 1,
-        aspectRatio,
+        aspectRatio: geminiAspect,
       },
     }),
   });
@@ -374,8 +450,8 @@ export function buildPublicUploadUrl(filePath: string): string {
 }
 
 /**
- * Generates an image via Runware or Gemini Imagen and saves it to disk
- * (plus Cloudflare R2 / S3 object storage when configured).
+ * Generates an image via Runware primary -> OpenRouter Image fallback -> Gemini Imagen backup
+ * and saves it to disk (plus Cloudflare R2 / S3 object storage when configured).
  */
 export async function generateImage(params: {
   prompt: string;
@@ -385,52 +461,85 @@ export async function generateImage(params: {
   allowText?: boolean;
   referenceImages?: string[];
 }): Promise<GeneratedImageResult> {
-  const provider = getAvailableImageProvider();
-  if (!provider) {
+  const hasRunware = Boolean(process.env.RUNWARE_API_KEY?.trim());
+  const hasOpenRouter = Boolean(process.env.OPENROUTER_API_KEY?.trim());
+  const hasGemini = Boolean(process.env.GEMINI_API_KEY?.trim());
+
+  if (!hasRunware && !hasOpenRouter && !hasGemini) {
     throw new AiConfigError(
-      'No AI image API key is configured. Set RUNWARE_API_KEY or GEMINI_API_KEY in backend/.env.',
+      'No AI image API key is configured. Set RUNWARE_API_KEY, OPENROUTER_API_KEY, or GEMINI_API_KEY in backend/.env.',
       400,
     );
   }
 
   const aspectRatio = params.aspectRatio || '1:1';
   const requestedFormat: ImageOutputFormat = params.outputFormat || 'PNG';
-  let activeProvider: ImageProvider = provider;
-  let actualFormat: ImageOutputFormat = provider === 'runware' ? requestedFormat : 'PNG';
+  let activeProvider: ImageProvider = hasRunware
+    ? 'runware'
+    : hasOpenRouter
+      ? 'openrouter'
+      : 'gemini';
+  let actualFormat: ImageOutputFormat = hasRunware ? requestedFormat : 'PNG';
   let usedModel: string | undefined;
   let costUsd = 0;
   let costIsEstimated = true;
-  let imageBuffer: Buffer;
+  let imageBuffer: Buffer | undefined;
+  const errors: string[] = [];
 
-  if (provider === 'runware') {
+  if (hasRunware) {
     try {
       const res = await generateWithRunware(params.prompt, aspectRatio, requestedFormat, {
         allowText: params.allowText,
         referenceImages: params.referenceImages,
       });
+      activeProvider = 'runware';
+      actualFormat = requestedFormat;
       imageBuffer = res.buffer;
       usedModel = res.model;
       costUsd = res.costUsd;
       costIsEstimated = res.costIsEstimated;
     } catch (runwareErr) {
-      if (process.env.GEMINI_API_KEY?.trim()) {
-        console.warn('[image] Runware failed; falling back to Gemini Imagen');
-        activeProvider = 'gemini';
-        actualFormat = 'PNG';
-        usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
-        imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
-        costUsd = 0.03;
-        costIsEstimated = true;
-      } else {
-        throw runwareErr;
-      }
+      const msg = runwareErr instanceof Error ? runwareErr.message : String(runwareErr);
+      errors.push(`Runware: ${msg}`);
+      console.warn('[image] Runware failed; attempting OpenRouter fallback:', msg);
     }
-  } else {
-    actualFormat = 'PNG';
-    usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
-    imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
-    costUsd = 0.03;
-    costIsEstimated = true;
+  }
+
+  if (!imageBuffer && hasOpenRouter) {
+    try {
+      const res = await generateWithOpenRouterFallback(params.prompt, aspectRatio, {
+        allowText: params.allowText,
+        referenceImages: params.referenceImages,
+      });
+      activeProvider = 'openrouter';
+      actualFormat = 'PNG';
+      imageBuffer = res.buffer;
+      usedModel = res.model;
+      costUsd = res.costUsd;
+      costIsEstimated = res.costIsEstimated;
+    } catch (orErr) {
+      const msg = orErr instanceof Error ? orErr.message : String(orErr);
+      errors.push(`OpenRouter: ${msg}`);
+      console.warn('[image] OpenRouter image fallback failed:', msg);
+    }
+  }
+
+  if (!imageBuffer && hasGemini) {
+    try {
+      activeProvider = 'gemini';
+      actualFormat = 'PNG';
+      usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
+      imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
+      costUsd = 0.03;
+      costIsEstimated = true;
+    } catch (gemErr) {
+      const msg = gemErr instanceof Error ? gemErr.message : String(gemErr);
+      errors.push(`Gemini: ${msg}`);
+    }
+  }
+
+  if (!imageBuffer) {
+    throw new Error(errors.join(' | ') || 'All AI image generation providers failed');
   }
 
   const ext = actualFormat === 'JPG' ? 'jpg' : actualFormat === 'WEBP' ? 'webp' : 'png';

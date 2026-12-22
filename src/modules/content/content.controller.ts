@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { assertChannelSupportsPostType } from '../../channels/registry.js';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { releasePostQuota, reservePostQuota } from '../billing/quota.service.js';
+import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
 import { GoogleConfigError } from '../google/googleAuth.service.js';
 import { PostType } from '../posts/posts.model.js';
@@ -48,6 +49,8 @@ export async function generateContentHandler(req: Request, res: Response): Promi
     if (!topic) {
       throw new AppError('topic is required', 400, 'VALIDATION_ERROR');
     }
+
+    assertContentPolicyAllowed({ topic });
 
     let resolvedWorkspaceId = body.workspaceId;
     if (body.channelId) {

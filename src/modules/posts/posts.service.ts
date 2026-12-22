@@ -5,6 +5,9 @@ import {
   getSocialChannelAdapter,
 } from '../../channels/registry.js';
 import { AppError } from '../../core/errors.js';
+import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
+import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
+import { reserveFreeTextDraftQuota, reservePostQuota } from '../billing/quota.service.js';
 import {
   acquireDistributedLock,
   enqueueRedisJobId,
@@ -15,7 +18,6 @@ import {
   normalizeTimeZone,
   parseZonedDateTime,
 } from '../../core/timezone.js';
-import { reservePostQuota } from '../billing/quota.service.js';
 import { ISocialChannel, SocialChannel } from '../channels/channels.model.js';
 import {
   getDecryptedChannelToken,
@@ -303,6 +305,17 @@ export async function generateInAppPostPreview(params: {
     throw new AppError('Topic is required to generate a post draft', 400, 'VALIDATION_ERROR');
   }
 
+  assertContentPolicyAllowed({
+    topic: cleanTopic,
+    instructions: params.instructions,
+    caption: params.existingCaption,
+    title: params.existingHeadline,
+  });
+
+  if (params.postType === 'Text') {
+    await reserveFreeTextDraftQuota(params.tenantId);
+  }
+
   const workspace = await WorkspaceConfig.findOne({
     _id: params.workspaceId,
     tenantId: params.tenantId,
@@ -330,6 +343,34 @@ export async function generateInAppPostPreview(params: {
       existingCaption: params.existingCaption,
       existingHeadline: params.existingHeadline,
     });
+    await recordAiCostTelemetry({
+      tenantId: params.tenantId,
+      workspaceId: params.workspaceId,
+      postType: params.postType,
+      action: params.regenerateImageOnly ? 'image_regenerate_preview' : 'image_generate_preview',
+      topic: cleanTopic,
+      items: [
+        {
+          component: 'image',
+          provider: draft.usedImageProvider || 'runware',
+          model: draft.usedImageModel || '',
+          units: 1,
+          unitLabel: 'image',
+          costUsd: draft.imageCostUsd || 0,
+          isEstimated: draft.imageCostIsEstimated !== false,
+        },
+        {
+          component: 'llm',
+          provider: 'openrouter',
+          model: draft.usedTextModel || '',
+          units: 1,
+          unitLabel: 'plan',
+          costUsd: 0.0002,
+          isEstimated: true,
+        },
+      ],
+    }).catch(() => undefined);
+
     return {
       postType: draft.postType,
       topic: draft.topic,

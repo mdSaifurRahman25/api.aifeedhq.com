@@ -16,10 +16,24 @@ export interface ITextModelConfig {
 }
 
 export type TtsProviderSetting = 'edge-tts' | 'fish-audio' | 'elevenlabs' | 'zeotool';
+export type OpenRouterImageQualitySetting = 'auto' | 'low' | 'medium' | 'high';
+
+export interface ICreditPricingConfig {
+  imageGenerate: number;
+  carouselPerSlide: number;
+  reel2dBase: number;
+  reelPaidVoiceExtra: number;
+  longVideoBase: number;
+  longVideoPaidVoicePerMin: number;
+  signupBonusFreeCredits: number;
+}
 
 export interface IPlatformSettings extends Document {
   key: string;
   imageModels: IImageModelConfig[];
+  openRouterImageFallbackEnabled: boolean;
+  openRouterImageModels: IImageModelConfig[];
+  openRouterImageQuality: OpenRouterImageQualitySetting;
   textModels: ITextModelConfig[];
   bengaliOverlayFont: string;
   englishOverlayFont: string;
@@ -36,6 +50,9 @@ export interface IPlatformSettings extends Document {
   failedMediaRetentionDays: number;
   globalTextBrain: string;
   globalImageBrain: string;
+  telegramVerificationForFreeCredits: boolean;
+  affiliateDefaultCommissionPercent: number;
+  creditPricing: ICreditPricingConfig;
   updatedByUserId: string;
   createdAt: Date;
   updatedAt: Date;
@@ -62,10 +79,30 @@ const textModelSchema = new Schema<ITextModelConfig>(
   { _id: false },
 );
 
+const creditPricingSchema = new Schema<ICreditPricingConfig>(
+  {
+    imageGenerate: { type: Number, default: 1, min: 0 },
+    carouselPerSlide: { type: Number, default: 1, min: 0 },
+    reel2dBase: { type: Number, default: 1, min: 0 },
+    reelPaidVoiceExtra: { type: Number, default: 1, min: 0 },
+    longVideoBase: { type: Number, default: 2, min: 0 },
+    longVideoPaidVoicePerMin: { type: Number, default: 1, min: 0 },
+    signupBonusFreeCredits: { type: Number, default: 5, min: 0 },
+  },
+  { _id: false },
+);
+
 const platformSettingsSchema = new Schema<IPlatformSettings>(
   {
     key: { type: String, required: true, unique: true, default: 'ai_models' },
     imageModels: { type: [imageModelSchema], default: [] },
+    openRouterImageFallbackEnabled: { type: Boolean, default: true },
+    openRouterImageModels: { type: [imageModelSchema], default: [] },
+    openRouterImageQuality: {
+      type: String,
+      enum: ['auto', 'low', 'medium', 'high'],
+      default: 'medium',
+    },
     textModels: { type: [textModelSchema], default: [] },
     bengaliOverlayFont: { type: String, default: '', trim: true },
     englishOverlayFont: { type: String, default: '', trim: true },
@@ -86,6 +123,9 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     failedMediaRetentionDays: { type: Number, default: 7, min: 1, max: 365 },
     globalTextBrain: { type: String, default: '', trim: true },
     globalImageBrain: { type: String, default: '', trim: true },
+    telegramVerificationForFreeCredits: { type: Boolean, default: true },
+    affiliateDefaultCommissionPercent: { type: Number, default: 10, min: 1, max: 99 },
+    creditPricing: { type: creditPricingSchema, default: () => ({}) },
     updatedByUserId: { type: String, default: '' },
   },
   {

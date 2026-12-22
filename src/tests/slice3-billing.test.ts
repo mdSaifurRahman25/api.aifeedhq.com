@@ -277,7 +277,7 @@ test('Slice 3: Atomic quota concurrency, RBAC billing guard, EPS & Stripe idempo
           JSON.stringify({
             Status: 'Success',
             EpsTransactionId: `EPS_VERIFIED_${runTag}`,
-            TotalAmount: 1490,
+            TotalAmount: 2249,
           }),
           { status: 200 },
         );
@@ -296,7 +296,7 @@ test('Slice 3: Atomic quota concurrency, RBAC billing guard, EPS & Stripe idempo
     body: { planCode: 'starter', provider: 'eps', currency: 'BDT' },
   });
   assert.equal(epsCheckout.status, 201);
-  assert.equal(epsCheckout.json.data.amount, 1490);
+  assert.equal(epsCheckout.json.data.amount, 2249);
   const epsTxId = epsCheckout.json.data.merchantTransactionId;
 
   // Replay concurrent EPS callback + IPN + manual verify
@@ -346,7 +346,7 @@ test('Slice 3: Atomic quota concurrency, RBAC billing guard, EPS & Stripe idempo
     provider: 'eps',
     merchantTransactionId: `MISMATCH_${runTag}`,
     planCode: 'growth',
-    amount: 3990,
+    amount: 6249,
     currency: 'BDT',
     status: 'initiated',
   });

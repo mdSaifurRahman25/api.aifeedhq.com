@@ -105,7 +105,7 @@ export function buildLocalPublicUploadUrl(filePath: string): string {
   return `${getPublicBaseUrl()}/uploads/${relative}`;
 }
 
-const CLEANABLE_UPLOAD_SUBDIRS = new Set(['images', 'videos', 'stories', 'audios']);
+const CLEANABLE_UPLOAD_SUBDIRS = new Set(['images', 'videos', 'stories', 'audios', 'vault']);
 
 export function getUploadsRootDir(): string {
   return path.resolve(process.cwd(), 'uploads');

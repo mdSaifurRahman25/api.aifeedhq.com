@@ -30,6 +30,22 @@ import {
   runMediaRetentionCleanup,
 } from './mediaCleanup.service.js';
 import {
+  adminProcessWithdrawal,
+  adminUpdateAffiliate,
+  adminUpdateCommissionStatus,
+  listAdminAffiliateDashboard,
+} from '../affiliates/affiliate.service.js';
+import {
+  createAdminCoupon,
+  listAdminCoupons,
+  updateAdminCoupon,
+} from '../affiliates/coupon.service.js';
+import { grantPoolCredits } from '../billing/credit.service.js';
+import {
+  getAdminTelegramWebhookInfo,
+  registerAdminTelegramWebhook,
+} from '../telegram/telegram.service.js';
+import {
   getAdminCostSummary,
   getEffectiveAiPlatformSettings,
   UpdateAiSettingsInput,
@@ -373,5 +389,173 @@ export async function runStorageCleanNowHandler(
     sendApiSuccess(req, res, { cleanup: result, storage: summary });
   } catch (err) {
     sendControllerError(res, err, 'Failed to clean expired media files');
+  }
+}
+
+export async function adminGrantAiCreditsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      tenantId?: string;
+      amount?: number;
+      pool?: 'subscription' | 'topup';
+      note?: string;
+    };
+    const tenantId = String(req.params.tenantId || body.tenantId || '').trim();
+    const amount = Math.round(Number(body.amount || 0));
+    if (!tenantId || !Number.isFinite(amount) || amount <= 0) {
+      sendControllerError(
+        res,
+        new Error('tenantId and positive amount are required'),
+        'Invalid credit grant payload',
+      );
+      return;
+    }
+    const granted = await grantPoolCredits({
+      tenantId,
+      userId: req.auth!.user.id,
+      pool: body.pool === 'subscription' ? 'subscription' : 'topup',
+      type: 'admin_adjust',
+      action: 'admin_credit_grant',
+      amount,
+      idempotencyKey: `admin-grant:${tenantId}:${Date.now()}:${crypto.randomUUID().slice(0, 6)}`,
+      referenceType: 'admin',
+      referenceId: req.auth!.user.id,
+      description: body.note?.trim() || `Admin granted ${amount} AI credits.`,
+    });
+    sendApiSuccess(req, res, {
+      wallet: {
+        subscriptionCredits: granted.wallet.subscriptionCredits,
+        topupCredits: granted.wallet.topupCredits,
+        totalBalance: granted.wallet.subscriptionCredits + granted.wallet.topupCredits,
+      },
+    });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to grant AI credits');
+  }
+}
+
+export async function listCouponsAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const coupons = await listAdminCoupons();
+    sendApiSuccess(req, res, { coupons });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to list coupons');
+  }
+}
+
+export async function createCouponAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      code?: string;
+      discountPercent?: number;
+      expiresAt?: string;
+      maxRedemptions?: number | null;
+      description?: string;
+      affiliateCodeOrId?: string;
+    };
+    const coupon = await createAdminCoupon({
+      code: body.code || '',
+      discountPercent: Number(body.discountPercent || 0),
+      expiresAt: body.expiresAt,
+      maxRedemptions: body.maxRedemptions,
+      description: body.description,
+      affiliateCodeOrId: body.affiliateCodeOrId,
+      actorUserId: req.auth!.user.id,
+    });
+    sendApiSuccess(req, res, { coupon }, 201);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to create coupon');
+  }
+}
+
+export async function updateCouponAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const couponId = String(req.params.couponId || '');
+    const body = (req.body || {}) as {
+      active?: boolean;
+      discountPercent?: number;
+      maxRedemptions?: number | null;
+    };
+    const coupon = await updateAdminCoupon(couponId, body);
+    sendApiSuccess(req, res, { coupon });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to update coupon');
+  }
+}
+
+export async function listAffiliatesAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const data = await listAdminAffiliateDashboard();
+    sendApiSuccess(req, res, data);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to load affiliate dashboard');
+  }
+}
+
+export async function updateAffiliateAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const affiliateId = String(req.params.affiliateId || '');
+    const body = (req.body || {}) as { status?: 'active' | 'suspended'; commissionPercent?: number };
+    const affiliate = await adminUpdateAffiliate(affiliateId, body);
+    sendApiSuccess(req, res, { affiliate });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to update affiliate');
+  }
+}
+
+export async function updateCommissionAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const commissionId = String(req.params.commissionId || '');
+    const body = (req.body || {}) as { status?: 'approved' | 'rejected'; adminNote?: string };
+    const commission = await adminUpdateCommissionStatus(
+      commissionId,
+      body.status === 'rejected' ? 'rejected' : 'approved',
+      body.adminNote || '',
+    );
+    sendApiSuccess(req, res, { commission });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to update commission');
+  }
+}
+
+export async function processWithdrawalAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const withdrawalId = String(req.params.withdrawalId || '');
+    const body = (req.body || {}) as { action?: 'paid' | 'rejected'; adminNote?: string };
+    const withdrawal = await adminProcessWithdrawal({
+      withdrawalId,
+      action: body.action === 'rejected' ? 'rejected' : 'paid',
+      actorUserId: req.auth!.user.id,
+      adminNote: body.adminNote,
+    });
+    sendApiSuccess(req, res, { withdrawal });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to process withdrawal');
+  }
+}
+
+export async function getTelegramWebhookAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const info = await getAdminTelegramWebhookInfo();
+    sendApiSuccess(req, res, info);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to inspect Telegram webhook');
+  }
+}
+
+export async function setTelegramWebhookAdminHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const body = (req.body || {}) as { webhookUrl?: string };
+    const url = body.webhookUrl?.trim() || '';
+    if (!url) {
+      throw new Error('webhookUrl is required');
+    }
+    const info = await registerAdminTelegramWebhook(url);
+    sendApiSuccess(req, res, info);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to register Telegram webhook');
   }
 }

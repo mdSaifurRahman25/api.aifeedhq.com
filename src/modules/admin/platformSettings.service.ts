@@ -7,9 +7,16 @@ import { AuditLog } from './auditLog.model.js';
 import {
   IImageModelConfig,
   ITextModelConfig,
+  ICreditPricingConfig,
+  OpenRouterImageQualitySetting,
   PlatformSettings,
   TtsProviderSetting,
 } from './platformSettings.model.js';
+import {
+  getPerUserPnlAndTelemetry,
+  TelemetryJobRow,
+  TenantPnlRow,
+} from './costTelemetry.service.js';
 
 const SETTINGS_KEY = 'ai_models';
 const CACHE_TTL_MS = 10_000;
@@ -37,6 +44,12 @@ export interface ImageModelPreset {
 export interface AiPlatformSettingsView {
   source: 'database' | 'defaults';
   imageModels: IImageModelConfig[];
+  openRouterImageFallbackEnabled: boolean;
+  openRouterImageModels: IImageModelConfig[];
+  openRouterImageQuality: OpenRouterImageQualitySetting;
+  openRouterImagePresets: ImageModelPreset[];
+  openRouterApiKeyConfigured: boolean;
+  runwareApiKeyConfigured: boolean;
   textModels: ITextModelConfig[];
   imagePresets: ImageModelPreset[];
   bengaliOverlayFont: string;
@@ -58,6 +71,9 @@ export interface AiPlatformSettingsView {
   failedMediaRetentionDays: number;
   globalTextBrain: string;
   globalImageBrain: string;
+  telegramVerificationForFreeCredits: boolean;
+  affiliateDefaultCommissionPercent: number;
+  creditPricing: ICreditPricingConfig;
   updatedAt: string | null;
   updatedByUserId: string;
 }
@@ -303,10 +319,74 @@ function resolveDefaultGlobalImageBrain(): string {
   return process.env.GLOBAL_IMAGE_BRAIN?.trim() || DEFAULT_GLOBAL_IMAGE_BRAIN;
 }
 
+export const OPENROUTER_IMAGE_PRESET_CATALOG: readonly ImageModelPreset[] = [
+  {
+    id: 'google/gemini-2.5-flash-image',
+    label: 'Google Gemini 2.5 Flash Image (OpenRouter Fallback #1)',
+    tier: 'Fallback #1',
+    notes: 'Fast multimodal image generation & reference editing via OpenRouter (~$0.039/img).',
+    estimatedCostPerImageUsd: 0.039,
+    estimatedCostPerReelUsd: 0.156,
+  },
+  {
+    id: 'openai/gpt-image-1.5',
+    label: 'OpenAI GPT Image 1.5 (OpenRouter Fallback #2)',
+    tier: 'Fallback #2',
+    notes: 'Rich prompt adherence & reference preservation via OpenRouter (~$0.045/img).',
+    estimatedCostPerImageUsd: 0.045,
+    estimatedCostPerReelUsd: 0.18,
+  },
+  {
+    id: 'google/gemini-3.1-flash-image-preview',
+    label: 'Google Gemini 3.1 Flash Image (OpenRouter Flagship)',
+    tier: 'Fallback #3',
+    notes: 'High photorealism & complex layouts via OpenRouter (~$0.067/img).',
+    estimatedCostPerImageUsd: 0.067,
+    estimatedCostPerReelUsd: 0.268,
+  },
+];
+
+const DEFAULT_CREDIT_PRICING: ICreditPricingConfig = {
+  imageGenerate: 1,
+  carouselPerSlide: 1,
+  reel2dBase: 1,
+  reelPaidVoiceExtra: 1,
+  longVideoBase: 2,
+  longVideoPaidVoicePerMin: 1,
+  signupBonusFreeCredits: 5,
+};
+
+export function getEnvDefaultOpenRouterImageModels(): IImageModelConfig[] {
+  const configured = (process.env.OPENROUTER_IMAGE_MODELS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const orderedIds = [
+    ...configured,
+    ...OPENROUTER_IMAGE_PRESET_CATALOG.map((m) => m.id),
+  ].filter((id, idx, arr) => Boolean(id) && arr.indexOf(id) === idx);
+
+  return orderedIds.map((id) => {
+    const preset = OPENROUTER_IMAGE_PRESET_CATALOG.find((p) => p.id === id);
+    return {
+      id,
+      label: preset?.label || id,
+      estimatedCostPerImageUsd: preset?.estimatedCostPerImageUsd ?? 0.04,
+      enabled: true,
+    };
+  });
+}
+
 function buildDefaultSettingsView(): AiPlatformSettingsView {
   return {
     source: 'defaults',
     imageModels: getEnvDefaultImageModels(),
+    openRouterImageFallbackEnabled: true,
+    openRouterImageModels: getEnvDefaultOpenRouterImageModels(),
+    openRouterImageQuality: 'medium',
+    openRouterImagePresets: [...OPENROUTER_IMAGE_PRESET_CATALOG],
+    openRouterApiKeyConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+    runwareApiKeyConfigured: Boolean(process.env.RUNWARE_API_KEY?.trim()),
     textModels: getEnvDefaultTextModels(),
     imagePresets: [...IMAGE_PRESET_CATALOG],
     bengaliOverlayFont: process.env.BENGALI_OVERLAY_FONT?.trim() || '',
@@ -328,6 +408,9 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     failedMediaRetentionDays: resolveDefaultFailedRetentionDays(),
     globalTextBrain: resolveDefaultGlobalTextBrain(),
     globalImageBrain: resolveDefaultGlobalImageBrain(),
+    telegramVerificationForFreeCredits: true,
+    affiliateDefaultCommissionPercent: 10,
+    creditPricing: { ...DEFAULT_CREDIT_PRICING },
     updatedAt: null,
     updatedByUserId: '',
   };
@@ -354,6 +437,7 @@ export async function getEffectiveAiPlatformSettings(options?: {
       return buildDefaultSettingsView();
     }
 
+    const rawPricing = doc.creditPricing as Partial<ICreditPricingConfig> | undefined;
     const view: AiPlatformSettingsView = {
       source: 'database',
       imageModels:
@@ -370,6 +454,28 @@ export async function getEffectiveAiPlatformSettings(options?: {
               enabled: m.enabled !== false,
             }))
           : getEnvDefaultImageModels(),
+      openRouterImageFallbackEnabled: doc.openRouterImageFallbackEnabled !== false,
+      openRouterImageModels:
+        Array.isArray(doc.openRouterImageModels) && doc.openRouterImageModels.length > 0
+          ? doc.openRouterImageModels.map((m) => ({
+              id: m.id,
+              label: m.label || m.id,
+              estimatedCostPerImageUsd:
+                typeof m.estimatedCostPerImageUsd === 'number'
+                  ? m.estimatedCostPerImageUsd
+                  : 0.04,
+              enabled: m.enabled !== false,
+            }))
+          : getEnvDefaultOpenRouterImageModels(),
+      openRouterImageQuality:
+        doc.openRouterImageQuality === 'auto' ||
+        doc.openRouterImageQuality === 'low' ||
+        doc.openRouterImageQuality === 'high'
+          ? doc.openRouterImageQuality
+          : 'medium',
+      openRouterImagePresets: [...OPENROUTER_IMAGE_PRESET_CATALOG],
+      openRouterApiKeyConfigured: Boolean(process.env.OPENROUTER_API_KEY?.trim()),
+      runwareApiKeyConfigured: Boolean(process.env.RUNWARE_API_KEY?.trim()),
       textModels:
         Array.isArray(doc.textModels) && doc.textModels.length > 0
           ? doc.textModels.map((m) => ({
@@ -448,6 +554,44 @@ export async function getEffectiveAiPlatformSettings(options?: {
         !doc.globalImageBrain.includes(LEGACY_84_ARCHETYPE_MARKER)
           ? doc.globalImageBrain.trim()
           : resolveDefaultGlobalImageBrain(),
+      telegramVerificationForFreeCredits: doc.telegramVerificationForFreeCredits !== false,
+      affiliateDefaultCommissionPercent:
+        typeof doc.affiliateDefaultCommissionPercent === 'number' &&
+        Number.isFinite(doc.affiliateDefaultCommissionPercent)
+          ? Math.min(99, Math.max(1, Math.round(doc.affiliateDefaultCommissionPercent)))
+          : 10,
+      creditPricing: {
+        imageGenerate:
+          typeof rawPricing?.imageGenerate === 'number' && rawPricing.imageGenerate >= 0
+            ? Math.round(rawPricing.imageGenerate)
+            : DEFAULT_CREDIT_PRICING.imageGenerate,
+        carouselPerSlide:
+          typeof rawPricing?.carouselPerSlide === 'number' && rawPricing.carouselPerSlide >= 0
+            ? Math.round(rawPricing.carouselPerSlide)
+            : DEFAULT_CREDIT_PRICING.carouselPerSlide,
+        reel2dBase:
+          typeof rawPricing?.reel2dBase === 'number' && rawPricing.reel2dBase >= 0
+            ? Math.round(rawPricing.reel2dBase)
+            : DEFAULT_CREDIT_PRICING.reel2dBase,
+        reelPaidVoiceExtra:
+          typeof rawPricing?.reelPaidVoiceExtra === 'number' && rawPricing.reelPaidVoiceExtra >= 0
+            ? Math.round(rawPricing.reelPaidVoiceExtra)
+            : DEFAULT_CREDIT_PRICING.reelPaidVoiceExtra,
+        longVideoBase:
+          typeof rawPricing?.longVideoBase === 'number' && rawPricing.longVideoBase >= 0
+            ? Math.round(rawPricing.longVideoBase)
+            : DEFAULT_CREDIT_PRICING.longVideoBase,
+        longVideoPaidVoicePerMin:
+          typeof rawPricing?.longVideoPaidVoicePerMin === 'number' &&
+          rawPricing.longVideoPaidVoicePerMin >= 0
+            ? Math.round(rawPricing.longVideoPaidVoicePerMin)
+            : DEFAULT_CREDIT_PRICING.longVideoPaidVoicePerMin,
+        signupBonusFreeCredits:
+          typeof rawPricing?.signupBonusFreeCredits === 'number' &&
+          rawPricing.signupBonusFreeCredits >= 0
+            ? Math.round(rawPricing.signupBonusFreeCredits)
+            : DEFAULT_CREDIT_PRICING.signupBonusFreeCredits,
+      },
       updatedAt: doc.updatedAt ? new Date(doc.updatedAt).toISOString() : null,
       updatedByUserId: doc.updatedByUserId || '',
     };
@@ -463,6 +607,25 @@ export async function getActiveRunwareModels(): Promise<IImageModelConfig[]> {
   const settings = await getEffectiveAiPlatformSettings();
   const active = settings.imageModels.filter((m) => m.enabled !== false && m.id.trim());
   return active.length > 0 ? active : getEnvDefaultImageModels();
+}
+
+export async function getActiveOpenRouterImageFallbackConfig(): Promise<{
+  enabled: boolean;
+  models: IImageModelConfig[];
+  quality: OpenRouterImageQualitySetting;
+}> {
+  const settings = await getEffectiveAiPlatformSettings();
+  const active = settings.openRouterImageModels.filter((m) => m.enabled !== false && m.id.trim());
+  return {
+    enabled: settings.openRouterImageFallbackEnabled !== false,
+    models: active.length > 0 ? active : getEnvDefaultOpenRouterImageModels(),
+    quality: settings.openRouterImageQuality || 'medium',
+  };
+}
+
+export async function getActiveCreditPricing(): Promise<ICreditPricingConfig> {
+  const settings = await getEffectiveAiPlatformSettings();
+  return settings.creditPricing || { ...DEFAULT_CREDIT_PRICING };
 }
 
 export async function getActiveTextModels(): Promise<ITextModelConfig[]> {
@@ -557,6 +720,14 @@ export interface UpdateAiSettingsInput {
     estimatedCostPerImageUsd?: number | null;
     enabled?: boolean;
   }>;
+  openRouterImageFallbackEnabled?: boolean;
+  openRouterImageModels?: Array<{
+    id?: string;
+    label?: string;
+    estimatedCostPerImageUsd?: number | null;
+    enabled?: boolean;
+  }>;
+  openRouterImageQuality?: OpenRouterImageQualitySetting;
   textModels?: Array<{
     id?: string;
     label?: string;
@@ -577,6 +748,9 @@ export interface UpdateAiSettingsInput {
   failedMediaRetentionDays?: number;
   globalTextBrain?: string;
   globalImageBrain?: string;
+  telegramVerificationForFreeCredits?: boolean;
+  affiliateDefaultCommissionPercent?: number;
+  creditPricing?: Partial<ICreditPricingConfig>;
 }
 
 function sanitizeImageModels(
@@ -812,11 +986,83 @@ export async function updateAiPlatformSettings(params: {
       ? params.input.globalImageBrain.trim().slice(0, 30000)
       : current.globalImageBrain;
 
+  const openRouterImageFallbackEnabled =
+    typeof params.input.openRouterImageFallbackEnabled === 'boolean'
+      ? params.input.openRouterImageFallbackEnabled
+      : current.openRouterImageFallbackEnabled;
+
+  const nextOpenRouterImageModels: IImageModelConfig[] = Array.isArray(
+    params.input.openRouterImageModels,
+  )
+    ? params.input.openRouterImageModels
+        .filter((m): m is { id: string; label?: string; estimatedCostPerImageUsd?: number | null; enabled?: boolean } =>
+          typeof m?.id === 'string' && Boolean(m.id.trim()),
+        )
+        .map((m) => {
+          const id = m.id.trim().slice(0, 120);
+          return {
+            id,
+            label: typeof m.label === 'string' && m.label.trim() ? m.label.trim().slice(0, 100) : id,
+            estimatedCostPerImageUsd:
+              typeof m.estimatedCostPerImageUsd === 'number' &&
+              Number.isFinite(m.estimatedCostPerImageUsd) &&
+              m.estimatedCostPerImageUsd >= 0
+                ? Math.round(m.estimatedCostPerImageUsd * 100_000) / 100_000
+                : 0.04,
+            enabled: m.enabled !== false,
+          };
+        })
+    : current.openRouterImageModels;
+
+  const openRouterImageQuality: OpenRouterImageQualitySetting =
+    params.input.openRouterImageQuality === 'auto' ||
+    params.input.openRouterImageQuality === 'low' ||
+    params.input.openRouterImageQuality === 'medium' ||
+    params.input.openRouterImageQuality === 'high'
+      ? params.input.openRouterImageQuality
+      : current.openRouterImageQuality;
+
+  const telegramVerificationForFreeCredits =
+    typeof params.input.telegramVerificationForFreeCredits === 'boolean'
+      ? params.input.telegramVerificationForFreeCredits
+      : current.telegramVerificationForFreeCredits;
+
+  const affiliateDefaultCommissionPercent =
+    typeof params.input.affiliateDefaultCommissionPercent === 'number' &&
+    Number.isFinite(params.input.affiliateDefaultCommissionPercent)
+      ? Math.min(99, Math.max(1, Math.round(params.input.affiliateDefaultCommissionPercent)))
+      : current.affiliateDefaultCommissionPercent;
+
+  const clampCredit = (val: unknown, fallback: number): number => {
+    const num = Number(val);
+    if (!Number.isFinite(num) || num < 0) return fallback;
+    return Math.min(100, Math.round(num));
+  };
+
+  const nextCreditPricing: ICreditPricingConfig = {
+    imageGenerate: clampCredit(params.input.creditPricing?.imageGenerate, current.creditPricing.imageGenerate),
+    carouselPerSlide: clampCredit(params.input.creditPricing?.carouselPerSlide, current.creditPricing.carouselPerSlide),
+    reel2dBase: clampCredit(params.input.creditPricing?.reel2dBase, current.creditPricing.reel2dBase),
+    reelPaidVoiceExtra: clampCredit(params.input.creditPricing?.reelPaidVoiceExtra, current.creditPricing.reelPaidVoiceExtra),
+    longVideoBase: clampCredit(params.input.creditPricing?.longVideoBase, current.creditPricing.longVideoBase),
+    longVideoPaidVoicePerMin: clampCredit(
+      params.input.creditPricing?.longVideoPaidVoicePerMin,
+      current.creditPricing.longVideoPaidVoicePerMin,
+    ),
+    signupBonusFreeCredits: clampCredit(
+      params.input.creditPricing?.signupBonusFreeCredits,
+      current.creditPricing.signupBonusFreeCredits,
+    ),
+  };
+
   await PlatformSettings.findOneAndUpdate(
     { key: SETTINGS_KEY },
     {
       $set: {
         imageModels: nextImageModels,
+        openRouterImageFallbackEnabled,
+        openRouterImageModels: nextOpenRouterImageModels,
+        openRouterImageQuality,
         textModels: nextTextModels,
         bengaliOverlayFont,
         englishOverlayFont,
@@ -833,6 +1079,9 @@ export async function updateAiPlatformSettings(params: {
         failedMediaRetentionDays,
         globalTextBrain,
         globalImageBrain,
+        telegramVerificationForFreeCredits,
+        affiliateDefaultCommissionPercent,
+        creditPricing: nextCreditPricing,
         updatedByUserId: params.actorUserId,
       },
     },
@@ -897,6 +1146,8 @@ export interface AdminCostSummaryPayload {
     costIsEstimated: boolean;
     createdAt: string;
   }>;
+  perUserPnl: TenantPnlRow[];
+  recentTelemetry: TelemetryJobRow[];
 }
 
 /**
@@ -987,6 +1238,8 @@ export async function getAdminCostSummary(windowDays = 30): Promise<AdminCostSum
     }
   }
 
+  const pnlPayload = await getPerUserPnlAndTelemetry(safeDays);
+
   return {
     windowDays: safeDays,
     overall: {
@@ -1031,5 +1284,7 @@ export async function getAdminCostSummary(windowDays = 30): Promise<AdminCostSum
         costIsEstimated: d.costIsEstimated !== false,
         createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : '',
       })),
+    perUserPnl: pnlPayload.perUserPnl,
+    recentTelemetry: pnlPayload.recentTelemetry,
   };
 }
