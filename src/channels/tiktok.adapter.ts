@@ -57,6 +57,7 @@ export class TikTokChannelAdapter implements SocialChannelAdapter {
   readonly platform = 'tiktok' as const;
   readonly supportedPostTypes: ReadonlySet<ChannelPostType> = new Set([
     'Image',
+    'Carousel',
     'Reel',
     'Long_Video',
   ]);
@@ -110,10 +111,18 @@ export class TikTokChannelAdapter implements SocialChannelAdapter {
 
     const defaultPrivacy = process.env.TIKTOK_DEFAULT_PRIVACY?.trim() || 'SELF_ONLY';
 
-    if (payload.postType === 'Image') {
-      if (!isExternalPublicUrl(payload.mediaUrl)) {
+    if (payload.postType === 'Image' || payload.postType === 'Carousel') {
+      const urls = (
+        payload.postType === 'Carousel' && payload.mediaUrls && payload.mediaUrls.length > 0
+          ? payload.mediaUrls
+          : [payload.mediaUrl]
+      )
+        .filter(Boolean)
+        .slice(0, 10);
+
+      if (urls.length === 0 || urls.some((u) => !isExternalPublicUrl(u))) {
         throw new AppError(
-          'TikTok photo publishing requires a public external mediaUrl (enable Cloudflare R2 / PUBLIC_BASE_URL)',
+          'TikTok photo/carousel publishing requires public external media URLs (enable Cloudflare R2 / PUBLIC_BASE_URL)',
           400,
           'VALIDATION_ERROR',
         );
@@ -135,7 +144,7 @@ export class TikTokChannelAdapter implements SocialChannelAdapter {
           source_info: {
             source: 'PULL_FROM_URL',
             photo_cover_index: 0,
-            photo_images: [payload.mediaUrl],
+            photo_images: urls,
           },
           post_mode: 'DIRECT_POST',
           media_type: 'PHOTO',

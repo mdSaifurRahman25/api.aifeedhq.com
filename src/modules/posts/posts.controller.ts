@@ -67,6 +67,7 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
       caption?: string;
       mediaPath?: string;
       mediaUrl?: string;
+      mediaUrls?: string[];
       scheduledTime?: string;
       publishNow?: boolean;
     };
@@ -105,6 +106,7 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
           caption: body.caption,
           mediaPath: body.mediaPath,
           mediaUrl: body.mediaUrl,
+          mediaUrls: Array.isArray(body.mediaUrls) ? body.mediaUrls : undefined,
           scheduledTime,
         },
       ],
@@ -163,6 +165,9 @@ export async function scheduleBulkPostsHandler(
       caption: item.caption,
       mediaPath: item.mediaPath,
       mediaUrl: item.mediaUrl,
+      mediaUrls: Array.isArray((item as { mediaUrls?: unknown }).mediaUrls)
+        ? ((item as { mediaUrls: unknown[] }).mediaUrls.filter((u): u is string => typeof u === 'string'))
+        : undefined,
       scheduledTime: parseOptionalIsoDate(item.scheduledTime) ?? new Date(),
     }));
 

@@ -168,6 +168,7 @@ export interface BulkScheduleItemInput {
   caption?: string;
   mediaPath?: string;
   mediaUrl?: string;
+  mediaUrls?: string[];
   scheduledTime?: Date;
 }
 
@@ -251,6 +252,9 @@ export async function scheduleBulkInAppPosts(params: {
         generatedContent: item.caption?.trim() || '',
         mediaPath: item.mediaPath?.trim() || '',
         mediaUrl: item.mediaUrl?.trim() || '',
+        mediaUrls: Array.isArray(item.mediaUrls)
+          ? item.mediaUrls.map((u) => u.trim()).filter(Boolean).slice(0, 10)
+          : [],
         scheduledTime: item.scheduledTime || new Date(),
         status: 'QUEUED',
         workerLockOwner: '',
@@ -913,7 +917,8 @@ export async function executeClaimedPostJob(
     let caption = job.generatedContent?.trim() || '';
     let mediaPath = job.mediaPath || '';
     let mediaUrl = job.mediaUrl || '';
-    let mediaUrls: string[] | undefined;
+    let mediaUrls: string[] | undefined =
+      Array.isArray(job.mediaUrls) && job.mediaUrls.length > 0 ? job.mediaUrls : undefined;
     let usedTextModel = job.usedTextModel || '';
     let usedImageModel = job.usedImageModel || '';
     let usedTtsProvider = job.usedTtsProvider || '';
@@ -921,7 +926,10 @@ export async function executeClaimedPostJob(
     let generationCostUsd = job.generationCostUsd || 0;
     let costIsEstimated = job.costIsEstimated ?? true;
 
-    if (!caption || (job.postType !== 'Text' && !mediaPath && !mediaUrl)) {
+    if (
+      !caption ||
+      (job.postType !== 'Text' && !mediaPath && !mediaUrl && (!mediaUrls || mediaUrls.length === 0))
+    ) {
       const brain = await resolveWorkspaceBrainContent(workspace, {
         tenantId: job.tenantId,
       });
@@ -947,7 +955,7 @@ export async function executeClaimedPostJob(
       if (!caption) {
         caption = generated.caption;
       }
-      if (!mediaPath && !mediaUrl) {
+      if (!mediaPath && !mediaUrl && (!mediaUrls || mediaUrls.length === 0)) {
         mediaPath = generated.mediaPath;
         mediaUrl = generated.mediaUrl;
         mediaUrls = generated.mediaUrls;
@@ -984,6 +992,9 @@ export async function executeClaimedPostJob(
     job.generatedContent = caption;
     job.mediaPath = mediaPath;
     job.mediaUrl = mediaUrl;
+    if (mediaUrls && mediaUrls.length > 0) {
+      job.mediaUrls = mediaUrls;
+    }
     job.fbPostId = published.remotePostId;
     job.status = published.finalStatus;
     job.errorLogs = '';

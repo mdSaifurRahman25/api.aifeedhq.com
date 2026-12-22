@@ -26,6 +26,7 @@ export class FacebookChannelAdapter implements SocialChannelAdapter {
   readonly supportedPostTypes: ReadonlySet<ChannelPostType> = new Set([
     'Text',
     'Image',
+    'Carousel',
     'Reel',
     'Story',
     'Long_Video',
@@ -89,6 +90,7 @@ export class FacebookChannelAdapter implements SocialChannelAdapter {
       caption: payload.caption,
       mediaPath: payload.mediaPath,
       mediaUrl: payload.mediaUrl,
+      mediaUrls: payload.mediaUrls,
       scheduledTime: payload.scheduledTime,
     });
 

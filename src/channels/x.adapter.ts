@@ -135,6 +135,7 @@ export class XChannelAdapter implements SocialChannelAdapter {
   readonly supportedPostTypes: ReadonlySet<ChannelPostType> = new Set([
     'Text',
     'Image',
+    'Carousel',
     'Reel',
     'Long_Video',
   ]);
@@ -180,22 +181,37 @@ export class XChannelAdapter implements SocialChannelAdapter {
       );
     }
 
-    let mediaId = '';
-    if (payload.postType !== 'Text') {
+    const mediaIds: string[] = [];
+    if (payload.postType === 'Carousel') {
+      const urls = (
+        payload.mediaUrls && payload.mediaUrls.length > 0 ? payload.mediaUrls : [payload.mediaUrl]
+      )
+        .filter(Boolean)
+        .slice(0, 4);
+      for (const slideUrl of urls) {
+        const buf = await loadBinaryMedia(
+          slideUrl === payload.mediaUrl ? payload.mediaPath : '',
+          slideUrl,
+        );
+        const uploadedId = await uploadMediaToX(accessToken, buf, false);
+        mediaIds.push(uploadedId);
+      }
+    } else if (payload.postType !== 'Text') {
       const isVideo =
         payload.postType === 'Reel' ||
         payload.postType === 'Long_Video' ||
         payload.mediaPath.toLowerCase().endsWith('.mp4') ||
         payload.mediaUrl.toLowerCase().endsWith('.mp4');
       const buffer = await loadBinaryMedia(payload.mediaPath, payload.mediaUrl);
-      mediaId = await uploadMediaToX(accessToken, buffer, isVideo);
+      const uploadedId = await uploadMediaToX(accessToken, buffer, isVideo);
+      mediaIds.push(uploadedId);
     }
 
     const tweetBody: Record<string, unknown> = {
       text: payload.caption.slice(0, 280),
     };
-    if (mediaId) {
-      tweetBody.media = { media_ids: [mediaId] };
+    if (mediaIds.length > 0) {
+      tweetBody.media = { media_ids: mediaIds };
     }
 
     const res = await fetch(`${X_API_BASE}/tweets`, {

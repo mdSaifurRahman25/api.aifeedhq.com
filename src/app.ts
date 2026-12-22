@@ -16,6 +16,7 @@ import { googleRouter } from './modules/google/google.routes.js';
 import { interactionLogsRouter } from './modules/interactions/interactions.routes.js';
 import { postLogsRouter, postsRouter } from './modules/posts/posts.routes.js';
 import { profileRouter } from './modules/profile/profile.routes.js';
+import { studioRouter } from './modules/studio/studio.routes.js';
 import { telegramRouter } from './modules/telegram/telegram.routes.js';
 import { tenantsRouter } from './modules/tenants/tenants.routes.js';
 import { vaultRouter } from './modules/vault/vault.routes.js';
@@ -79,6 +80,7 @@ export function createApp(): Express {
     '/api/v1/vault/assets',
     express.json({ limit: '24mb' }),
   );
+  app.use('/api/v1/studio', express.json({ limit: '24mb' }));
   app.use(
     express.json({
       verify: (req, _res, buf) => {
@@ -125,6 +127,7 @@ export function createApp(): Express {
   app.use('/api/v1/affiliate', affiliateRouter);
   app.use('/api/v1/telegram', telegramRouter);
   app.use('/api/v1/vault', vaultRouter);
+  app.use('/api/v1/studio', studioRouter);
   app.use('/api/v1/admin', adminRouter);
 
   // Backward-compatible /api/* mounts (tenant-isolated with legacy JSON payloads)

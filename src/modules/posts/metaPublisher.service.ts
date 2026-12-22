@@ -149,6 +149,79 @@ async function publishImagePost(params: {
   };
 }
 
+async function publishCarouselPost(params: {
+  pageId: string;
+  accessToken: string;
+  caption: string;
+  mediaPath: string;
+  mediaUrl: string;
+  mediaUrls?: string[];
+  scheduledTime: Date;
+}): Promise<MetaPublishResult> {
+  const urls = (
+    params.mediaUrls && params.mediaUrls.length > 0 ? params.mediaUrls : [params.mediaUrl]
+  )
+    .map((u) => u.trim())
+    .filter(Boolean)
+    .slice(0, 10);
+
+  if (urls.length < 2) {
+    return publishImagePost(params);
+  }
+
+  const uploadedIds: string[] = [];
+  for (const url of urls) {
+    const form = new FormData();
+    form.append('published', 'false');
+    form.append('access_token', params.accessToken);
+    if (isPublicHttpUrl(url)) {
+      form.append('url', url);
+    } else if (params.mediaPath && url === params.mediaUrl) {
+      const buf = await fs.readFile(params.mediaPath);
+      form.append('source', new Blob([buf]), path.basename(params.mediaPath));
+    } else {
+      const fetched = await fetch(url);
+      if (!fetched.ok) {
+        throw new MetaApiError(`Failed to fetch Facebook carousel slide (${fetched.status})`, 502);
+      }
+      const buf = Buffer.from(await fetched.arrayBuffer());
+      form.append('source', new Blob([buf]), `slide-${uploadedIds.length + 1}.png`);
+    }
+
+    const res = await fetch(`${graphBaseUrl()}/${params.pageId}/photos`, {
+      method: 'POST',
+      body: form,
+      signal: AbortSignal.timeout(45_000),
+    });
+    const photo = await parseGraphResponse<{ id: string }>(res, 'publishCarouselChildPhoto');
+    uploadedIds.push(photo.id);
+  }
+
+  const timing = resolveScheduleTiming(params.scheduledTime);
+  const body = new URLSearchParams({
+    message: params.caption,
+    access_token: params.accessToken,
+    published: timing.isScheduled ? 'false' : 'true',
+  });
+  if (timing.isScheduled && timing.unixTime) {
+    body.set('scheduled_publish_time', String(timing.unixTime));
+  }
+  uploadedIds.forEach((id, idx) => {
+    body.set(`attached_media[${idx}]`, JSON.stringify({ media_fbid: id }));
+  });
+
+  const feedRes = await fetch(`${graphBaseUrl()}/${params.pageId}/feed`, {
+    method: 'POST',
+    body,
+    signal: AbortSignal.timeout(45_000),
+  });
+  const feedData = await parseGraphResponse<{ id: string }>(feedRes, 'publishCarouselFeedPost');
+  return {
+    fbPostId: feedData.id,
+    finalStatus: timing.isScheduled ? 'Scheduled' : 'Published',
+  };
+}
+
 async function publishReelPost(params: {
   pageId: string;
   accessToken: string;
@@ -349,6 +422,7 @@ export async function publishPostToMeta(params: {
   caption: string;
   mediaPath: string;
   mediaUrl: string;
+  mediaUrls?: string[];
   scheduledTime: Date;
 }): Promise<MetaPublishResult> {
   if (!params.pageId || !params.accessToken) {
@@ -363,6 +437,9 @@ export async function publishPostToMeta(params: {
   }
   if (params.postType === 'Image') {
     return publishImagePost(params);
+  }
+  if (params.postType === 'Carousel') {
+    return publishCarouselPost(params);
   }
   if (params.postType === 'Reel') {
     return publishReelPost(params);

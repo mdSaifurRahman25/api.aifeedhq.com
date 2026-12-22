@@ -86,6 +86,7 @@ export class LinkedInChannelAdapter implements SocialChannelAdapter {
   readonly supportedPostTypes: ReadonlySet<ChannelPostType> = new Set([
     'Text',
     'Image',
+    'Carousel',
     'Long_Video',
   ]);
 
@@ -135,9 +136,10 @@ export class LinkedInChannelAdapter implements SocialChannelAdapter {
 
     const author = toAuthorUrn(channel.externalAccountId);
     let mediaAssetUrn = '';
+    const multiImageUrns: string[] = [];
 
-    if (payload.postType === 'Image') {
-      const imgBuffer = await loadBinaryMedia(payload.mediaPath, payload.mediaUrl);
+    const uploadSingleLinkedInImage = async (imgPath: string, imgUrl: string): Promise<string> => {
+      const imgBuffer = await loadBinaryMedia(imgPath, imgUrl);
       const initRes = await fetch(
         `${LINKEDIN_API_BASE}/rest/images?action=initializeUpload`,
         {
@@ -153,8 +155,8 @@ export class LinkedInChannelAdapter implements SocialChannelAdapter {
       }>(initRes, 'linkedinImageInit');
 
       const uploadUrl = initData.value?.uploadUrl;
-      mediaAssetUrn = initData.value?.image || '';
-      if (!uploadUrl || !mediaAssetUrn) {
+      const urn = initData.value?.image || '';
+      if (!uploadUrl || !urn) {
         throw new MetaApiError('LinkedIn image initializeUpload missing uploadUrl', 502);
       }
 
@@ -171,6 +173,24 @@ export class LinkedInChannelAdapter implements SocialChannelAdapter {
           `LinkedIn image binary upload failed (${uploadRes.status})`,
           502,
         );
+      }
+      return urn;
+    };
+
+    if (payload.postType === 'Image') {
+      mediaAssetUrn = await uploadSingleLinkedInImage(payload.mediaPath, payload.mediaUrl);
+    } else if (payload.postType === 'Carousel') {
+      const urls = (
+        payload.mediaUrls && payload.mediaUrls.length > 0 ? payload.mediaUrls : [payload.mediaUrl]
+      )
+        .filter(Boolean)
+        .slice(0, 10);
+      for (const slideUrl of urls) {
+        const urn = await uploadSingleLinkedInImage(
+          slideUrl === payload.mediaUrl ? payload.mediaPath : '',
+          slideUrl,
+        );
+        multiImageUrns.push(urn);
       }
     } else if (payload.postType === 'Long_Video') {
       const videoBuffer = await loadBinaryMedia(payload.mediaPath, payload.mediaUrl);
@@ -246,7 +266,23 @@ export class LinkedInChannelAdapter implements SocialChannelAdapter {
       isReshareDisabledByAuthor: false,
     };
 
-    if (mediaAssetUrn) {
+    if (multiImageUrns.length >= 2) {
+      postBody.content = {
+        multiImage: {
+          images: multiImageUrns.map((id) => ({
+            id,
+            altText: payload.topic.slice(0, 120),
+          })),
+        },
+      };
+    } else if (multiImageUrns.length === 1) {
+      postBody.content = {
+        media: {
+          id: multiImageUrns[0],
+          title: payload.topic.slice(0, 120),
+        },
+      };
+    } else if (mediaAssetUrn) {
       postBody.content = {
         media: {
           id: mediaAssetUrn,
