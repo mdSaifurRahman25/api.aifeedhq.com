@@ -175,7 +175,7 @@ export async function processRecordedStudioVoice(params: {
       items: [
         {
           component: 'stt',
-          provider: 'gemini',
+          provider: stt.provider,
           model: stt.model,
           units: Math.max(1, Math.round(cleaned.durationSec)),
           unitLabel: 'sec',

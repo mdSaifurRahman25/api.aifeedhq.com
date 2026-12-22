@@ -288,7 +288,10 @@ test('Phase 3: Voice record + Gemini STT, ephemeral B-roll upload, and non-block
   const channelId = fbCh.json.data.channel.id;
 
   const prevGeminiKey = process.env.GEMINI_API_KEY;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
   process.env.GEMINI_API_KEY = 'test-gemini-stt-key';
+  process.env.OPENROUTER_API_KEY = 'test-openrouter-stt-key';
+  let forceGemini404 = false;
   let publishedReelCount = 0;
 
   globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -297,6 +300,13 @@ test('Phase 3: Voice record + Gemini STT, ephemeral B-roll upload, and non-block
       return originalFetch(input, init);
     }
     if (url.includes('generativelanguage.googleapis.com') && url.includes(':generateContent')) {
+      if (forceGemini404) {
+        return new Response(
+          JSON.stringify({ error: { code: 404, message: 'Mock model deprecated' } }),
+          { status: 404 },
+        );
+      }
+      assert.ok(url.includes('gemini-3.0-flash'), `Expected gemini-3.0-flash first, got ${url}`);
       return new Response(
         JSON.stringify({
           candidates: [
@@ -322,6 +332,32 @@ test('Phase 3: Voice record + Gemini STT, ephemeral B-roll upload, and non-block
             },
           ],
           usageMetadata: { promptTokenCount: 500, candidatesTokenCount: 150 },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('openrouter.ai/api/v1/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  transcript: 'OpenRouter fallback transcribed audio cleanly.',
+                  suggestedCaption: 'OpenRouter fallback caption #SmartMoney',
+                  scenes: [
+                    {
+                      headline: 'Fallback Scene',
+                      visualPrompt: 'Clean finance studio backdrop',
+                      narration: 'OpenRouter fallback.',
+                      durationSec: 3,
+                    },
+                  ],
+                }),
+              },
+            },
+          ],
+          usage: { total_tokens: 420 },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
@@ -425,8 +461,32 @@ test('Phase 3: Voice record + Gemini STT, ephemeral B-roll upload, and non-block
     const drained = await drainDuePostJobs(`p3-worker-${runTag}`, 5, new Date(), { tenantId });
     assert.equal(drained.published, 1);
     assert.equal(publishedReelCount, 1);
+
+    // 5. OpenRouter audio fallback succeeds when direct Gemini STT returns 404
+    forceGemini404 = true;
+    const fallbackStt = await apiRequest<{
+      ok: boolean;
+      data: { transcript: string };
+    }>('/api/v1/studio/video/voice-record', {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        topic: 'Fallback STT Check',
+        postType: 'Reel',
+        audioDataUrl: `data:audio/mp3;base64,${rawAudioBytes.toString('base64')}`,
+      },
+    });
+    assert.equal(fallbackStt.status, 200, fallbackStt.rawText);
+    assert.equal(
+      fallbackStt.json.data.transcript,
+      'OpenRouter fallback transcribed audio cleanly.',
+    );
   } finally {
     if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevGeminiKey;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
   }
 });

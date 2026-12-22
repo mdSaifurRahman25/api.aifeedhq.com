@@ -104,7 +104,7 @@ async function callGemini(
   timeoutMs = 45_000,
 ): Promise<string> {
   const apiKey = process.env.GEMINI_API_KEY!;
-  const model = process.env.GEMINI_TEXT_MODEL || 'gemini-2.5-flash';
+  const model = process.env.GEMINI_TEXT_MODEL || 'gemini-3.0-flash';
   const systemText = messages
     .filter((m) => m.role === 'system')
     .map((m) => m.content)
@@ -210,7 +210,7 @@ async function runTextCompletion(
     return { content, provider, model };
   }
 
-  const geminiModel = process.env.GEMINI_TEXT_MODEL || 'gemini-2.0-flash';
+  const geminiModel = process.env.GEMINI_TEXT_MODEL || 'gemini-3.0-flash';
   const content = await callGemini(messages, timeoutMs);
   return { content, provider, model: geminiModel };
 }
