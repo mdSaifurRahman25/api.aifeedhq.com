@@ -397,23 +397,45 @@ test('Phase 1: Credit wallet, 30-day renewal rollover, expiry, debit/refund, Kel
   const afterExpire = await getTenantCreditWallet(buyerTenantId);
   assert.equal(afterExpire.wallet.subscriptionCredits, 0);
 
-  // 5. Telegram Channel Verification grants 5 Free credits once and blocks duplicate Telegram ID
+  // 5. Telegram Channel Verification:
+  //    - Non-member on /start gets Join + Verify inline buttons without claiming credits
+  //    - Channel error surfaces diagnostic instead of falsely saying "Please join first"
+  //    - Callback query after joining grants 5 Free credits once
+  //    - Already-member on /start auto-verifies & grants 5 Free credits immediately
   process.env.TELEGRAM_BOT_TOKEN = `tg_mock_${runTag}`;
   process.env.TELEGRAM_BOT_USERNAME = 'aifeedhq_test_bot';
-  process.env.TELEGRAM_CHANNEL_ID = '@aifeedhq_test';
+  process.env.TELEGRAM_CHANNEL_ID = '-1003902575926';
+  process.env.TELEGRAM_CHANNEL_USERNAME = '@aifeedhq_test';
+  process.env.TELEGRAM_CHANNEL_URL = 'https://t.me/aifeedhq_test';
   process.env.TELEGRAM_WEBHOOK_SECRET = 'tg_secret_123456';
 
-  globalThis.fetch = (async (input: RequestInfo | URL) => {
+  let mockTgMemberMode: 'left' | 'chat_not_found' | 'member' = 'left';
+  const sentMessages: Array<{ text?: string; reply_markup?: { inline_keyboard?: Array<Array<{ text?: string; url?: string; callback_data?: string }>> } }> = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const urlStr = typeof input === 'string' ? input : input.toString();
     if (urlStr.includes('api.telegram.org')) {
       if (urlStr.includes('/getChatMember')) {
-        return new Response(JSON.stringify({ ok: true, result: { status: 'member' } }), {
-          status: 200,
-        });
+        if (mockTgMemberMode === 'chat_not_found') {
+          return new Response(
+            JSON.stringify({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }),
+            { status: 400 },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            result: { status: mockTgMemberMode === 'member' ? 'member' : 'left' },
+          }),
+          { status: 200 },
+        );
+      }
+      if (urlStr.includes('/sendMessage') && typeof init?.body === 'string') {
+        sentMessages.push(JSON.parse(init.body));
       }
       return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }), { status: 200 });
     }
-    return originalFetch(input);
+    return originalFetch(input, init);
   }) as typeof fetch;
 
   const tgStart = await apiRequest<{
@@ -429,13 +451,53 @@ test('Phase 1: Credit wallet, 30-day renewal rollover, expiry, debit/refund, Kel
   const rawTgToken = tgStart.json.data.deepLink.split('start=verify_')[1];
   assert.ok(rawTgToken);
 
+  const infTgUserId = Number(`9${Date.now().toString().slice(-8)}`);
+
+  // Case A: Not joined yet -> /start prompts Join + Verify buttons, 0 credits granted
+  mockTgMemberMode = 'left';
+  await handleTelegramWebhookUpdate({
+    secretHeader: process.env.TELEGRAM_WEBHOOK_SECRET,
+    update: {
+      message: {
+        chat: { id: 12345 },
+        from: { id: infTgUserId, username: 'tg_tester', first_name: 'Tester' },
+        text: `/start verify_${rawTgToken}`,
+      },
+    },
+    emailLookup: async () => influencer.email,
+  });
+  assert.equal((await getTenantCreditWallet(infTenantId)).totalBalance, 0);
+  const joinPrompt = sentMessages.at(-1);
+  assert.ok(joinPrompt?.text?.includes('Join our official channel'));
+  assert.equal(joinPrompt?.reply_markup?.inline_keyboard?.[0]?.[0]?.url, 'https://t.me/aifeedhq_test');
+  assert.equal(joinPrompt?.reply_markup?.inline_keyboard?.[1]?.[0]?.callback_data, `vc:${rawTgToken}`);
+
+  // Case B: Telegram API error (e.g. chat not found) -> surfaces error instead of fake "Please join first"
+  mockTgMemberMode = 'chat_not_found';
+  await handleTelegramWebhookUpdate({
+    secretHeader: process.env.TELEGRAM_WEBHOOK_SECRET,
+    update: {
+      callback_query: {
+        id: `cb_err_${runTag}`,
+        data: `vc:${rawTgToken}`,
+        from: { id: infTgUserId, username: 'tg_tester', first_name: 'Tester' },
+        message: { chat: { id: 12345 } },
+      },
+    },
+    emailLookup: async () => influencer.email,
+  });
+  assert.ok(sentMessages.at(-1)?.text?.includes('Bad Request: chat not found'));
+  assert.equal((await getTenantCreditWallet(infTenantId)).totalBalance, 0);
+
+  // Case C: User joins channel -> Verify callback grants 5 credits
+  mockTgMemberMode = 'member';
   await handleTelegramWebhookUpdate({
     secretHeader: process.env.TELEGRAM_WEBHOOK_SECRET,
     update: {
       callback_query: {
         id: `cb_${runTag}`,
         data: `vc:${rawTgToken}`,
-        from: { id: Number(`9${Date.now().toString().slice(-8)}`), username: 'tg_tester', first_name: 'Tester' },
+        from: { id: infTgUserId, username: 'tg_tester', first_name: 'Tester' },
         message: { chat: { id: 12345 } },
       },
     },
@@ -443,7 +505,33 @@ test('Phase 1: Credit wallet, 30-day renewal rollover, expiry, debit/refund, Kel
   });
   const infWallet = await getTenantCreditWallet(infTenantId);
   assert.equal(infWallet.totalBalance, 5);
-  await SignupBonusLock.deleteMany({ userId: influencer.id });
+
+  // Case D: Already-joined member tapping /start verify_<token> auto-verifies immediately
+  const buyerTgStart = await apiRequest<{
+    ok: boolean;
+    data: { deepLink: string };
+  }>('/api/v1/telegram/verification/start', {
+    method: 'POST',
+    cookie: buyer.cookie,
+    tenantId: buyerTenantId,
+  });
+  assert.equal(buyerTgStart.status, 201);
+  const buyerRawToken = buyerTgStart.json.data.deepLink.split('start=verify_')[1];
+  const buyerBalBefore = (await getTenantCreditWallet(buyerTenantId)).totalBalance;
+  await handleTelegramWebhookUpdate({
+    secretHeader: process.env.TELEGRAM_WEBHOOK_SECRET,
+    update: {
+      message: {
+        chat: { id: 67890 },
+        from: { id: infTgUserId + 1, username: 'tg_already_joined', first_name: 'JoinedUser' },
+        text: `/start verify_${buyerRawToken}`,
+      },
+    },
+    emailLookup: async () => buyer.email,
+  });
+  assert.equal((await getTenantCreditWallet(buyerTenantId)).totalBalance, buyerBalBefore + 5);
+  assert.ok(sentMessages.at(-1)?.text?.includes('+5 Free AI credits'));
+  await SignupBonusLock.deleteMany({ userId: { $in: [influencer.id, buyer.id] } });
 
   // 6. Brand Asset Vault enforces 15 MB Starter cap & deletes cleanly
   await creditVerifiedPayment({

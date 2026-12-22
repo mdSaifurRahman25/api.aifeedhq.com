@@ -22,43 +22,53 @@ export interface TelegramConfig {
   isConfigured: boolean;
 }
 
-function normalizeChannel(raw?: string): {
+function cleanTelegramHandle(raw?: string): string {
+  return (raw || '')
+    .trim()
+    .replace(/^https?:\/\/(www\.)?(t\.me|telegram\.me)\//i, '')
+    .replace(/^@+/, '')
+    .replace(/\/+.*$/, '')
+    .trim();
+}
+
+function normalizeChannel(): {
   channelId: string;
   channelDisplayHandle: string;
   channelUrl: string;
 } {
-  const trimmed = raw?.trim() || '@aifeedhq';
-  if (/^-?\d+$/.test(trimmed)) {
-    const publicHandle = process.env.TELEGRAM_CHANNEL_URL?.trim() || 'https://t.me/aifeedhq';
+  const rawId = process.env.TELEGRAM_CHANNEL_ID?.trim();
+  const rawUser = process.env.TELEGRAM_CHANNEL_USERNAME?.trim();
+  const explicitUrl = process.env.TELEGRAM_CHANNEL_URL?.trim();
+  const cleanUser = cleanTelegramHandle(rawUser);
+
+  if (rawId && /^-?\d+$/.test(rawId)) {
     return {
-      channelId: trimmed,
-      channelDisplayHandle: 'AIFeedHQ Official',
-      channelUrl: publicHandle,
+      channelId: rawId,
+      channelDisplayHandle: cleanUser ? `@${cleanUser}` : 'AIFeedHQ Official',
+      channelUrl: explicitUrl || (cleanUser ? `https://t.me/${cleanUser}` : 'https://t.me/aifeedhq'),
     };
   }
-  const clean = trimmed
-    .replace(/^https?:\/\/(www\.)?(t\.me|telegram\.me)\//i, '')
-    .replace(/^@+/, '')
-    .replace(/\/+.*$/, '')
-    .trim() || 'aifeedhq';
 
+  const clean = cleanTelegramHandle(rawId || rawUser) || 'aifeedhq';
   return {
     channelId: `@${clean}`,
     channelDisplayHandle: `@${clean}`,
-    channelUrl: process.env.TELEGRAM_CHANNEL_URL?.trim() || `https://t.me/${clean}`,
+    channelUrl: explicitUrl || `https://t.me/${clean}`,
   };
+}
+
+function getAppDashboardUrl(): string {
+  const base = (process.env.FRONTEND_URL || process.env.APP_URL || 'https://app.aifeedhq.com')
+    .trim()
+    .replace(/\/+$/, '');
+  return `${base}/dashboard`;
 }
 
 export function getTelegramConfig(): TelegramConfig {
   const botToken = process.env.TELEGRAM_BOT_TOKEN?.trim() || null;
-  const rawBotUser = process.env.TELEGRAM_BOT_USERNAME?.trim() || '';
-  const botUsername = rawBotUser
-    .replace(/^https?:\/\/(www\.)?(t\.me|telegram\.me)\//i, '')
-    .replace(/^@+/, '')
-    .replace(/\/+.*$/, '')
-    .trim() || null;
+  const botUsername = cleanTelegramHandle(process.env.TELEGRAM_BOT_USERNAME) || null;
 
-  const ch = normalizeChannel(process.env.TELEGRAM_CHANNEL_ID || process.env.TELEGRAM_CHANNEL_USERNAME);
+  const ch = normalizeChannel();
   const explicitSecret = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
   const webhookSecret = explicitSecret
     ? explicitSecret.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64)
@@ -200,32 +210,63 @@ export async function startTelegramVerification(params: {
   };
 }
 
+interface ClaimBonusResult {
+  ok: boolean;
+  status: 'claimed' | 'not_member' | 'already_claimed' | 'invalid_token' | 'error';
+  message: string;
+  creditsGranted?: number;
+}
+
+function parseStartArg(text: string): string | null {
+  const match = text.trim().match(/^\/start(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+  if (!match) return null;
+  return (match[1] || '').trim();
+}
+
 async function claimBonusForTelegramUser(params: {
   rawToken: string;
   telegramUserId: string;
   telegramUsername: string;
   telegramFirstName: string;
   emailLookup?: (userId: string) => Promise<string>;
-}): Promise<{ ok: boolean; message: string; creditsGranted?: number }> {
+}): Promise<ClaimBonusResult> {
   const cfg = getTelegramConfig();
-  if (!cfg.botToken) return { ok: false, message: 'Telegram bot is not configured.' };
+  if (!cfg.botToken) {
+    return { ok: false, status: 'error', message: 'Telegram bot is not configured.' };
+  }
 
   const tokenDoc = await TelegramVerificationToken.findOne({
     tokenHash: hashToken(params.rawToken),
   });
   if (!tokenDoc) {
-    return { ok: false, message: 'Invalid or expired verification link. Request a new link from AIFeedHQ.' };
+    return {
+      ok: false,
+      status: 'invalid_token',
+      message: 'Invalid or expired verification link. Request a new link from AIFeedHQ.',
+    };
   }
   if (tokenDoc.usedAt) {
-    return { ok: false, message: 'This verification link was already used.' };
+    return {
+      ok: false,
+      status: 'invalid_token',
+      message: 'This verification link was already used. Generate a fresh link in your dashboard if needed.',
+    };
   }
   if (tokenDoc.expiresAt.getTime() < Date.now()) {
-    return { ok: false, message: 'Verification link expired. Generate a fresh link in your dashboard.' };
+    return {
+      ok: false,
+      status: 'invalid_token',
+      message: 'Verification link expired. Generate a fresh link in your dashboard.',
+    };
   }
 
   const existingByUser = await TelegramBonusClaim.findOne({ userId: tokenDoc.userId }).lean();
   if (existingByUser) {
-    return { ok: false, message: 'You have already claimed your Free Telegram bonus credits.' };
+    return {
+      ok: false,
+      status: 'already_claimed',
+      message: 'You have already claimed your Free Telegram bonus credits.',
+    };
   }
   const existingByTg = await TelegramBonusClaim.findOne({
     telegramUserId: params.telegramUserId,
@@ -233,29 +274,54 @@ async function claimBonusForTelegramUser(params: {
   if (existingByTg) {
     return {
       ok: false,
+      status: 'already_claimed',
       message: 'This Telegram account has already been used to claim Free credits.',
     };
   }
 
   // Verify live membership in official Telegram channel
   let memberStatus = '';
+  let restrictedIsMember = false;
   try {
-    const member = await callTelegramBotApi<{ status?: string }>(cfg.botToken, 'getChatMember', {
-      chat_id: cfg.channelId,
-      user_id: Number(params.telegramUserId),
-    });
+    const member = await callTelegramBotApi<{ status?: string; is_member?: boolean }>(
+      cfg.botToken,
+      'getChatMember',
+      {
+        chat_id: cfg.channelId,
+        user_id: Number(params.telegramUserId),
+      },
+    );
     memberStatus = String(member?.status || '').toLowerCase();
-  } catch {
+    restrictedIsMember = member?.is_member === true;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    // Telegram returns "user not found" / "PARTICIPANT_ID_INVALID" when the user has never joined
+    if (/user not found|member not found|PARTICIPANT_ID_INVALID/i.test(errMsg)) {
+      return {
+        ok: false,
+        status: 'not_member',
+        message: `Please join ${cfg.channelDisplayHandle} first, then tap "Verify Membership & Claim Credits".`,
+      };
+    }
+    console.error(
+      `[Telegram] getChatMember failed (channelId=${cfg.channelId}, tgUser=${params.telegramUserId}): ${errMsg}`,
+    );
     return {
       ok: false,
-      message: `Please join ${cfg.channelDisplayHandle} first, then tap "Verify Membership".`,
+      status: 'error',
+      message: `Could not verify membership in ${cfg.channelDisplayHandle} (${errMsg}). Please make sure the channel config is valid and the bot is Admin in the channel.`,
     };
   }
 
-  const isMember = ['member', 'administrator', 'creator', 'restricted'].includes(memberStatus);
+  const isMember =
+    memberStatus === 'member' ||
+    memberStatus === 'administrator' ||
+    memberStatus === 'creator' ||
+    (memberStatus === 'restricted' && restrictedIsMember);
   if (!isMember) {
     return {
       ok: false,
+      status: 'not_member',
       message: `You haven't joined ${cfg.channelDisplayHandle} yet. Join the channel first, then click Verify!`,
     };
   }
@@ -282,6 +348,7 @@ async function claimBonusForTelegramUser(params: {
   } catch {
     return {
       ok: false,
+      status: 'already_claimed',
       message: 'Bonus already claimed for this account or Telegram ID.',
     };
   }
@@ -312,6 +379,7 @@ async function claimBonusForTelegramUser(params: {
 
   return {
     ok: true,
+    status: 'claimed',
     creditsGranted: bonusCredits,
     message: `Verified! ${bonusCredits} Free AI credits have been added to your AIFeedHQ workspace.`,
   };
@@ -337,23 +405,69 @@ export async function handleTelegramWebhookUpdate(params: {
   const message = params.update.message as Record<string, unknown> | undefined;
   if (message && typeof message.text === 'string') {
     const chat = message.chat as { id?: number | string } | undefined;
-    const text = message.text.trim();
-    if (chat?.id && text.startsWith('/start')) {
-      const arg = text.slice('/start'.length).trim();
-      if (arg.startsWith(VERIFY_START_PREFIX)) {
-        const rawToken = arg.slice(VERIFY_START_PREFIX.length).trim();
-        await callTelegramBotApi(cfg.botToken, 'sendMessage', {
-          chat_id: chat.id,
-          parse_mode: 'HTML',
-          text: `Welcome to <b>AIFeedHQ</b>!\n\n1. Join our official channel: ${escapeHtml(cfg.channelDisplayHandle)}\n2. Tap <b>Verify Membership</b> below to unlock your Free AI credits.`,
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: `Join ${cfg.channelDisplayHandle}`, url: cfg.channelUrl }],
-              [{ text: 'Verify Membership & Claim Credits', callback_data: `${VERIFY_CALLBACK_PREFIX}${rawToken}` }],
-            ],
-          },
-        }).catch(() => undefined);
+    const from = message.from as { id?: number | string; username?: string; first_name?: string } | undefined;
+    const startArg = parseStartArg(message.text);
+    if (chat?.id && startArg !== null) {
+      if (startArg.startsWith(VERIFY_START_PREFIX)) {
+        const rawToken = startArg.slice(VERIFY_START_PREFIX.length).trim();
+        const tgUserId = from?.id ? String(from.id) : '';
+        if (rawToken && tgUserId) {
+          // Immediately check membership: if already joined, grant credits right away!
+          const result = await claimBonusForTelegramUser({
+            rawToken,
+            telegramUserId: tgUserId,
+            telegramUsername: from?.username || '',
+            telegramFirstName: from?.first_name || '',
+            emailLookup: params.emailLookup,
+          });
+
+          if (result.ok) {
+            await callTelegramBotApi(cfg.botToken, 'sendMessage', {
+              chat_id: chat.id,
+              parse_mode: 'HTML',
+              text: `<b>Verified!</b>\n\n+${result.creditsGranted} Free AI credits have been unlocked for your AIFeedHQ workspace.`,
+              reply_markup: {
+                inline_keyboard: [[{ text: 'Open AIFeedHQ Dashboard', url: getAppDashboardUrl() }]],
+              },
+            }).catch(() => undefined);
+          } else if (result.status === 'not_member') {
+            await callTelegramBotApi(cfg.botToken, 'sendMessage', {
+              chat_id: chat.id,
+              parse_mode: 'HTML',
+              text: `Welcome to <b>AIFeedHQ</b>!\n\n1. Join our official channel: <b>${escapeHtml(cfg.channelDisplayHandle)}</b>\n2. Tap <b>Verify Membership & Claim Credits</b> right after joining.`,
+              reply_markup: {
+                inline_keyboard: [
+                  [{ text: `Join ${cfg.channelDisplayHandle}`, url: cfg.channelUrl }],
+                  [
+                    {
+                      text: 'Verify Membership & Claim Credits',
+                      callback_data: `${VERIFY_CALLBACK_PREFIX}${rawToken}`,
+                    },
+                  ],
+                ],
+              },
+            }).catch(() => undefined);
+          } else {
+            await callTelegramBotApi(cfg.botToken, 'sendMessage', {
+              chat_id: chat.id,
+              text: result.message,
+              reply_markup: {
+                inline_keyboard: [[{ text: 'Open AIFeedHQ Dashboard', url: getAppDashboardUrl() }]],
+              },
+            }).catch(() => undefined);
+          }
+          return { handled: true };
+        }
       }
+
+      await callTelegramBotApi(cfg.botToken, 'sendMessage', {
+        chat_id: chat.id,
+        parse_mode: 'HTML',
+        text: `Welcome to <b>AIFeedHQ Verify</b>!\n\nTo unlock your Free AI credits, click <b>Verify via Telegram</b> from your AIFeedHQ Dashboard.`,
+        reply_markup: {
+          inline_keyboard: [[{ text: 'Open AIFeedHQ Dashboard', url: getAppDashboardUrl() }]],
+        },
+      }).catch(() => undefined);
       return { handled: true };
     }
   }
@@ -381,9 +495,25 @@ export async function handleTelegramWebhookUpdate(params: {
     }).catch(() => undefined);
 
     if (msg?.chat?.id) {
+      const replyMarkup = result.ok
+        ? { inline_keyboard: [[{ text: 'Open AIFeedHQ Dashboard', url: getAppDashboardUrl() }]] }
+        : result.status === 'not_member'
+          ? {
+              inline_keyboard: [
+                [{ text: `Join ${cfg.channelDisplayHandle}`, url: cfg.channelUrl }],
+                [
+                  {
+                    text: 'Verify Membership & Claim Credits',
+                    callback_data: `${VERIFY_CALLBACK_PREFIX}${rawToken}`,
+                  },
+                ],
+              ],
+            }
+          : undefined;
       await callTelegramBotApi(cfg.botToken, 'sendMessage', {
         chat_id: msg.chat.id,
         text: result.message,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       }).catch(() => undefined);
     }
     return { handled: true };
@@ -397,17 +527,54 @@ export async function getAdminTelegramWebhookInfo() {
   if (!cfg.botToken) {
     return {
       configured: false,
+      channelId: cfg.channelId,
       channelUsername: cfg.channelDisplayHandle,
       channelUrl: cfg.channelUrl,
       webhookInfo: null,
+      channelDiagnostic: null,
     };
   }
   const info = await callTelegramBotApi<Record<string, unknown>>(cfg.botToken, 'getWebhookInfo');
+  let channelDiagnostic: Record<string, unknown> = { channelId: cfg.channelId };
+  try {
+    const me = await callTelegramBotApi<{ id?: number; username?: string }>(cfg.botToken, 'getMe');
+    channelDiagnostic.botUsername = me?.username ? `@${me.username}` : null;
+    try {
+      const chat = await callTelegramBotApi<{ id?: number; title?: string; username?: string; type?: string }>(
+        cfg.botToken,
+        'getChat',
+        { chat_id: cfg.channelId },
+      );
+      channelDiagnostic = {
+        ...channelDiagnostic,
+        chatResolved: true,
+        chatNumericId: chat?.id ?? null,
+        chatTitle: chat?.title ?? null,
+        chatUsername: chat?.username ? `@${chat.username}` : null,
+        chatType: chat?.type ?? null,
+      };
+      if (me?.id) {
+        const botMember = await callTelegramBotApi<{ status?: string }>(cfg.botToken, 'getChatMember', {
+          chat_id: cfg.channelId,
+          user_id: me.id,
+        });
+        channelDiagnostic.botStatusInChannel = botMember?.status ?? null;
+      }
+    } catch (chatErr) {
+      channelDiagnostic.chatResolved = false;
+      channelDiagnostic.channelError = chatErr instanceof Error ? chatErr.message : String(chatErr);
+    }
+  } catch (meErr) {
+    channelDiagnostic.botError = meErr instanceof Error ? meErr.message : String(meErr);
+  }
+
   return {
     configured: true,
+    channelId: cfg.channelId,
     channelUsername: cfg.channelDisplayHandle,
     channelUrl: cfg.channelUrl,
     webhookInfo: info,
+    channelDiagnostic,
   };
 }
 
