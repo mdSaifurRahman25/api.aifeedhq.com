@@ -55,7 +55,11 @@ export async function recordAuditLog(params: {
   });
 }
 
-export async function listTenantsForAdmin(search?: string) {
+export async function listTenantsForAdmin(
+  search?: string,
+  page = 1,
+  limit = 20,
+) {
   const filter: Record<string, unknown> = {};
   const q = search?.trim();
   if (q) {
@@ -82,7 +86,16 @@ export async function listTenantsForAdmin(search?: string) {
     ];
   }
 
-  const tenants = await Tenant.find(filter).sort({ createdAt: -1 }).limit(50);
+  const safePage = Math.max(1, Math.round(page || 1));
+  const safeLimit = Math.min(100, Math.max(1, Math.round(limit || 20)));
+
+  const [tenants, totalCount] = await Promise.all([
+    Tenant.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit),
+    Tenant.countDocuments(filter),
+  ]);
 
   const items = await Promise.all(
     tenants.map(async (tenant) => {
@@ -101,7 +114,15 @@ export async function listTenantsForAdmin(search?: string) {
     }),
   );
 
-  return items;
+  return {
+    tenants: items,
+    pagination: {
+      page: safePage,
+      limit: safeLimit,
+      totalCount,
+      totalPages: Math.max(1, Math.ceil(totalCount / safeLimit)),
+    },
+  };
 }
 
 export async function getTenantDiagnostics(tenantId: string) {
@@ -232,14 +253,28 @@ export async function updateTenantStatus(params: {
   });
 }
 
-export async function listAuditLogs(limit = 50) {
-  const logs = await AuditLog.find({})
-    .sort({ createdAt: -1 })
-    .limit(Math.min(100, Math.max(1, limit)));
-  return logs.map(serializeAuditLogEntry);
+export async function listAuditLogs(limit = 20, page = 1) {
+  const safePage = Math.max(1, Math.round(page || 1));
+  const safeLimit = Math.min(100, Math.max(1, Math.round(limit || 20)));
+  const [logs, totalCount] = await Promise.all([
+    AuditLog.find({})
+      .sort({ createdAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit),
+    AuditLog.countDocuments({}),
+  ]);
+  return {
+    logs: logs.map(serializeAuditLogEntry),
+    pagination: {
+      page: safePage,
+      limit: safeLimit,
+      totalCount,
+      totalPages: Math.max(1, Math.ceil(totalCount / safeLimit)),
+    },
+  };
 }
 
-export async function listPlatformUsers(search?: string) {
+export async function listPlatformUsers(search?: string, page = 1, limit = 20) {
   const users = getDb().collection('user');
   const query: Record<string, unknown> = {};
   const q = search?.trim();
@@ -251,22 +286,40 @@ export async function listPlatformUsers(search?: string) {
     ];
   }
 
-  const docs = await users.find(query).sort({ createdAt: -1 }).limit(50).toArray();
-  return docs.map((doc) => {
-    const record: PlatformUserRecord = {
-      id:
-        typeof doc.id === 'string' && doc.id
-          ? doc.id
-          : doc._id
-            ? String(doc._id)
-            : '',
-      email: typeof doc.email === 'string' ? doc.email.toLowerCase() : '',
-      name: typeof doc.name === 'string' ? doc.name : '',
-      emailVerified: Boolean(doc.emailVerified),
-      platformRole: normalizePlatformRole(doc.platformRole),
-    };
-    return serializePlatformUser(record);
-  });
+  const safePage = Math.max(1, Math.round(page || 1));
+  const safeLimit = Math.min(100, Math.max(1, Math.round(limit || 20)));
+  const [docs, totalCount] = await Promise.all([
+    users
+      .find(query)
+      .sort({ createdAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit)
+      .toArray(),
+    users.countDocuments(query),
+  ]);
+  return {
+    users: docs.map((doc) => {
+      const record: PlatformUserRecord = {
+        id:
+          typeof doc.id === 'string' && doc.id
+            ? doc.id
+            : doc._id
+              ? String(doc._id)
+              : '',
+        email: typeof doc.email === 'string' ? doc.email.toLowerCase() : '',
+        name: typeof doc.name === 'string' ? doc.name : '',
+        emailVerified: Boolean(doc.emailVerified),
+        platformRole: normalizePlatformRole(doc.platformRole),
+      };
+      return serializePlatformUser(record);
+    }),
+    pagination: {
+      page: safePage,
+      limit: safeLimit,
+      totalCount,
+      totalPages: Math.max(1, Math.ceil(totalCount / safeLimit)),
+    },
+  };
 }
 
 export async function updateUserPlatformRole(params: {
@@ -519,12 +572,27 @@ export async function grantTenantCreditsForAdmin(params: {
   };
 }
 
-export async function listRecentCreditGrantsForAdmin(limit = 30) {
-  const logs = await AuditLog.find({
+export async function listRecentCreditGrantsForAdmin(limit = 15, page = 1) {
+  const filter = {
     action: { $in: ['TENANT_CREDITS_GRANTED', 'TENANT_QUOTA_OVERRIDE'] },
-  })
-    .sort({ createdAt: -1 })
-    .limit(Math.min(100, Math.max(1, limit)));
+  };
+  const safePage = Math.max(1, Math.round(page || 1));
+  const safeLimit = Math.min(100, Math.max(1, Math.round(limit || 15)));
+  const [logs, totalCount] = await Promise.all([
+    AuditLog.find(filter)
+      .sort({ createdAt: -1 })
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit),
+    AuditLog.countDocuments(filter),
+  ]);
 
-  return logs.map(serializeAuditLogEntry);
+  return {
+    grants: logs.map(serializeAuditLogEntry),
+    pagination: {
+      page: safePage,
+      limit: safeLimit,
+      totalCount,
+      totalPages: Math.max(1, Math.ceil(totalCount / safeLimit)),
+    },
+  };
 }

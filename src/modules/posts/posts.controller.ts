@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { extractRequestTimeZone } from '../../core/timezone.js';
 import { PostType } from './posts.model.js';
+import { PlannerDurationDays } from './topicPlanner.service.js';
 import {
   cancelQueuedInAppPost,
   executeInstantPostJobs,
@@ -427,19 +428,31 @@ export async function suggestTopicsHandler(req: Request, res: Response): Promise
   try {
     const body = (req.body || {}) as {
       workspaceId?: string;
+      days?: number;
       count?: number;
       preferredTypes?: PostType[];
     };
     const preferredTypes = Array.isArray(body.preferredTypes)
       ? body.preferredTypes.filter((t): t is PostType => VALID_TYPES.has(t))
       : undefined;
-    const items = await suggestWorkspaceTopics({
+    const rawDays = Number(body.days);
+    const days: PlannerDurationDays | undefined =
+      rawDays === 1 || rawDays === 7 || rawDays === 14 || rawDays === 30
+        ? rawDays
+        : undefined;
+    const result = await suggestWorkspaceTopics({
       tenantId: req.tenant!.id,
       workspaceId: body.workspaceId,
+      days,
       count: body.count,
       preferredTypes,
     });
-    sendApiSuccess(req, res, { items });
+    sendApiSuccess(req, res, {
+      items: result.items,
+      days: result.days,
+      totalSlots: result.items.length,
+      historyExcludedCount: result.historyExcludedCount,
+    });
   } catch (err) {
     sendControllerError(res, err, 'Failed to suggest post topics');
   }
@@ -519,8 +532,30 @@ export async function getPostLogsHandler(req: Request, res: Response): Promise<v
       typeof req.query.workspaceId === 'string' ? req.query.workspaceId : undefined;
     const channelId =
       typeof req.query.channelId === 'string' ? req.query.channelId : undefined;
-    const logs = await listPostLogs(req.tenant!.id, workspaceId, channelId);
-    sendApiSuccess(req, res, serializePostLogs(logs, isPlatformTelemetryRole(req)));
+    const status =
+      typeof req.query.status === 'string' ? req.query.status : undefined;
+    const search =
+      typeof req.query.search === 'string' ? req.query.search : undefined;
+    const sort = req.query.sort === 'upcoming' ? 'upcoming' : 'latest';
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const result = await listPostLogs(req.tenant!.id, {
+      workspaceId,
+      channelId,
+      status,
+      search,
+      sort,
+      page,
+      limit,
+    });
+    sendApiSuccess(
+      req,
+      res,
+      serializePostLogs(result.logs, isPlatformTelemetryRole(req), {
+        counts: result.counts,
+        pagination: result.pagination,
+      }),
+    );
   } catch (err) {
     sendControllerError(res, err, 'Failed to load post logs');
   }

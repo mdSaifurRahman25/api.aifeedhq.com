@@ -10,7 +10,14 @@ import { WithdrawalMethod } from './affiliate.model.js';
 
 export async function getAffiliateOverviewHandler(req: Request, res: Response): Promise<void> {
   try {
-    const overview = await getAffiliateOverview(req.auth!.user.id);
+    const commPage = Number(req.query.commPage || 1);
+    const wdPage = Number(req.query.wdPage || 1);
+    const limit = Number(req.query.limit || 15);
+    const overview = await getAffiliateOverview(req.auth!.user.id, {
+      commPage,
+      wdPage,
+      limit,
+    });
     sendApiSuccess(req, res, overview);
   } catch (err) {
     sendControllerError(res, err, 'Failed to load affiliate overview');

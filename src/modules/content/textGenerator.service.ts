@@ -1080,18 +1080,33 @@ export async function generateTopicSuggestionsFromBrain(params: {
   count?: number;
   preferredTypes?: PostType[];
   contentLanguage?: 'bn' | 'en' | 'both';
+  excludeTopics?: string[];
+  batchAngle?: string;
+  requestedSlots?: PostType[];
 }): Promise<SuggestedTopicItem[]> {
   const systemPrompt = buildSystemPrompt(params.brainContent);
-  const count = Math.min(14, Math.max(1, Math.round(params.count || 8)));
+  const count = Math.min(36, Math.max(1, Math.round(params.count || 8)));
   const allowedTypes: PostType[] =
     params.preferredTypes && params.preferredTypes.length > 0
       ? params.preferredTypes
-      : ['Text', 'Image', 'Reel', 'Story', 'Long_Video'];
+      : ['Text', 'Image', 'Carousel', 'Reel', 'Long_Video'];
 
-  const reelMixHint =
-    allowedTypes.includes('Reel') && count >= 4
-      ? 'Include at least 2 strong "Reel" topics (short vertical video explainers for 12:00 PM & 2:30 PM Reels) and vary the remaining formats naturally.'
-      : '';
+  const requestedCounts = new Map<PostType, number>();
+  if (Array.isArray(params.requestedSlots) && params.requestedSlots.length > 0) {
+    for (const t of params.requestedSlots) {
+      requestedCounts.set(t, (requestedCounts.get(t) || 0) + 1);
+    }
+  }
+  const slotMixDirective =
+    requestedCounts.size > 0
+      ? `EXACT FORMAT QUOTA FOR THIS BATCH: Generate these exact counts: ${Array.from(
+          requestedCounts.entries(),
+        )
+          .map(([t, n]) => `${n}x ${t}`)
+          .join(', ')}.`
+      : allowedTypes.includes('Reel') && count >= 4
+        ? 'Include at least 2 strong "Reel" topics (short vertical video explainers) and vary the remaining formats naturally.'
+        : '';
 
   const lang = params.contentLanguage || 'both';
   const languageDirective =
@@ -1101,20 +1116,38 @@ export async function generateTopicSuggestionsFromBrain(params: {
         ? 'STRICT CONTENT LANGUAGE RULE: Write 100% of suggested topics in natural English. Do NOT write Bengali script.'
         : 'STRICT CONTENT LANGUAGE RULE (Bilingual Channel): Generate a balanced mix of standalone Bengali (বাংলা) topics (~50%) and standalone English topics (~50%). Each individual topic must stay cleanly in ONE language (either fully Bengali OR fully English — never mix Bengali and English sentences awkwardly inside the same topic).';
 
+  const cleanExclude = (params.excludeTopics || [])
+    .map((t) => t.trim())
+    .filter(Boolean)
+    .slice(0, 180);
+
+  const excludeDirective =
+    cleanExclude.length > 0
+      ? [
+          'STRICT NO-REPEAT EXCLUSION LIST (NEVER repeat, copy, or lightly paraphrase any of these recent/already-planned topics):',
+          ...cleanExclude.map((t, i) => `- ${i + 1}. ${t}`),
+        ].join('\n')
+      : '';
+
   const userPrompt = [
-    `Generate ${count} engaging, distinct social media post ideas strictly aligned with your brand instructions above.`,
+    `Generate ${count} engaging, distinct social media post ideas STRICTLY LOCKED inside your brand's core niche and Workspace AI Brain above. Never drift outside your niche or produce generic off-brand topics.`,
     `Allowed postType values: ${allowedTypes.join(', ')}`,
     languageDirective,
-    ...(reelMixHint ? [reelMixHint] : []),
+    ...(slotMixDirective ? [slotMixDirective] : []),
+    ...(params.batchAngle ? [`CREATIVE ANGLE FOCUS FOR THIS BATCH: ${params.batchAngle}`] : []),
+    ...(excludeDirective ? ['', excludeDirective] : []),
     '',
     'Return ONLY a JSON object with this exact shape:',
     '{"items": [{"postType": "Reel", "topic": "..."}]}',
   ].join('\n');
 
-  const { content } = await runTextCompletion([
-    { role: 'system', content: systemPrompt },
-    { role: 'user', content: userPrompt },
-  ]);
+  const { content } = await runTextCompletion(
+    [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: userPrompt },
+    ],
+    { timeoutMs: count > 14 ? 75_000 : 45_000 },
+  );
 
   const parsed = parseJsonObject<{
     items?: Array<{ postType?: string; topic?: string }>;

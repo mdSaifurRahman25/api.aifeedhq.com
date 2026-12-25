@@ -36,6 +36,11 @@ import {
   synthesizeReelVoicePreviewAsset,
 } from '../content/content.service.js';
 import {
+  generateZeroRepeatTopics,
+  PlannerDurationDays,
+  recordWorkspaceTopicHistory,
+} from './topicPlanner.service.js';
+import {
   MotionGraphicRenderScene,
   ReelCharacterLayoutPreset,
   ReelColorLook,
@@ -201,8 +206,8 @@ export async function scheduleBulkInAppPosts(params: {
     }
   }
 
-  if (params.items.length === 0 || params.items.length > 30) {
-    throw new AppError('Provide between 1 and 30 posts to queue at once', 400, 'VALIDATION_ERROR');
+  if (params.items.length === 0 || params.items.length > 200) {
+    throw new AppError('Provide between 1 and 200 posts to queue at once', 400, 'VALIDATION_ERROR');
   }
 
   const [workspace, channels] = await Promise.all([
@@ -237,11 +242,11 @@ export async function scheduleBulkInAppPosts(params: {
     }
   }
 
-  const createdJobs: IPostLog[] = [];
+  const docsToInsert: Array<Record<string, unknown>> = [];
   for (const item of params.items) {
     for (const channel of orderedChannels) {
       const postId = `APP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-      const job = await PostLog.create({
+      docsToInsert.push({
         tenantId: params.tenantId,
         userId: params.userId,
         workspaceId: params.workspaceId,
@@ -265,10 +270,18 @@ export async function scheduleBulkInAppPosts(params: {
         workerLockUntil: null,
         attemptCount: 0,
       });
-      await enqueueRedisJobId(job._id.toString());
-      createdJobs.push(job);
     }
   }
+
+  const createdJobs = (await PostLog.insertMany(docsToInsert, { ordered: true })) as unknown as IPostLog[];
+  await Promise.all(createdJobs.map((job) => enqueueRedisJobId(job._id.toString())));
+
+  await recordWorkspaceTopicHistory({
+    tenantId: params.tenantId,
+    workspaceId: params.workspaceId,
+    source: 'post_log',
+    items: params.items.map((i) => ({ postType: i.postType, topic: i.topic })),
+  }).catch(() => undefined);
 
   return createdJobs;
 }
@@ -677,26 +690,26 @@ export async function executeInstantPostJobs(jobs: IPostLog[]): Promise<IPostLog
 }
 
 /**
- * Generates topic & format suggestions from the workspace's active AI Brain (In-App or Google Doc).
+ * Generates zero-repeat topic & format suggestions from the workspace's live AI Brain
+ * and permanent topic history (`PostLog` + `WorkspaceTopicHistory`).
  */
 export async function suggestWorkspaceTopics(params: {
   tenantId: string;
   workspaceId?: string;
+  days?: PlannerDurationDays;
   count?: number;
   preferredTypes?: PostType[];
-}): Promise<SuggestedTopicItem[]> {
+}) {
   const workspace = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
   if (!workspace) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
-  const brain = await resolveWorkspaceBrainContent(workspace, {
+  return generateZeroRepeatTopics({
     tenantId: params.tenantId,
-  });
-  return generateTopicSuggestionsFromBrain({
-    brainContent: brain.content,
+    workspace,
+    days: params.days,
     count: params.count,
     preferredTypes: params.preferredTypes,
-    contentLanguage: workspace.contentLanguage || 'both',
   });
 }
 
@@ -1539,31 +1552,106 @@ function attachChannelNames<
   }));
 }
 
+export interface ListPostLogsOptions {
+  workspaceId?: string;
+  channelId?: string;
+  status?: string;
+  search?: string;
+  sort?: 'latest' | 'upcoming';
+  page?: number;
+  limit?: number;
+}
+
 export async function listPostLogs(
   tenantId: string,
-  workspaceId?: string,
-  channelId?: string,
+  options: ListPostLogsOptions = {},
 ) {
-  const filter: Record<string, unknown> = { tenantId };
+  const baseFilter: Record<string, unknown> = { tenantId };
   const channelFilter: Record<string, unknown> = { tenantId };
-  if (workspaceId && workspaceId.trim()) {
-    filter.workspaceId = workspaceId.trim();
-    channelFilter.workspaceId = workspaceId.trim();
+  if (options.workspaceId?.trim()) {
+    const wsId = options.workspaceId.trim();
+    baseFilter.workspaceId = wsId;
+    channelFilter.workspaceId = wsId;
   }
-  if (channelId && channelId.trim()) {
-    filter.channelId = channelId.trim();
+  if (options.channelId?.trim()) {
+    const chIds = options.channelId
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (chIds.length === 1) {
+      baseFilter.channelId = chIds[0];
+    } else if (chIds.length > 1) {
+      baseFilter.channelId = { $in: chIds };
+    }
   }
-  const [logs, channels] = await Promise.all([
-    PostLog.find(filter)
-      .sort({ scheduledTime: -1, createdAt: -1 })
-      .limit(50)
+
+  const queryFilter: Record<string, unknown> = { ...baseFilter };
+  const cleanStatus = options.status?.trim();
+  if (cleanStatus && cleanStatus !== 'ALL') {
+    queryFilter.status = cleanStatus;
+  }
+  const cleanSearch = options.search?.trim();
+  if (cleanSearch) {
+    const escaped = cleanSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    queryFilter.$or = [
+      { topic: { $regex: escaped, $options: 'i' } },
+      { postType: { $regex: escaped, $options: 'i' } },
+      { platform: { $regex: escaped, $options: 'i' } },
+      { postId: { $regex: escaped, $options: 'i' } },
+      { fbPostId: { $regex: escaped, $options: 'i' } },
+    ];
+  }
+
+  const safePage = Math.max(1, Math.round(options.page || 1));
+  const safeLimit = Math.min(100, Math.max(1, Math.round(options.limit || 20)));
+  const sortObj: Record<string, 1 | -1> =
+    options.sort === 'upcoming'
+      ? { scheduledTime: 1, createdAt: -1 }
+      : { scheduledTime: -1, createdAt: -1 };
+
+  const [logs, channels, totalCount, statusFacets] = await Promise.all([
+    PostLog.find(queryFilter)
+      .sort(sortObj)
+      .skip((safePage - 1) * safeLimit)
+      .limit(safeLimit)
       .lean(),
     SocialChannel.find(channelFilter)
       .select('displayName externalAccountId')
       .lean(),
+    PostLog.countDocuments(queryFilter),
+    PostLog.aggregate<{ _id: string; count: number }>([
+      { $match: baseFilter },
+      { $group: { _id: '$status', count: { $sum: 1 } } },
+    ]),
   ]);
 
-  return attachChannelNames(logs, channels);
+  const counts = {
+    all: 0,
+    QUEUED: 0,
+    Scheduled: 0,
+    Published: 0,
+    Failed: 0,
+    Processing: 0,
+  };
+  for (const row of statusFacets) {
+    counts.all += row.count;
+    if (row._id === 'QUEUED') counts.QUEUED = row.count;
+    else if (row._id === 'Scheduled') counts.Scheduled = row.count;
+    else if (row._id === 'Published') counts.Published = row.count;
+    else if (row._id === 'Failed') counts.Failed = row.count;
+    else if (row._id === 'Processing') counts.Processing = row.count;
+  }
+
+  return {
+    logs: attachChannelNames(logs, channels),
+    counts,
+    pagination: {
+      page: safePage,
+      limit: safeLimit,
+      totalCount,
+      totalPages: Math.max(1, Math.ceil(totalCount / safeLimit)),
+    },
+  };
 }
 
 export interface FormatCountBucket {

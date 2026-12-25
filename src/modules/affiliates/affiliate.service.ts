@@ -176,25 +176,53 @@ export async function recordAffiliateCommissionForPayment(paymentId: string): Pr
   }
 }
 
-export async function getAffiliateOverview(userId: string) {
+export async function getAffiliateOverview(
+  userId: string,
+  options?: { commPage?: number; wdPage?: number; limit?: number },
+) {
   const affiliate = await Affiliate.findOne({ userId }).lean();
   if (!affiliate) {
     return { enrolled: false, affiliate: null, minWithdrawalBdt: WITHDRAWAL_MINIMUM_BDT };
   }
 
   const affId = affiliate._id.toString();
-  const [referralsCount, convertedCount, commissions, withdrawals] = await Promise.all([
+  const safeLimit = Math.min(100, Math.max(1, Math.round(options?.limit || 15)));
+  const commPage = Math.max(1, Math.round(options?.commPage || 1));
+  const wdPage = Math.max(1, Math.round(options?.wdPage || 1));
+
+  const [
+    referralsCount,
+    convertedCount,
+    commTotal,
+    wdTotal,
+    commissions,
+    withdrawals,
+    allCommStats,
+  ] = await Promise.all([
     Referral.countDocuments({ affiliateId: affId }),
     Referral.countDocuments({ affiliateId: affId, status: 'converted' }),
-    Commission.find({ affiliateId: affId }).sort({ createdAt: -1 }).limit(50).lean(),
-    Withdrawal.find({ affiliateId: affId }).sort({ createdAt: -1 }).limit(30).lean(),
+    Commission.countDocuments({ affiliateId: affId }),
+    Withdrawal.countDocuments({ affiliateId: affId }),
+    Commission.find({ affiliateId: affId })
+      .sort({ createdAt: -1 })
+      .skip((commPage - 1) * safeLimit)
+      .limit(safeLimit)
+      .lean(),
+    Withdrawal.find({ affiliateId: affId })
+      .sort({ createdAt: -1 })
+      .skip((wdPage - 1) * safeLimit)
+      .limit(safeLimit)
+      .lean(),
+    Commission.find({ affiliateId: affId })
+      .select('status withdrawalId commissionAmountBdt')
+      .lean(),
   ]);
 
   let pendingBdt = 0;
   let approvedAvailableBdt = 0;
   let paidBdt = 0;
 
-  for (const c of commissions) {
+  for (const c of allCommStats) {
     if (c.status === 'pending') pendingBdt += c.commissionAmountBdt;
     else if (c.status === 'approved' && !c.withdrawalId) approvedAvailableBdt += c.commissionAmountBdt;
     else if (c.status === 'paid') paidBdt += c.commissionAmountBdt;
@@ -237,6 +265,18 @@ export async function getAffiliateOverview(userId: string) {
       requestedAt: w.requestedAt,
       processedAt: w.processedAt,
     })),
+    commissionsPagination: {
+      page: commPage,
+      limit: safeLimit,
+      totalCount: commTotal,
+      totalPages: Math.max(1, Math.ceil(commTotal / safeLimit)),
+    },
+    withdrawalsPagination: {
+      page: wdPage,
+      limit: safeLimit,
+      totalCount: wdTotal,
+      totalPages: Math.max(1, Math.ceil(wdTotal / safeLimit)),
+    },
   };
 }
 
@@ -297,12 +337,38 @@ export async function requestAffiliateWithdrawal(params: {
   return withdrawal;
 }
 
-export async function listAdminAffiliateDashboard() {
-  const [affiliates, commissions, withdrawals] = await Promise.all([
-    Affiliate.find({}).sort({ createdAt: -1 }).limit(100).lean(),
-    Commission.find({}).sort({ createdAt: -1 }).limit(100).lean(),
-    Withdrawal.find({}).sort({ createdAt: -1 }).limit(100).lean(),
-  ]);
+export async function listAdminAffiliateDashboard(options?: {
+  affPage?: number;
+  commPage?: number;
+  wdPage?: number;
+  limit?: number;
+}) {
+  const safeLimit = Math.min(100, Math.max(1, Math.round(options?.limit || 20)));
+  const affPage = Math.max(1, Math.round(options?.affPage || 1));
+  const commPage = Math.max(1, Math.round(options?.commPage || 1));
+  const wdPage = Math.max(1, Math.round(options?.wdPage || 1));
+
+  const [affTotal, commTotal, wdTotal, affiliates, commissions, withdrawals] =
+    await Promise.all([
+      Affiliate.countDocuments({}),
+      Commission.countDocuments({}),
+      Withdrawal.countDocuments({}),
+      Affiliate.find({})
+        .sort({ createdAt: -1 })
+        .skip((affPage - 1) * safeLimit)
+        .limit(safeLimit)
+        .lean(),
+      Commission.find({})
+        .sort({ createdAt: -1 })
+        .skip((commPage - 1) * safeLimit)
+        .limit(safeLimit)
+        .lean(),
+      Withdrawal.find({})
+        .sort({ createdAt: -1 })
+        .skip((wdPage - 1) * safeLimit)
+        .limit(safeLimit)
+        .lean(),
+    ]);
 
   return {
     affiliates: affiliates.map((a) => ({
@@ -336,6 +402,24 @@ export async function listAdminAffiliateDashboard() {
       requestedAt: w.requestedAt,
       processedAt: w.processedAt,
     })),
+    affiliatesPagination: {
+      page: affPage,
+      limit: safeLimit,
+      totalCount: affTotal,
+      totalPages: Math.max(1, Math.ceil(affTotal / safeLimit)),
+    },
+    commissionsPagination: {
+      page: commPage,
+      limit: safeLimit,
+      totalCount: commTotal,
+      totalPages: Math.max(1, Math.ceil(commTotal / safeLimit)),
+    },
+    withdrawalsPagination: {
+      page: wdPage,
+      limit: safeLimit,
+      totalCount: wdTotal,
+      totalPages: Math.max(1, Math.ceil(wdTotal / safeLimit)),
+    },
   };
 }
 

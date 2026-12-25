@@ -58,8 +58,10 @@ export async function listAdminTenantsHandler(
 ): Promise<void> {
   try {
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-    const tenants = await listTenantsForAdmin(search);
-    sendApiSuccess(req, res, { tenants });
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const data = await listTenantsForAdmin(search, page, limit);
+    sendApiSuccess(req, res, data);
   } catch (err) {
     sendControllerError(res, err, 'Failed to list organizations');
   }
@@ -116,9 +118,10 @@ export async function updateTenantStatusHandler(
 
 export async function listAuditLogsHandler(req: Request, res: Response): Promise<void> {
   try {
-    const limit = Number(req.query.limit) || 50;
-    const logs = await listAuditLogs(limit);
-    sendApiSuccess(req, res, { logs });
+    const limit = Number(req.query.limit) || 20;
+    const page = Number(req.query.page) || 1;
+    const data = await listAuditLogs(limit, page);
+    sendApiSuccess(req, res, data);
   } catch (err) {
     sendControllerError(res, err, 'Failed to load audit logs');
   }
@@ -130,8 +133,10 @@ export async function listPlatformUsersHandler(
 ): Promise<void> {
   try {
     const search = typeof req.query.search === 'string' ? req.query.search : undefined;
-    const users = await listPlatformUsers(search);
-    sendApiSuccess(req, res, { users });
+    const page = Number(req.query.page || 1);
+    const limit = Number(req.query.limit || 20);
+    const data = await listPlatformUsers(search, page, limit);
+    sendApiSuccess(req, res, data);
   } catch (err) {
     sendControllerError(res, err, 'Failed to load platform users');
   }
@@ -219,9 +224,10 @@ export async function listRecentCreditGrantsHandler(
   res: Response,
 ): Promise<void> {
   try {
-    const limit = Number(req.query.limit) || 30;
-    const grants = await listRecentCreditGrantsForAdmin(limit);
-    sendApiSuccess(req, res, { grants });
+    const limit = Number(req.query.limit) || 15;
+    const page = Number(req.query.page) || 1;
+    const data = await listRecentCreditGrantsForAdmin(limit, page);
+    sendApiSuccess(req, res, data);
   } catch (err) {
     sendControllerError(res, err, 'Failed to load recent credit grants');
   }
@@ -488,7 +494,11 @@ export async function updateCouponAdminHandler(req: Request, res: Response): Pro
 
 export async function listAffiliatesAdminHandler(req: Request, res: Response): Promise<void> {
   try {
-    const data = await listAdminAffiliateDashboard();
+    const affPage = Number(req.query.affPage || 1);
+    const commPage = Number(req.query.commPage || 1);
+    const wdPage = Number(req.query.wdPage || 1);
+    const limit = Number(req.query.limit || 20);
+    const data = await listAdminAffiliateDashboard({ affPage, commPage, wdPage, limit });
     sendApiSuccess(req, res, data);
   } catch (err) {
     sendControllerError(res, err, 'Failed to load affiliate dashboard');
