@@ -696,9 +696,11 @@ export async function executeInstantPostJobs(jobs: IPostLog[]): Promise<IPostLog
 export async function suggestWorkspaceTopics(params: {
   tenantId: string;
   workspaceId?: string;
-  days?: PlannerDurationDays;
+  days?: number;
+  dayOffset?: number;
   count?: number;
   preferredTypes?: PostType[];
+  excludeTopics?: string[];
 }) {
   const workspace = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
   if (!workspace) {
@@ -708,8 +710,10 @@ export async function suggestWorkspaceTopics(params: {
     tenantId: params.tenantId,
     workspace,
     days: params.days,
+    dayOffset: params.dayOffset,
     count: params.count,
     preferredTypes: params.preferredTypes,
+    excludeTopics: params.excludeTopics,
   });
 }
 

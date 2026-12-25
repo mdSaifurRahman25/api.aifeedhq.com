@@ -1075,6 +1075,17 @@ export interface SuggestedTopicItem {
 /**
  * Generates topic & format suggestions strictly aligned with the user's live AI Brain.
  */
+function cleanSuggestedTopicTitle(raw: string): string {
+  let clean = raw.trim();
+  const prefixRe =
+    /^(?:english|bengali|bangla|বাংলা|ইংরেজি|reel\s*script|reels?|image|photo|carousel|long[_\s]*video|video|story|text|post|ছবি|রিলস?|ভিডিও|টেক্সট|পোস্ট)\s*[:\-–—]\s*/i;
+  for (let i = 0; i < 3; i += 1) {
+    if (!prefixRe.test(clean)) break;
+    clean = clean.replace(prefixRe, '').trim();
+  }
+  return clean;
+}
+
 export async function generateTopicSuggestionsFromBrain(params: {
   brainContent: string;
   count?: number;
@@ -1133,6 +1144,7 @@ export async function generateTopicSuggestionsFromBrain(params: {
     `Generate ${count} engaging, distinct social media post ideas STRICTLY LOCKED inside your brand's core niche and Workspace AI Brain above. Never drift outside your niche or produce generic off-brand topics.`,
     `Allowed postType values: ${allowedTypes.join(', ')}`,
     languageDirective,
+    'Do NOT add language or format prefix labels such as "English:", "বাংলা:", "Reel Script:", "Image:", or "ছবি:" — write ONLY the clean standalone topic headline itself.',
     ...(slotMixDirective ? [slotMixDirective] : []),
     ...(params.batchAngle ? [`CREATIVE ANGLE FOCUS FOR THIS BATCH: ${params.batchAngle}`] : []),
     ...(excludeDirective ? ['', excludeDirective] : []),
@@ -1146,7 +1158,7 @@ export async function generateTopicSuggestionsFromBrain(params: {
       { role: 'system', content: systemPrompt },
       { role: 'user', content: userPrompt },
     ],
-    { timeoutMs: count > 14 ? 75_000 : 45_000 },
+    { timeoutMs: 38_000 },
   );
 
   const parsed = parseJsonObject<{
@@ -1163,7 +1175,8 @@ export async function generateTopicSuggestionsFromBrain(params: {
   ]);
   const results: SuggestedTopicItem[] = [];
   for (const item of parsed.items || []) {
-    const cleanTopic = typeof item.topic === 'string' ? item.topic.trim() : '';
+    const cleanTopic =
+      typeof item.topic === 'string' ? cleanSuggestedTopicTitle(item.topic) : '';
     if (!cleanTopic) continue;
     const rawType = (item.postType || 'Text').trim() as PostType;
     const postType: PostType = validSet.has(rawType) ? rawType : allowedTypes[0] || 'Text';

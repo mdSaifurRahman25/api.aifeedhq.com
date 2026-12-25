@@ -2,7 +2,6 @@ import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { extractRequestTimeZone } from '../../core/timezone.js';
 import { PostType } from './posts.model.js';
-import { PlannerDurationDays } from './topicPlanner.service.js';
 import {
   cancelQueuedInAppPost,
   executeInstantPostJobs,
@@ -429,23 +428,36 @@ export async function suggestTopicsHandler(req: Request, res: Response): Promise
     const body = (req.body || {}) as {
       workspaceId?: string;
       days?: number;
+      dayOffset?: number;
       count?: number;
       preferredTypes?: PostType[];
+      excludeTopics?: string[];
     };
     const preferredTypes = Array.isArray(body.preferredTypes)
       ? body.preferredTypes.filter((t): t is PostType => VALID_TYPES.has(t))
       : undefined;
     const rawDays = Number(body.days);
-    const days: PlannerDurationDays | undefined =
-      rawDays === 1 || rawDays === 7 || rawDays === 14 || rawDays === 30
-        ? rawDays
+    const days =
+      Number.isFinite(rawDays) && rawDays >= 1
+        ? Math.min(30, Math.round(rawDays))
         : undefined;
+    const rawDayOffset = Number(body.dayOffset);
+    const dayOffset =
+      Number.isFinite(rawDayOffset) && rawDayOffset >= 0
+        ? Math.round(rawDayOffset)
+        : undefined;
+    const excludeTopics = Array.isArray(body.excludeTopics)
+      ? body.excludeTopics.filter((t): t is string => typeof t === 'string')
+      : undefined;
+
     const result = await suggestWorkspaceTopics({
       tenantId: req.tenant!.id,
       workspaceId: body.workspaceId,
       days,
+      dayOffset,
       count: body.count,
       preferredTypes,
+      excludeTopics,
     });
     sendApiSuccess(req, res, {
       items: result.items,

@@ -420,6 +420,106 @@ test('30-day (180-post) zero-repeat AI schedule + DB topic history + 180-post bu
     assert.equal(inboxP2.json.data.counts.comment, 15);
     assert.equal(inboxP2.json.data.counts.message, 15);
     assert.equal(inboxP2.json.data.pagination.totalPages, 2);
+
+    // 5. Verify chunked dayOffset generation (Days 1-5 + Days 6-10) with prefix stripping & excludeTopics
+    let chunkCall = 0;
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === 'string'
+          ? input
+          : input instanceof URL
+            ? input.toString()
+            : input.url;
+      if (url.startsWith(baseUrl)) {
+        return originalFetch(input, init);
+      }
+      if (url.includes('openrouter.ai/api/v1/chat/completions')) {
+        chunkCall += 1;
+        // Inject format/language prefixes and partial word overlap across a narrow finance topic
+        const items = Array.from({ length: 34 }, (_, idx) => ({
+          postType: (['Reel', 'Reel', 'Long_Video', 'Image', 'Image', 'Text'] as PostType[])[idx % 6],
+          topic:
+            idx % 2 === 0
+              ? `English: Reel Script: Mutual Fund Tax Tip Batch${chunkCall} Angle${idx + 1} ${crypto.randomBytes(2).toString('hex')}`
+              : `বাংলা: ছবি: ব্যক্তিগত বাজেট কৌশল ধাপ${chunkCall} অংশ${idx + 1} ${crypto.randomBytes(2).toString('hex')}`,
+        }));
+        return new Response(
+          JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ items }) } }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }) as typeof fetch;
+
+    const chunk1 = await apiRequest<{
+      ok: boolean;
+      data: {
+        items: Array<{ dayNumber?: number; postType: PostType; topic: string }>;
+        days: number;
+      };
+    }>('/api/v1/posts/suggest-topics', {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        days: 5,
+        dayOffset: 0,
+        preferredTypes: ['Text', 'Image', 'Carousel', 'Reel', 'Long_Video'],
+      },
+    });
+    assert.equal(chunk1.status, 200, chunk1.rawText);
+    assert.equal(chunk1.json.data.items.length, 30);
+    assert.equal(chunk1.json.data.items[0].dayNumber, 1);
+    assert.equal(chunk1.json.data.items[29].dayNumber, 5);
+    assert.equal(chunk1.json.data.items.some((it) => it.postType === 'Long_Video'), true);
+    for (const it of chunk1.json.data.items) {
+      assert.equal(
+        /^(?:english|bengali|bangla|বাংলা|reel\s*script|image|ছবি)\s*:/i.test(it.topic),
+        false,
+        `Prefix label should be stripped: ${it.topic}`,
+      );
+    }
+
+    const chunk2 = await apiRequest<{
+      ok: boolean;
+      data: {
+        items: Array<{ dayNumber?: number; postType: PostType; topic: string }>;
+        days: number;
+      };
+    }>('/api/v1/posts/suggest-topics', {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        days: 5,
+        dayOffset: 5,
+        preferredTypes: ['Text', 'Image', 'Carousel', 'Reel', 'Long_Video'],
+        excludeTopics: chunk1.json.data.items.map((it) => it.topic),
+      },
+    });
+    assert.equal(chunk2.status, 200, chunk2.rawText);
+    assert.equal(chunk2.json.data.items.length, 30);
+    assert.equal(chunk2.json.data.items[0].dayNumber, 6);
+    assert.equal(chunk2.json.data.items[29].dayNumber, 10);
+    // Day 6 is even (0-indexed dayIndex=5 => Carousel), confirming dayOffset shifts odd/even cadence
+    const day6Formats = chunk2.json.data.items
+      .filter((it) => it.dayNumber === 6)
+      .map((it) => it.postType);
+    assert.equal(day6Formats.includes('Carousel'), true);
+    assert.equal(day6Formats.includes('Long_Video'), false);
+
+    const chunk1Set = new Set(chunk1.json.data.items.map((it) => normalizeTopicText(it.topic)));
+    for (const it of chunk2.json.data.items) {
+      assert.equal(
+        chunk1Set.has(normalizeTopicText(it.topic)),
+        false,
+        `Chunk 2 repeated a Chunk 1 excluded topic: ${it.topic}`,
+      );
+    }
   } finally {
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
     else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;

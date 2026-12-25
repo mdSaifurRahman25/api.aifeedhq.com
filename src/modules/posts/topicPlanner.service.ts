@@ -13,15 +13,18 @@ export interface PlannedTopicItem {
 }
 
 const STOPWORDS = new Set([
-  // English stopwords
+  // English stopwords & format/language labels
   'the', 'and', 'for', 'with', 'that', 'this', 'from', 'your', 'you', 'are', 'how', 'why',
   'what', 'when', 'where', 'who', 'into', 'about', 'using', 'make', 'more', 'best', 'tips',
   'guide', 'ways', 'things', 'every', 'before', 'after', 'over', 'under', 'only', 'just',
   'will', 'can', 'not', 'have', 'has', 'had', 'their', 'they', 'them', 'there', 'here',
-  // Bengali stopwords
+  'english', 'bengali', 'bangla', 'reel', 'reels', 'script', 'image', 'photo', 'video',
+  'carousel', 'text', 'post',
+  // Bengali stopwords & format/language labels
   'এই', 'এবং', 'আর', 'ও', 'কীভাবে', 'কিভাবে', 'কেন', 'কী', 'কি', 'জন্য', 'থেকে', 'নিয়ে',
   'করবেন', 'করে', 'করুন', 'করা', 'হয়', 'হবে', 'হলো', 'না', 'নয়', 'আপনার', 'আপনি', 'আমার',
   'আমাদের', 'একটি', 'সহজ', 'সেরা', 'টিপস', 'গাইড', 'জানুন', 'দেখুন', 'সম্পর্কে', 'সাথে', 'মধ্যে',
+  'বাংলা', 'ইংরেজি', 'ছবি', 'রিল', 'রিলস', 'ভিডিও', 'টেক্সট', 'পোস্ট',
 ]);
 
 const CONTENT_PILLAR_ANGLES: readonly string[] = [
@@ -71,6 +74,7 @@ export function toTopicIndexEntry(topic: string): TopicIndexEntry {
 export function isTopicTooSimilar(
   candidate: string,
   existing: TopicIndexEntry[],
+  mode: 'strict' | 'relaxed' = 'strict',
 ): boolean {
   const cand = toTopicIndexEntry(candidate);
   if (!cand.normalized) return true;
@@ -97,7 +101,9 @@ export function isTopicTooSimilar(
       const jaccard = unionSize > 0 ? overlap / unionSize : 0;
       const containment = minSize > 0 ? overlap / minSize : 0;
 
-      if (jaccard >= 0.56 || (minSize >= 3 && containment >= 0.68)) {
+      if (mode === 'relaxed') {
+        if (jaccard >= 0.8) return true;
+      } else if (jaccard >= 0.62 || (minSize >= 4 && containment >= 0.75)) {
         return true;
       }
     }
@@ -224,9 +230,11 @@ export async function recordWorkspaceTopicHistory(params: {
 export async function generateZeroRepeatTopics(params: {
   tenantId: string;
   workspace: IWorkspaceConfig;
-  days?: PlannerDurationDays;
+  days?: number;
+  dayOffset?: number;
   count?: number;
   preferredTypes?: PostType[];
+  excludeTopics?: string[];
 }): Promise<{
   items: PlannedTopicItem[];
   days: number;
@@ -244,7 +252,13 @@ export async function generateZeroRepeatTopics(params: {
       : undefined;
 
   const rollingEntries: TopicIndexEntry[] = [...historyEntries];
-  const historyExcludedCount = historyEntries.length;
+  if (Array.isArray(params.excludeTopics)) {
+    for (const extra of params.excludeTopics) {
+      const entry = toTopicIndexEntry(extra);
+      if (entry.normalized) rollingEntries.unshift(entry);
+    }
+  }
+  const historyExcludedCount = rollingEntries.length;
 
   // Legacy single-batch mode when days is omitted and count <= 14
   if (!params.days && params.count && params.count <= 14) {
@@ -281,21 +295,20 @@ export async function generateZeroRepeatTopics(params: {
     };
   }
 
-  const resolvedDays: PlannerDurationDays =
-    params.days === 30 || params.days === 14 || params.days === 7 || params.days === 1
-      ? params.days
-      : 1;
+  const resolvedDays = Math.min(30, Math.max(1, Math.round(params.days || 1)));
+  const startDayOffset = Math.max(0, Math.min(60, Math.round(params.dayOffset || 0)));
 
-  // Build exact day-by-day 6-post/day target schedule
+  // Build exact day-by-day 6-post/day target schedule starting at startDayOffset
   const targetSlots: Array<{ dayNumber: number; postType: PostType }> = [];
   for (let d = 0; d < resolvedDays; d += 1) {
-    const dayFormats = getDailyScheduleCadence(d, allowedSet);
+    const absoluteDayIdx = startDayOffset + d;
+    const dayFormats = getDailyScheduleCadence(absoluteDayIdx, allowedSet);
     for (const fmt of dayFormats) {
-      targetSlots.push({ dayNumber: d + 1, postType: fmt });
+      targetSlots.push({ dayNumber: absoluteDayIdx + 1, postType: fmt });
     }
   }
 
-  // Fill in rolling batches of 30 (5 days/batch for 7/14/30d plans)
+  // Fill in rolling batches of 30 (5 days/batch)
   const BATCH_SIZE = 30;
   const filledTopics: Array<PlannedTopicItem | null> = targetSlots.map(() => null);
   const contentLanguage = params.workspace.contentLanguage || 'both';
@@ -307,14 +320,16 @@ export async function generateZeroRepeatTopics(params: {
       sliceIndices.push(i);
     }
 
-    const batchIdx = Math.floor(offset / BATCH_SIZE);
+    const batchIdx = Math.floor((startDayOffset * 6 + offset) / BATCH_SIZE);
     const angle = CONTENT_PILLAR_ANGLES[batchIdx % CONTENT_PILLAR_ANGLES.length];
 
-    // Up to 2 top-up attempts if similarity filtering drops any generated topics
     let missingIndices = [...sliceIndices];
     for (let attempt = 0; attempt < 3 && missingIndices.length > 0; attempt += 1) {
       const requestedSlots = missingIndices.map((idx) => targetSlots[idx].postType);
-      const requestCount = Math.min(36, Math.max(missingIndices.length, missingIndices.length + 2));
+      const requestCount = Math.min(
+        36,
+        Math.max(missingIndices.length, missingIndices.length + (attempt === 0 ? 4 : 6)),
+      );
       const candidates = await generateTopicSuggestionsFromBrain({
         brainContent: brain.content,
         count: requestCount,
@@ -328,11 +343,12 @@ export async function generateZeroRepeatTopics(params: {
         excludeTopics: rollingEntries.slice(0, 180).map((e) => e.raw),
       });
 
+      const simMode = attempt < 2 ? 'strict' : 'relaxed';
       const acceptedByType = new Map<PostType, string[]>();
       const acceptedAny: string[] = [];
 
       for (const cand of candidates) {
-        if (isTopicTooSimilar(cand.topic, rollingEntries)) continue;
+        if (isTopicTooSimilar(cand.topic, rollingEntries, simMode)) continue;
         rollingEntries.unshift(toTopicIndexEntry(cand.topic));
         const list = acceptedByType.get(cand.postType) || [];
         list.push(cand.topic);
@@ -358,7 +374,6 @@ export async function generateZeroRepeatTopics(params: {
         }
       }
 
-      // Assign any remaining unique topics (different format tag from LLM) into leftover slots
       const stillMissing: number[] = [];
       for (const idx of nextMissing) {
         if (acceptedAny.length > 0) {
