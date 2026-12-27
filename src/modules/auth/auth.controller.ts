@@ -12,13 +12,16 @@ import { ensureUserProfile } from '../profile/profile.service.js';
 import { listUserTenants } from '../tenants/tenants.service.js';
 import { serializeCurrentUser } from './auth.view.js';
 import {
+  bindMobileOauthPollStart,
   buildMobileOauthRedirectUrl,
   completeMobileOauthPollSession,
   consumeMobileOauthCode,
+  createMobileOauthFlowToken,
   initMobileOauthPollSession,
   isAllowedMobileRedirectUri,
   readMobileOauthPollSession,
   storeMobileOauthCode,
+  verifyMobileOauthFlowCookie,
 } from './mobileOauth.service.js';
 
 /**
@@ -41,6 +44,7 @@ export async function getMeHandler(req: Request, res: Response): Promise<void> {
         userId: req.auth!.user.id,
         email: req.auth!.user.email,
         name: req.auth!.user.name,
+        emailVerified: req.auth!.user.emailVerified,
       }),
       ensureUserProfile(req.auth!.user.id, detectedTz),
       findPlatformUserById(req.auth!.user.id),
@@ -105,15 +109,32 @@ export async function googleMobileStartHandler(
       return;
     }
 
-    const pollId =
+    const rawPollId =
       typeof req.query.pollId === 'string' &&
       /^[a-f0-9]{24,64}$/i.test(req.query.pollId.trim())
         ? req.query.pollId.trim()
         : '';
 
+    const { nonce: flowNonce, cookieValue } = createMobileOauthFlowToken();
+    let boundPollId = '';
+    if (rawPollId) {
+      const bound = await bindMobileOauthPollStart(rawPollId, flowNonce);
+      if (bound) {
+        boundPollId = rawPollId;
+      }
+    }
+
+    res.cookie('aifeedhq_mob_oauth', cookieValue, {
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: authBaseUrl.startsWith('https://'),
+      maxAge: 300_000,
+      path: '/',
+    });
+
     const callbackUrl = `${authBaseUrl}/api/v1/auth/google/mobile-callback?redirect=${encodeURIComponent(
       rawRedirect,
-    )}${pollId ? `&pollId=${encodeURIComponent(pollId)}` : ''}`;
+    )}&flowNonce=${encodeURIComponent(flowNonce)}${boundPollId ? `&pollId=${encodeURIComponent(boundPollId)}` : ''}`;
 
     const betterAuthRes = await auth.api.signInSocial({
       body: {
@@ -167,6 +188,20 @@ export async function googleMobileCallbackHandler(
     : 'aifeedhq://auth-callback';
 
   try {
+    const queryFlowNonce =
+      typeof req.query.flowNonce === 'string' ? req.query.flowNonce.trim() : '';
+    const hasValidFlow = verifyMobileOauthFlowCookie(req.headers.cookie, queryFlowNonce);
+    res.clearCookie('aifeedhq_mob_oauth', { path: '/' });
+    if (!hasValidFlow) {
+      res.redirect(
+        302,
+        buildMobileOauthRedirectUrl(safeRedirect, {
+          oauthError: 'invalid_oauth_state',
+        }),
+      );
+      return;
+    }
+
     const incomingHeaders = fromNodeHeaders(req.headers);
     const sessionRes = await auth.api.getSession({
       headers: incomingHeaders,
@@ -206,7 +241,7 @@ export async function googleMobileCallbackHandler(
     const pollId =
       typeof req.query.pollId === 'string' ? req.query.pollId.trim() : '';
     if (pollId) {
-      await completeMobileOauthPollSession(pollId, code);
+      await completeMobileOauthPollSession(pollId, code, queryFlowNonce);
     }
 
     const targetUrl = buildMobileOauthRedirectUrl(safeRedirect, { code });

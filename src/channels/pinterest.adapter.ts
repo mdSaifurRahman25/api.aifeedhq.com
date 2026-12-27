@@ -1,5 +1,5 @@
-import fs from 'node:fs/promises';
 import { AppError } from '../core/errors.js';
+import { loadSafeMediaBuffer } from '../core/urlSecurity.js';
 import { MetaApiError } from '../modules/posts/metaPublisher.service.js';
 import {
   ChannelCredentialsCheckResult,
@@ -31,29 +31,7 @@ async function parsePinterestJson<T>(res: Response, action: string): Promise<T> 
 }
 
 async function loadBinaryMedia(mediaPath: string, mediaUrl: string): Promise<Buffer> {
-  if (mediaPath) {
-    try {
-      return await fs.readFile(mediaPath);
-    } catch {
-      // Fall back to mediaUrl download
-    }
-  }
-  if (mediaUrl) {
-    const res = await fetch(mediaUrl);
-    if (!res.ok) {
-      throw new AppError(
-        `Failed to fetch media for Pinterest upload (${res.status})`,
-        502,
-        'UPSTREAM_PROVIDER_ERROR',
-      );
-    }
-    return Buffer.from(await res.arrayBuffer());
-  }
-  throw new AppError(
-    'Image or video asset is required for Pinterest Pin',
-    400,
-    'VALIDATION_ERROR',
-  );
+  return loadSafeMediaBuffer({ mediaPath, mediaUrl, label: 'Pinterest Pin' });
 }
 
 /**

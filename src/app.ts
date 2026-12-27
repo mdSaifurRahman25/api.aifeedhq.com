@@ -65,8 +65,16 @@ export function createApp(): Express {
     express.json({ limit: '16mb' }),
   );
   app.post(
+    ['/api/v1/profile/avatar', '/api/profile/avatar'],
+    express.json({ limit: '4mb' }),
+  );
+  app.post(
     ['/api/v1/profile/character-pose', '/api/profile/character-pose'],
     express.json({ limit: '16mb' }),
+  );
+  app.post(
+    ['/api/v1/posts/schedule/bulk', '/api/posts/schedule/bulk'],
+    express.json({ limit: '8mb' }),
   );
   app.post(
     ['/api/v1/posts/reel/audio/upload', '/api/posts/reel/audio/upload'],
@@ -79,6 +87,10 @@ export function createApp(): Express {
   app.post(
     '/api/v1/vault/assets',
     express.json({ limit: '24mb' }),
+  );
+  app.post(
+    '/api/v1/studio/media/upload-batch',
+    express.json({ limit: '140mb' }),
   );
   app.post(
     '/api/v1/studio/video/upload-ephemeral',

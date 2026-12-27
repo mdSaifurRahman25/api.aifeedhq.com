@@ -21,6 +21,7 @@ export async function requireTenantContext(
       userId: req.auth.user.id,
       email: req.auth.user.email,
       name: req.auth.user.name,
+      emailVerified: req.auth.user.emailVerified,
       requestedTenantId: headerTenantId,
     });
 

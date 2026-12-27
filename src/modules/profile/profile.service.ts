@@ -244,6 +244,22 @@ export async function updateUserProfile(
     updateFields.avatarData = Buffer.alloc(0);
     updateFields.avatarContentType = '';
   } else if (avatarUrl !== undefined) {
+    if (avatarUrl) {
+      let validAvatarUrl = false;
+      try {
+        const parsed = new URL(avatarUrl);
+        validAvatarUrl = parsed.protocol === 'https:' || parsed.protocol === 'http:';
+      } catch {
+        validAvatarUrl = avatarUrl.startsWith('/uploads/') || avatarUrl.startsWith('/api/');
+      }
+      if (!validAvatarUrl) {
+        throw new AppError(
+          'avatarUrl must be an http/https URL or relative upload path',
+          400,
+          'VALIDATION_ERROR',
+        );
+      }
+    }
     updateFields.avatarUrl = avatarUrl;
   }
 

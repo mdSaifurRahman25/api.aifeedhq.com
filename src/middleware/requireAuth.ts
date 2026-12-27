@@ -136,18 +136,24 @@ export async function requireAuth(
       }
 
       const dbUser = await findPlatformUserById(payload.sub);
+      if (!dbUser) {
+        sendControllerError(
+          res,
+          new AppError('User account no longer exists', 401, 'UNAUTHORIZED'),
+          'Unauthorized',
+          401,
+        );
+        return;
+      }
+
       req.auth = {
         authType: 'jwt',
         user: {
-          id: payload.sub,
-          email:
-            dbUser?.email ||
-            (typeof payload.email === 'string' ? payload.email : undefined),
-          name:
-            dbUser?.name ||
-            (typeof payload.name === 'string' ? payload.name : undefined),
-          emailVerified: dbUser?.emailVerified ?? false,
-          platformRole: dbUser?.platformRole || 'USER',
+          id: dbUser.id,
+          email: dbUser.email,
+          name: dbUser.name,
+          emailVerified: dbUser.emailVerified,
+          platformRole: dbUser.platformRole,
         },
       };
       next();

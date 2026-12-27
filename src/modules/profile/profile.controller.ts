@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { extractRequestTimeZone } from '../../core/timezone.js';
+import { sanitizeRequestOriginHint } from '../../core/urlSecurity.js';
 import {
   getTalkingCharacterPoseBinary,
   getUserAvatarBinary,
@@ -14,10 +15,10 @@ import {
 import { serializeUserProfile } from './profile.view.js';
 
 function extractRequestOrigin(req: Request): string | undefined {
-  const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim();
-  if (!host) return undefined;
-  const proto = (req.get('x-forwarded-proto') || req.protocol || 'https').split(',')[0].trim();
-  return `${proto}://${host}`;
+  return sanitizeRequestOriginHint(
+    req.get('x-forwarded-host') || req.get('host'),
+    req.get('x-forwarded-proto') || req.protocol,
+  );
 }
 
 export async function getProfileHandler(req: Request, res: Response): Promise<void> {

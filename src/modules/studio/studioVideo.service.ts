@@ -5,8 +5,14 @@ import path from 'node:path';
 import { AppError } from '../../core/errors.js';
 import {
   isObjectStorageConfigured,
+  resolveManagedMediaLocalPath,
   uploadMediaToObjectStorage,
 } from '../../core/storage.js';
+import {
+  assertSafeLocalMediaPath,
+  isPublicHttpUrlSyntax,
+  safeFetchExternalUrl,
+} from '../../core/urlSecurity.js';
 import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
 import { getEffectiveAiPlatformSettings } from '../admin/platformSettings.service.js';
 import {
@@ -510,13 +516,60 @@ export async function queueStudioVideoJob(params: {
     description: `Queued ${params.postType} Studio render (${params.visualMode}): ${cleanTopic.slice(0, 50)}`,
   });
 
+  const safeCustomAudioPath = params.customAudioPath?.trim()
+    ? await assertSafeLocalMediaPath(params.customAudioPath)
+    : undefined;
+  const safeCustomAudioUrl = params.customAudioUrl?.trim()
+    ? params.customAudioUrl.trim()
+    : undefined;
+  if (
+    safeCustomAudioUrl &&
+    !resolveManagedMediaLocalPath(undefined, safeCustomAudioUrl, { allowTemp: true }) &&
+    !isPublicHttpUrlSyntax(safeCustomAudioUrl)
+  ) {
+    throw new AppError('Invalid customAudioUrl', 400, 'VALIDATION_ERROR');
+  }
+
+  const sanitizedScenes: StudioVideoSceneInput[] = [];
+  for (const sc of params.scenes) {
+    const safeClipPath = sc.customClipPath?.trim()
+      ? await assertSafeLocalMediaPath(sc.customClipPath)
+      : undefined;
+    const safeImagePath = sc.customImagePath?.trim()
+      ? await assertSafeLocalMediaPath(sc.customImagePath)
+      : undefined;
+    const safeClipUrl = sc.customClipUrl?.trim() || undefined;
+    if (
+      safeClipUrl &&
+      !resolveManagedMediaLocalPath(undefined, safeClipUrl, { allowTemp: true }) &&
+      !isPublicHttpUrlSyntax(safeClipUrl)
+    ) {
+      throw new AppError('Invalid customClipUrl', 400, 'VALIDATION_ERROR');
+    }
+    const safeImageUrl = sc.customImageUrl?.trim() || undefined;
+    if (
+      safeImageUrl &&
+      !resolveManagedMediaLocalPath(undefined, safeImageUrl, { allowTemp: true }) &&
+      !isPublicHttpUrlSyntax(safeImageUrl)
+    ) {
+      throw new AppError('Invalid customImageUrl', 400, 'VALIDATION_ERROR');
+    }
+    sanitizedScenes.push({
+      ...sc,
+      customClipPath: safeClipPath,
+      customClipUrl: safeClipUrl,
+      customImagePath: safeImagePath,
+      customImageUrl: safeImageUrl,
+    });
+  }
+
   const studioPayload: QueuedStudioVideoPayload = {
     visualMode: params.visualMode,
     voiceSource: params.voiceSource,
-    customAudioPath: params.customAudioPath,
-    customAudioUrl: params.customAudioUrl,
+    customAudioPath: safeCustomAudioPath,
+    customAudioUrl: safeCustomAudioUrl,
     voiceoverScript: params.voiceoverScript,
-    scenes: params.scenes,
+    scenes: sanitizedScenes,
     resolution: params.resolution,
     subtitleStyle: params.subtitleStyle,
     backdropTheme: params.backdropTheme,
@@ -566,15 +619,23 @@ async function resolveLocalFileForHybridAsset(params: {
   fileUrl?: string;
   fallbackPath: string;
 }): Promise<string> {
-  if (params.filePath) {
-    const exists = await fs
-      .access(params.filePath)
-      .then(() => true)
-      .catch(() => false);
-    if (exists) return params.filePath;
+  const managedPath = resolveManagedMediaLocalPath(params.filePath, params.fileUrl, {
+    allowTemp: true,
+  });
+  if (managedPath) {
+    const safePath = await assertSafeLocalMediaPath(managedPath).catch(() => null);
+    if (safePath) {
+      const exists = await fs
+        .access(safePath)
+        .then(() => true)
+        .catch(() => false);
+      if (exists) return safePath;
+    }
   }
   if (params.fileUrl && (params.fileUrl.startsWith('http://') || params.fileUrl.startsWith('https://'))) {
-    const res = await fetch(params.fileUrl, { signal: AbortSignal.timeout(45_000) });
+    const res = await safeFetchExternalUrl(params.fileUrl, {
+      signal: AbortSignal.timeout(45_000),
+    });
     if (res.ok) {
       const buf = Buffer.from(await res.arrayBuffer());
       await fs.writeFile(params.fallbackPath, buf);
@@ -623,8 +684,11 @@ export async function executeQueuedVideoStudioJob(params: {
         fileUrl: payload.customAudioUrl,
         fallbackPath: path.join(tempDir, 'recorded-voice.mp3'),
       });
-      if (payload.customAudioPath && payload.customAudioPath.includes('uploads')) {
-        cleanUpLocalPaths.push(payload.customAudioPath);
+      const safeManagedAudio = resolveManagedMediaLocalPath(payload.customAudioPath, undefined, {
+        allowTemp: true,
+      });
+      if (safeManagedAudio) {
+        cleanUpLocalPaths.push(safeManagedAudio);
       }
     } else {
       const script = payload.voiceoverScript?.trim() || params.job.generatedContent || params.job.topic;
@@ -691,7 +755,12 @@ export async function executeQueuedVideoStudioJob(params: {
           fileUrl: sc.customClipUrl,
           fallbackPath: path.join(tempDir, `broll-${idx}.mp4`),
         });
-        if (sc.customClipPath?.includes('temp')) cleanUpLocalPaths.push(sc.customClipPath);
+        const managedClip = resolveManagedMediaLocalPath(sc.customClipPath, undefined, {
+          allowTemp: true,
+        });
+        if (managedClip && managedClip.includes(`${path.sep}temp${path.sep}`)) {
+          cleanUpLocalPaths.push(managedClip);
+        }
         clipSpecs.push({ kind: 'video', filePath: resolved, durationSec: dur });
       } else if (kind === 'custom_image' && (sc.customImagePath || sc.customImageUrl)) {
         const resolved = await resolveLocalFileForHybridAsset({
@@ -699,7 +768,12 @@ export async function executeQueuedVideoStudioJob(params: {
           fileUrl: sc.customImageUrl,
           fallbackPath: path.join(tempDir, `cimg-${idx}.png`),
         });
-        if (sc.customImagePath?.includes('temp')) cleanUpLocalPaths.push(sc.customImagePath);
+        const managedImg = resolveManagedMediaLocalPath(sc.customImagePath, undefined, {
+          allowTemp: true,
+        });
+        if (managedImg && managedImg.includes(`${path.sep}temp${path.sep}`)) {
+          cleanUpLocalPaths.push(managedImg);
+        }
         clipSpecs.push({ kind: 'image', filePath: resolved, durationSec: dur });
       } else if (kind === '2d') {
         const matched = matchFinanceSceneForText(

@@ -13,20 +13,77 @@ export interface MobileOauthExchangePayload {
 }
 
 export interface MobileOauthPollState {
-  status: 'pending' | 'ready' | 'expired';
+  status: 'pending' | 'started' | 'ready' | 'expired';
+  flowNonce?: string;
   code?: string;
+}
+
+function getMobileOauthHmacSecret(): string {
+  return (
+    process.env.BETTER_AUTH_SECRET?.trim() ||
+    process.env.JWT_SECRET?.trim() ||
+    'dev-mobile-oauth-fallback-secret'
+  );
+}
+
+function timingSafeHexEqual(a: string, b: string): boolean {
+  if (!a || !b || a.length !== b.length) return false;
+  return crypto.timingSafeEqual(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8'));
+}
+
+export function createMobileOauthFlowToken(): { nonce: string; cookieValue: string } {
+  const nonce = crypto.randomBytes(24).toString('hex');
+  const sig = crypto
+    .createHmac('sha256', getMobileOauthHmacSecret())
+    .update(nonce, 'utf8')
+    .digest('hex');
+  return { nonce, cookieValue: `${nonce}.${sig}` };
+}
+
+export function verifyMobileOauthFlowCookie(
+  cookieHeader: string | undefined,
+  queryNonce: string | undefined,
+): boolean {
+  const cleanNonce = (queryNonce || '').trim();
+  if (!cookieHeader || !/^[a-f0-9]{24,64}$/i.test(cleanNonce)) {
+    return false;
+  }
+
+  let cookieVal = '';
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name === 'aifeedhq_mob_oauth') {
+      cookieVal = decodeURIComponent(part.slice(eqIdx + 1).trim());
+      break;
+    }
+  }
+  const dotIdx = cookieVal.indexOf('.');
+  if (dotIdx === -1) return false;
+  const cookieNonce = cookieVal.slice(0, dotIdx);
+  const cookieSig = cookieVal.slice(dotIdx + 1);
+  if (!timingSafeHexEqual(cookieNonce, cleanNonce)) return false;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getMobileOauthHmacSecret())
+    .update(cleanNonce, 'utf8')
+    .digest('hex');
+  return timingSafeHexEqual(cookieSig, expectedSig);
 }
 
 /**
  * Validates that a mobile/web OAuth return URL is strictly one of our app schemes
- * (`aifeedhq://`, Expo Go `exp://`/`exps://`), localhost dev, or an allowed web origin.
+ * (`aifeedhq://auth-callback`, Expo Go `exp://`/`exps://`), localhost dev, or an allowed web origin.
  */
 export function isAllowedMobileRedirectUri(rawUrl: string): boolean {
   const trimmed = rawUrl.trim();
   if (!trimmed) return false;
   try {
     const parsed = new URL(trimmed);
-    if (parsed.protocol === 'aifeedhq:') return true;
+    if (parsed.protocol === 'aifeedhq:') {
+      return parsed.hostname === 'auth-callback' || parsed.pathname.includes('auth-callback');
+    }
     if (parsed.protocol === 'exp:' || parsed.protocol === 'exps:') return true;
     if (
       parsed.protocol === 'http:' &&
@@ -87,19 +144,54 @@ export async function initMobileOauthPollSession(): Promise<string> {
   return pollId;
 }
 
+export async function bindMobileOauthPollStart(
+  pollId: string,
+  flowNonce: string,
+): Promise<boolean> {
+  const clean = pollId.trim();
+  if (!/^[a-f0-9]{24,64}$/i.test(clean) || !flowNonce) {
+    return false;
+  }
+  const key = `${MOBILE_OAUTH_POLL_PREFIX}${clean}`;
+  const state = await cacheGetJson<MobileOauthPollState>(key);
+  if (!state || state.status !== 'pending') {
+    return false;
+  }
+  await cacheSetJson(
+    key,
+    { status: 'started', flowNonce } satisfies MobileOauthPollState,
+    MOBILE_OAUTH_POLL_TTL_SEC,
+  );
+  return true;
+}
+
 export async function completeMobileOauthPollSession(
   pollId: string,
   code: string,
-): Promise<void> {
+  expectedFlowNonce?: string,
+): Promise<boolean> {
   const clean = pollId.trim();
   if (!/^[a-f0-9]{24,64}$/i.test(clean)) {
-    return;
+    return false;
+  }
+  const key = `${MOBILE_OAUTH_POLL_PREFIX}${clean}`;
+  if (expectedFlowNonce !== undefined) {
+    const state = await cacheGetJson<MobileOauthPollState>(key);
+    if (
+      !state ||
+      state.status !== 'started' ||
+      !state.flowNonce ||
+      !timingSafeHexEqual(state.flowNonce, expectedFlowNonce.trim())
+    ) {
+      return false;
+    }
   }
   await cacheSetJson(
-    `${MOBILE_OAUTH_POLL_PREFIX}${clean}`,
+    key,
     { status: 'ready', code } satisfies MobileOauthPollState,
     120,
   );
+  return true;
 }
 
 export async function readMobileOauthPollSession(

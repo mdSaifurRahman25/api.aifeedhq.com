@@ -54,7 +54,9 @@ async function generateUniqueSlug(name: string): Promise<string> {
 export async function activatePendingEmailInvites(
   userId: string,
   email?: string,
+  emailVerified?: boolean,
 ): Promise<void> {
+  if (emailVerified !== true) return;
   const cleanEmail = email?.trim().toLowerCase();
   if (!cleanEmail) return;
 
@@ -105,8 +107,9 @@ export async function ensurePrimaryTenantForUser(params: {
   userId: string;
   email?: string;
   name?: string;
+  emailVerified?: boolean;
 }): Promise<TenantMembershipSummary> {
-  await activatePendingEmailInvites(params.userId, params.email);
+  await activatePendingEmailInvites(params.userId, params.email, params.emailVerified);
 
   const memberships = await TenantMember.find({
     userId: params.userId,
@@ -189,6 +192,7 @@ export async function listUserTenants(params: {
   userId: string;
   email?: string;
   name?: string;
+  emailVerified?: boolean;
 }): Promise<TenantMembershipSummary[]> {
   await ensurePrimaryTenantForUser(params);
 
@@ -257,9 +261,10 @@ export async function resolveTenantContextForUser(params: {
   userId: string;
   email?: string;
   name?: string;
+  emailVerified?: boolean;
   requestedTenantId?: string;
 }): Promise<ResolvedTenantContext> {
-  await activatePendingEmailInvites(params.userId, params.email);
+  await activatePendingEmailInvites(params.userId, params.email, params.emailVerified);
 
   const requestedId = params.requestedTenantId?.trim();
   if (requestedId) {

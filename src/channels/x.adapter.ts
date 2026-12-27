@@ -1,5 +1,5 @@
-import fs from 'node:fs/promises';
 import { AppError } from '../core/errors.js';
+import { loadSafeMediaBuffer } from '../core/urlSecurity.js';
 import { MetaApiError } from '../modules/posts/metaPublisher.service.js';
 import {
   ChannelCredentialsCheckResult,
@@ -14,29 +14,7 @@ const X_API_BASE = 'https://api.twitter.com/2';
 const X_UPLOAD_BASE = 'https://upload.twitter.com/1.1/media/upload.json';
 
 async function loadBinaryMedia(mediaPath: string, mediaUrl: string): Promise<Buffer> {
-  if (mediaPath) {
-    try {
-      return await fs.readFile(mediaPath);
-    } catch {
-      // Fall back to mediaUrl fetch
-    }
-  }
-  if (mediaUrl) {
-    const res = await fetch(mediaUrl);
-    if (!res.ok) {
-      throw new AppError(
-        `Failed to fetch media for X upload (${res.status})`,
-        502,
-        'UPSTREAM_PROVIDER_ERROR',
-      );
-    }
-    return Buffer.from(await res.arrayBuffer());
-  }
-  throw new AppError(
-    'Media file or URL is required for X media post',
-    400,
-    'VALIDATION_ERROR',
-  );
+  return loadSafeMediaBuffer({ mediaPath, mediaUrl, label: 'X upload' });
 }
 
 async function parseXJson<T>(res: Response, action: string): Promise<T> {

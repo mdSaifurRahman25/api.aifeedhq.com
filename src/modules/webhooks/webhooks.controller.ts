@@ -55,7 +55,10 @@ export async function verifySocialWebhookHandler(
     return;
   }
 
-  res.status(200).send(typeof challenge === 'string' ? challenge : '');
+  res
+    .type('text/plain; charset=utf-8')
+    .status(200)
+    .send(typeof challenge === 'string' ? challenge : '');
 }
 
 export function receiveSocialWebhookHandler(platformOverride?: SocialPlatform) {

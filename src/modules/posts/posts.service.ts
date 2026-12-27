@@ -5,6 +5,11 @@ import {
   getSocialChannelAdapter,
 } from '../../channels/registry.js';
 import { AppError } from '../../core/errors.js';
+import { resolveManagedMediaLocalPath } from '../../core/storage.js';
+import {
+  assertSafeLocalMediaPath,
+  isPublicHttpUrlSyntax,
+} from '../../core/urlSecurity.js';
 import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
 import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
 import { refundTenantCredits } from '../billing/credit.service.js';
@@ -289,8 +294,41 @@ export async function scheduleBulkInAppPosts(params: {
     }
   }
 
+  const validatePostMediaInput = async (item: {
+    mediaPath?: string;
+    mediaUrl?: string;
+    mediaUrls?: string[];
+  }): Promise<{
+    mediaPath: string;
+    mediaUrl: string;
+    mediaUrls: string[];
+  }> => {
+    let safeMediaPath = '';
+    if (item.mediaPath?.trim()) {
+      safeMediaPath = await assertSafeLocalMediaPath(item.mediaPath);
+    }
+    const validateMediaUrl = (raw: string): string => {
+      const trimmed = raw.trim();
+      if (!trimmed) return '';
+      if (
+        trimmed.startsWith('data:image/') ||
+        resolveManagedMediaLocalPath(undefined, trimmed, { allowTemp: true }) ||
+        isPublicHttpUrlSyntax(trimmed)
+      ) {
+        return trimmed;
+      }
+      throw new AppError('Invalid or unauthorized mediaUrl', 400, 'VALIDATION_ERROR');
+    };
+    const safeMediaUrl = item.mediaUrl?.trim() ? validateMediaUrl(item.mediaUrl) : '';
+    const safeMediaUrls = Array.isArray(item.mediaUrls)
+      ? item.mediaUrls.map((u) => validateMediaUrl(String(u || ''))).filter(Boolean).slice(0, 10)
+      : [];
+    return { mediaPath: safeMediaPath, mediaUrl: safeMediaUrl, mediaUrls: safeMediaUrls };
+  };
+
   const docsToInsert: Array<Record<string, unknown>> = [];
   for (const item of params.items) {
+    const safeMedia = await validatePostMediaInput(item);
     const isThreadEligible = item.postType === 'Text' || item.postType === 'Image';
     const followUpComments = isThreadEligible
       ? normalizeFollowUpCommentsInput(item.followUpComments)
@@ -314,11 +352,9 @@ export async function scheduleBulkInAppPosts(params: {
         postType: item.postType,
         topic: item.topic.trim(),
         generatedContent: item.caption?.trim() || '',
-        mediaPath: item.mediaPath?.trim() || '',
-        mediaUrl: item.mediaUrl?.trim() || '',
-        mediaUrls: Array.isArray(item.mediaUrls)
-          ? item.mediaUrls.map((u) => u.trim()).filter(Boolean).slice(0, 10)
-          : [],
+        mediaPath: safeMedia.mediaPath,
+        mediaUrl: safeMedia.mediaUrl,
+        mediaUrls: safeMedia.mediaUrls,
         studioPayload: item.studioPayload || null,
         followUpCommentCount,
         followUpComments: followUpComments.map((c) => ({ ...c })),
@@ -828,7 +864,16 @@ export async function updateQueuedInAppPost(params: {
     job.generatedContent = params.caption.trim();
   }
   if (typeof params.mediaUrl === 'string') {
-    job.mediaUrl = params.mediaUrl.trim();
+    const trimmed = params.mediaUrl.trim();
+    if (
+      trimmed &&
+      !trimmed.startsWith('data:image/') &&
+      !resolveManagedMediaLocalPath(undefined, trimmed, { allowTemp: true }) &&
+      !isPublicHttpUrlSyntax(trimmed)
+    ) {
+      throw new AppError('Invalid or unauthorized mediaUrl', 400, 'VALIDATION_ERROR');
+    }
+    job.mediaUrl = trimmed;
   }
   if (params.scheduledTime) {
     job.scheduledTime = params.scheduledTime;

@@ -1,6 +1,8 @@
 export const OPENROUTER_IMAGE_QUALITIES = ['auto', 'low', 'medium', 'high'] as const;
 export type OpenRouterImageQuality = (typeof OPENROUTER_IMAGE_QUALITIES)[number];
 
+import { safeFetchExternalUrl } from '../../core/urlSecurity.js';
+
 export interface OpenRouterSourceImage {
   data: string;
   mimeType: string;
@@ -54,7 +56,9 @@ export async function parseSourceImagesForOpenRouter(
     }
     if (/^https?:\/\//i.test(trimmed)) {
       try {
-        const res = await fetch(trimmed, { signal: AbortSignal.timeout(15_000) });
+        const res = await safeFetchExternalUrl(trimmed, {
+          signal: AbortSignal.timeout(15_000),
+        });
         if (!res.ok) continue;
         const mimeType =
           (res.headers.get('content-type') || 'image/png').split(';')[0].trim() || 'image/png';

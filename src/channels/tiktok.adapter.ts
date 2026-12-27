@@ -1,5 +1,5 @@
-import fs from 'node:fs/promises';
 import { AppError } from '../core/errors.js';
+import { isPublicHttpUrlSyntax, loadSafeMediaBuffer } from '../core/urlSecurity.js';
 import { MetaApiError } from '../modules/posts/metaPublisher.service.js';
 import {
   ChannelCredentialsCheckResult,
@@ -41,11 +41,7 @@ async function parseTikTokJson<T>(res: Response, action: string): Promise<T> {
 }
 
 function isExternalPublicUrl(url: string): boolean {
-  return (
-    (url.startsWith('https://') || url.startsWith('http://')) &&
-    !url.includes('localhost') &&
-    !url.includes('127.0.0.1')
-  );
+  return isPublicHttpUrlSyntax(url);
 }
 
 /**
@@ -195,16 +191,12 @@ export class TikTokChannelAdapter implements SocialChannelAdapter {
     }
 
     // Local FILE_UPLOAD fallback when no public external URL is configured
-    let videoBuffer: Buffer | null = null;
-    if (payload.mediaPath) {
-      videoBuffer = await fs.readFile(payload.mediaPath).catch(() => null);
-    }
-    if (!videoBuffer && payload.mediaUrl) {
-      const dl = await fetch(payload.mediaUrl);
-      if (dl.ok) {
-        videoBuffer = Buffer.from(await dl.arrayBuffer());
-      }
-    }
+    const videoBuffer = await loadSafeMediaBuffer({
+      mediaPath: payload.mediaPath,
+      mediaUrl: payload.mediaUrl,
+      label: 'TikTok publishing',
+      timeoutMs: 120_000,
+    }).catch(() => null);
     if (!videoBuffer || videoBuffer.byteLength === 0) {
       throw new AppError(
         'Rendered video file or public URL is required for TikTok publishing',

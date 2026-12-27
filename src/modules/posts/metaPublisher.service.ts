@@ -1,5 +1,9 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  isPublicHttpUrlSyntax,
+  loadSafeMediaBuffer,
+  safeFetchExternalUrl,
+} from '../../core/urlSecurity.js';
 import { PostStatus, PostType } from './posts.model.js';
 
 export class MetaApiError extends Error {
@@ -49,16 +53,7 @@ async function parseGraphResponse<T>(res: Response, action: string): Promise<T> 
 }
 
 function isPublicHttpUrl(url: string): boolean {
-  try {
-    const parsed = new URL(url);
-    return (
-      (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
-      parsed.hostname !== 'localhost' &&
-      parsed.hostname !== '127.0.0.1'
-    );
-  } catch {
-    return false;
-  }
+  return isPublicHttpUrlSyntax(url);
 }
 
 /**
@@ -130,8 +125,12 @@ async function publishImagePost(params: {
   if (isPublicHttpUrl(params.mediaUrl)) {
     form.append('url', params.mediaUrl);
   } else {
-    const buf = await fs.readFile(params.mediaPath);
-    form.append('source', new Blob([buf]), path.basename(params.mediaPath));
+    const buf = await loadSafeMediaBuffer({
+      mediaPath: params.mediaPath,
+      mediaUrl: params.mediaUrl,
+      label: 'Facebook image post',
+    });
+    form.append('source', new Blob([buf]), path.basename(params.mediaPath || 'image.png'));
   }
 
   const res = await fetch(`${graphBaseUrl()}/${params.pageId}/photos`, {
@@ -177,10 +176,14 @@ async function publishCarouselPost(params: {
     if (isPublicHttpUrl(url)) {
       form.append('url', url);
     } else if (params.mediaPath && url === params.mediaUrl) {
-      const buf = await fs.readFile(params.mediaPath);
+      const buf = await loadSafeMediaBuffer({
+        mediaPath: params.mediaPath,
+        mediaUrl: params.mediaUrl,
+        label: 'Facebook carousel slide',
+      });
       form.append('source', new Blob([buf]), path.basename(params.mediaPath));
     } else {
-      const fetched = await fetch(url);
+      const fetched = await safeFetchExternalUrl(url, { signal: AbortSignal.timeout(45_000) });
       if (!fetched.ok) {
         throw new MetaApiError(`Failed to fetch Facebook carousel slide (${fetched.status})`, 502);
       }
@@ -230,7 +233,11 @@ async function publishReelPost(params: {
   scheduledTime: Date;
 }): Promise<MetaPublishResult> {
   const timing = resolveScheduleTiming(params.scheduledTime);
-  const videoBuffer = await fs.readFile(params.mediaPath);
+  const videoBuffer = await loadSafeMediaBuffer({
+    mediaPath: params.mediaPath,
+    label: 'Facebook Reel',
+    timeoutMs: 120_000,
+  });
 
   // Step 1: Initialize Reel upload
   const initBody = new URLSearchParams({
@@ -295,7 +302,11 @@ async function publishLongVideoPost(params: {
   scheduledTime: Date;
 }): Promise<MetaPublishResult> {
   const timing = resolveScheduleTiming(params.scheduledTime);
-  const videoBuffer = await fs.readFile(params.mediaPath);
+  const videoBuffer = await loadSafeMediaBuffer({
+    mediaPath: params.mediaPath,
+    label: 'Facebook Long Video',
+    timeoutMs: 180_000,
+  });
 
   const form = new FormData();
   form.append('title', params.topic.slice(0, 100));
@@ -331,7 +342,10 @@ export async function publishStoryLive(params: {
 
   if (!isVideo) {
     const form = new FormData();
-    const imgBuffer = await fs.readFile(params.mediaPath);
+    const imgBuffer = await loadSafeMediaBuffer({
+      mediaPath: params.mediaPath,
+      label: 'Facebook Photo Story',
+    });
     form.append('published', 'false');
     form.append('access_token', params.accessToken);
     form.append('source', new Blob([imgBuffer]), path.basename(params.mediaPath));
@@ -364,7 +378,11 @@ export async function publishStoryLive(params: {
     };
   }
 
-  const videoBuffer = await fs.readFile(params.mediaPath);
+  const videoBuffer = await loadSafeMediaBuffer({
+    mediaPath: params.mediaPath,
+    label: 'Facebook Video Story',
+    timeoutMs: 120_000,
+  });
   const initRes = await fetch(`${graphBaseUrl()}/${params.pageId}/video_stories`, {
     method: 'POST',
     body: new URLSearchParams({

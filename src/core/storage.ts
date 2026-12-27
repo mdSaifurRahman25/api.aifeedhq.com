@@ -106,20 +106,31 @@ export function buildLocalPublicUploadUrl(filePath: string): string {
 }
 
 const CLEANABLE_UPLOAD_SUBDIRS = new Set(['images', 'videos', 'stories', 'audios', 'vault']);
+const MANAGED_UPLOAD_SUBDIRS = new Set([
+  'images',
+  'videos',
+  'stories',
+  'audios',
+  'vault',
+  'temp',
+]);
 
 export function getUploadsRootDir(): string {
   return path.resolve(process.cwd(), 'uploads');
 }
 
 /**
- * Resolves a local file path inside `uploads/{images,videos,stories}` from either `mediaPath`
- * or `mediaUrl` (`/uploads/...`). Never resolves `uploads/voices` or paths outside `uploads/`.
+ * Resolves a local file path inside `uploads/{images,videos,stories,audios,vault}` (or `temp`
+ * when `options.allowTemp` is set) from either `mediaPath` or `mediaUrl` (`/uploads/...`).
+ * Never resolves `uploads/voices` or paths outside `uploads/`.
  */
 export function resolveManagedMediaLocalPath(
   mediaPath?: string,
   mediaUrl?: string,
+  options?: { allowTemp?: boolean },
 ): string | null {
   const uploadsRoot = getUploadsRootDir();
+  const allowedDirs = options?.allowTemp ? MANAGED_UPLOAD_SUBDIRS : CLEANABLE_UPLOAD_SUBDIRS;
   const candidates: string[] = [];
 
   if (mediaPath?.trim()) {
@@ -154,7 +165,7 @@ export function resolveManagedMediaLocalPath(
       continue;
     }
     const [topSubdir] = rel.split(path.sep);
-    if (topSubdir && CLEANABLE_UPLOAD_SUBDIRS.has(topSubdir)) {
+    if (topSubdir && allowedDirs.has(topSubdir)) {
       return candidate;
     }
   }

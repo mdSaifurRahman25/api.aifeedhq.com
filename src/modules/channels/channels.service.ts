@@ -134,6 +134,20 @@ export async function connectChannel(
     }
   }
 
+  const crossTenantExisting = await SocialChannel.findOne({
+    tenantId: { $ne: input.tenantId },
+    platform: input.platform,
+    externalAccountId: resolvedExternalId,
+    status: { $ne: 'disconnected' },
+  });
+  if (crossTenantExisting) {
+    throw new AppError(
+      `${input.platform} account ${resolvedExternalId} is already connected to another organization.`,
+      409,
+      'CONFLICT',
+    );
+  }
+
   const existing = await SocialChannel.findOne({
     tenantId: input.tenantId,
     platform: input.platform,

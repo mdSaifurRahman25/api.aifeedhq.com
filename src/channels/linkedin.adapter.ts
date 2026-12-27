@@ -1,5 +1,5 @@
-import fs from 'node:fs/promises';
 import { AppError } from '../core/errors.js';
+import { loadSafeMediaBuffer } from '../core/urlSecurity.js';
 import { MetaApiError } from '../modules/posts/metaPublisher.service.js';
 import {
   ChannelCredentialsCheckResult,
@@ -34,29 +34,7 @@ function toAuthorUrn(externalAccountId: string): string {
 }
 
 async function loadBinaryMedia(mediaPath: string, mediaUrl: string): Promise<Buffer> {
-  if (mediaPath) {
-    try {
-      return await fs.readFile(mediaPath);
-    } catch {
-      // Fall back to mediaUrl fetch if file isn't local
-    }
-  }
-  if (mediaUrl) {
-    const res = await fetch(mediaUrl);
-    if (!res.ok) {
-      throw new AppError(
-        `Failed to fetch media for LinkedIn upload (${res.status})`,
-        502,
-        'UPSTREAM_PROVIDER_ERROR',
-      );
-    }
-    return Buffer.from(await res.arrayBuffer());
-  }
-  throw new AppError(
-    'Media file or URL is required for LinkedIn media post',
-    400,
-    'VALIDATION_ERROR',
-  );
+  return loadSafeMediaBuffer({ mediaPath, mediaUrl, label: 'LinkedIn upload' });
 }
 
 async function parseLinkedInJson<T>(res: Response, action: string): Promise<T> {
