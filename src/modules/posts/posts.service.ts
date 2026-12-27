@@ -1240,6 +1240,7 @@ export async function executeClaimedPostJob(
             topic: job.topic,
             brainContent: brain.content,
             voiceOverride,
+            reelVisualStyle: workspace?.reelVisualStyle,
             longVideoOptions,
             followUpCommentCount:
               job.followUpCommentCount && job.followUpCommentCount >= FOLLOWUP_COMMENT_MIN

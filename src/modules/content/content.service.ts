@@ -24,12 +24,21 @@ import {
   resolveTenantWorkspace,
   resolveWorkspaceBrainContent,
 } from '../workspaces/workspaces.service.js';
+import type { WorkspaceReelVisualStyle } from '../workspaces/workspaces.model.js';
+import {
+  direct3dSceneBeat,
+  type Character3dEmotion,
+  type Character3dFraming,
+  type Character3dId,
+  type Character3dSide,
+} from './character3d.service.js';
 import {
   alignSegmentsToSpeechAudio,
   checkFfmpegAvailable,
   concatAudioClips,
   extractSpeechPoseLevels,
   getAudioDurationSec,
+  HybridSceneClipSpec,
   LongVideoResolution,
   LongVideoSubtitleStyle,
   MotionGraphicRenderScene,
@@ -46,6 +55,7 @@ import {
   ReelSubtitleSegment,
   ReelVisualMotion,
   ReelWatermarkOptions,
+  renderHybridTimelineVideo,
   renderImageWithHeadlineOverlay,
   renderLongVideo,
   renderMotionGraphicsReel,
@@ -1005,6 +1015,7 @@ export async function generateContentForPost(params: {
   topic: string;
   brainContent: string;
   voiceOverride?: TtsOverrideConfig;
+  reelVisualStyle?: WorkspaceReelVisualStyle;
   longVideoOptions?: {
     imagesPerMinute?: 6 | 8 | 10;
     subtitleStyle?: LongVideoSubtitleStyle;
@@ -1017,6 +1028,108 @@ export async function generateContentForPost(params: {
       brainContent: params.brainContent,
       topic: params.topic,
     });
+    if (params.reelVisualStyle === '3d_presenter') {
+      const reelJobId = `auto-3d-${Date.now()}-${crypto.randomUUID().slice(0, 6)}`;
+      const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `aifeedhq-${reelJobId}-`));
+      const audioPath = path.join(tempDir, 'auto-3d-voice.mp3');
+      const outDir = path.resolve(process.cwd(), 'uploads', 'reels');
+      const filename = `reel-auto3d-${reelJobId}.mp4`;
+      const outputPath = path.join(outDir, filename);
+
+      try {
+        const ttsRes = await synthesizeSpeech(
+          motionDraft.voiceoverScript,
+          audioPath,
+          params.voiceOverride,
+        );
+        const usedIds = new Set<string>();
+        const scenesList = motionDraft.motionScenes;
+        const clipSpecs: HybridSceneClipSpec[] = [];
+        const sceneStates: Array<{
+          characterId: Character3dId;
+          emotion: Character3dEmotion;
+          framing: Character3dFraming;
+          side: Character3dSide;
+          headline: string;
+          narration: string;
+        }> = [];
+
+        for (let idx = 0; idx < scenesList.length; idx += 1) {
+          const sc = scenesList[idx];
+          const visId =
+            sc.sceneVisualId && isBuiltInFinanceSceneId(sc.sceneVisualId)
+              ? sc.sceneVisualId
+              : `fin-${String((idx % 80) + 1).padStart(2, '0')}`;
+          usedIds.add(visId);
+          const assetPath =
+            resolveFinanceSceneAssetPath(visId) || resolveFinanceSceneAssetPath('fin-01');
+          if (assetPath) {
+            clipSpecs.push({
+              kind: 'image',
+              filePath: assetPath,
+              durationSec: Math.max(3, Number(sc.durationSec) || 5),
+            });
+          }
+          const dir = direct3dSceneBeat(
+            `${sc.narration || ''} ${sc.headline || ''}`,
+            idx,
+            scenesList.length,
+          );
+          sceneStates.push({
+            characterId: dir.characterId,
+            emotion: dir.emotion,
+            framing: dir.framing,
+            side: dir.side,
+            headline: sc.headline,
+            narration: sc.narration,
+          });
+        }
+
+        if (clipSpecs.length > 0) {
+          await renderHybridTimelineVideo({
+            scenes: clipSpecs,
+            aspectRatio: '9:16',
+            audioPath,
+            outputPath,
+            tempDir,
+            scriptText: motionDraft.voiceoverScript,
+            subtitleStyle: 'pill',
+            character3d: {
+              characterId: 'mentor-3d',
+              sceneStates,
+            },
+          });
+          const stored = await uploadMediaToObjectStorage({
+            filePath: outputPath,
+            key: `reels/${filename}`,
+            contentType: 'video/mp4',
+          });
+          const reelPlan: GeneratedPostPlan = {
+            caption: motionDraft.caption,
+            voiceoverScript: motionDraft.voiceoverScript,
+            headline: params.topic,
+            provider: getAvailableTextProvider() || 'openrouter',
+          };
+          return {
+            postType: params.postType,
+            topic: params.topic,
+            caption: motionDraft.caption,
+            mediaPath: stored.filePath,
+            mediaUrl: stored.url,
+            usedTextModel: '',
+            usedImageModel: '',
+            usedTtsProvider: ttsRes.provider,
+            usedTtsVoice: ttsRes.voice || '',
+            generationCostUsd: DEFAULT_TEXT_PLAN_EST_USD,
+            costIsEstimated: true,
+            plan: reelPlan,
+          };
+        }
+      } finally {
+        await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+
     const rendered = await renderMotionGraphicsReelAsset({
       voiceoverScript: motionDraft.voiceoverScript,
       voiceOverride: params.voiceOverride,

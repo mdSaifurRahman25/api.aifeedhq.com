@@ -3110,6 +3110,7 @@ export interface Character3dRenderSpec {
     framing: Character3dFraming;
     side?: Character3dSide;
     headline?: string;
+    narration?: string;
   }>;
 }
 
@@ -3130,6 +3131,7 @@ async function compositeCharacter3dAndAudioPass(params: {
     emotion: Character3dEmotion;
     framing: Character3dFraming;
     side?: Character3dSide;
+    narration?: string;
   }>;
   characterId?: Character3dId;
 }): Promise<string> {
@@ -3657,6 +3659,7 @@ export async function renderHybridTimelineVideo(params: {
           emotion: params.character3d!.sceneStates[idx]?.emotion || 'explaining',
           framing: params.character3d!.sceneStates[idx]?.framing || 'stage',
           side: params.character3d!.sceneStates[idx]?.side || 'center',
+          narration: params.character3d!.sceneStates[idx]?.narration,
         })),
       });
     }

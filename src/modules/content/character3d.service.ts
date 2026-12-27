@@ -128,6 +128,72 @@ export function inferSceneChoreography(
 }
 
 /**
+ * AI Auto-Director: routes each story beat's spoken text to the best-fitting
+ * 3D cast host, emotion/gesture, camera framing, and left/right stage placement.
+ */
+export function direct3dSceneBeat(
+  text: string,
+  sceneIndex: number,
+  totalScenes: number,
+): {
+  characterId: Character3dId;
+  emotion: Character3dEmotion;
+  gesture: Character3dGesture;
+  framing: Character3dFraming;
+  side: Character3dSide;
+} {
+  const { emotion, gesture } = inferCharacter3dEmotionAndGesture(text, sceneIndex);
+  const base = inferSceneChoreography(sceneIndex, totalScenes);
+
+  if (sceneIndex === 0 || (totalScenes > 2 && sceneIndex === totalScenes - 1)) {
+    return { ...base, characterId: 'mentor-3d', emotion, gesture, framing: 'stage', side: 'center' };
+  }
+
+  const lower = (text || '').toLowerCase();
+  if (/দেখুন|উদাহরণ|স্ক্রিন|দৃশ্য|চার্ট|example|screen|demo|look at|watch/.test(lower)) {
+    return {
+      characterId: base.characterId,
+      emotion,
+      gesture,
+      framing: 'cutaway',
+      side: 'center',
+    };
+  }
+  if (
+    /ফোন|মোবাইল|অ্যাপ|সেটিং|কম্পিউটার|অনলাইন|ডিজিটাল|গ্যাজেট|phone|mobile|app|tech|gadget|setting|software|ai/.test(
+      lower,
+    )
+  ) {
+    return {
+      characterId: 'creator-3d',
+      emotion,
+      gesture,
+      framing: 'pip',
+      side: sceneIndex % 2 === 1 ? 'right' : 'left',
+    };
+  }
+  if (
+    /সতর্ক|ভুল|টিপস|পরামর্শ|হিসাব|বাজেট|সঞ্চয়|সঞ্চয়|টাকা|warning|mistake|advice|budget|save|finance|tip/.test(
+      lower,
+    )
+  ) {
+    return {
+      characterId: 'advisor-3d',
+      emotion,
+      gesture,
+      framing: 'pip',
+      side: sceneIndex % 2 === 0 ? 'left' : 'right',
+    };
+  }
+
+  return {
+    ...base,
+    emotion,
+    gesture,
+  };
+}
+
+/**
  * Infers expressive 3D emotional state & body gesture from scene narration/headline
  * when the user leaves auto-detect or wants scene-by-scene organic variety.
  */
@@ -182,15 +248,33 @@ function resolveFfmpegBin(): string {
   return configured || 'ffmpeg';
 }
 
+export interface PhoneticSubtitleHint {
+  startSec: number;
+  endSec: number;
+  text: string;
+}
+
+function resolvePhoneticBiasForText(text: string): Character3dViseme | null {
+  const lower = (text || '').toLowerCase();
+  const roundCount = (lower.match(/[oouuোৌুূওউঊ]/g) || []).length;
+  const eeCount = (lower.match(/[eeiiিীেৈইঈএ]/g) || []).length;
+  const aaCount = (lower.match(/[aaাআ]/g) || []).length;
+  if (roundCount > eeCount + 1 && roundCount > aaCount) return 'oo';
+  if (eeCount > aaCount + 1) return 'ee';
+  if (aaCount > 0) return 'aa';
+  return null;
+}
+
 /**
  * Extracts 15fps (`bucketSec = 1/15`) acoustic viseme classifications from any voice file
- * via single-pass 8kHz mono PCM analysis (low/high band balance + zero-crossing rate).
- * Runs in ~15-30ms on VPS without ffprobe or ML runtimes.
+ * via single-pass 8kHz mono PCM analysis (low/high band balance + zero-crossing rate),
+ * optionally refined with spoken syllable phonetic hints (`subtitleHints`).
  */
 export async function extractSpeechVisemeTimeline(
   audioPath: string,
   bucketSec = 1 / 15,
   ffmpegBin?: string,
+  subtitleHints?: PhoneticSubtitleHint[],
 ): Promise<Character3dViseme[]> {
   try {
     const sampleRate = 8000;
@@ -263,14 +347,18 @@ export async function extractSpeechVisemeTimeline(
         : globalMaxRms * 0.35;
 
     let openStreak = 0;
-    return features.map((f) => {
+    return features.map((f, idx) => {
       if (f.rms <= silenceFloor) {
         openStreak = 0;
         return 'sil';
       }
       openStreak += 1;
 
-      // Natural consonant closure cadence every ~5 frames on sustained speech
+      const t = idx * bucketSec;
+      const hint = subtitleHints?.find((h) => t >= h.startSec && t < h.endSec);
+      const phoneticBias = hint ? resolvePhoneticBiasForText(hint.text) : null;
+
+      // Natural consonant closure cadence every ~6 frames on sustained speech
       if (openStreak % 6 === 0 && f.rms < midThreshold * 1.3) {
         return 'pp';
       }
@@ -282,6 +370,9 @@ export async function extractSpeechVisemeTimeline(
       }
       if (f.lowRatio > 0.76 && f.highRatio < 0.38) {
         return 'oo';
+      }
+      if (phoneticBias && openStreak % 3 === 1) {
+        return phoneticBias;
       }
       return openStreak % 5 === 4 ? 'ee' : 'aa';
     });
@@ -297,6 +388,7 @@ export interface Character3dTimelineWindow {
   emotion: Character3dEmotion;
   framing: Character3dFraming;
   side?: Character3dSide;
+  narration?: string;
 }
 
 export interface Character3dConcatResult {
@@ -331,10 +423,18 @@ export async function buildCharacter3dConcatFile(params: {
 
   const fps = 15;
   const bucketSec = 1 / fps;
+  const hints: PhoneticSubtitleHint[] = params.windows
+    .filter((w) => w.narration && w.narration.trim().length > 0)
+    .map((w) => ({
+      startSec: w.startSec,
+      endSec: w.endSec,
+      text: w.narration!.trim(),
+    }));
   const visemes = await extractSpeechVisemeTimeline(
     params.audioPath,
     bucketSec,
     params.ffmpegBin,
+    hints.length > 0 ? hints : undefined,
   );
   const totalFrames = Math.max(
     visemes.length,

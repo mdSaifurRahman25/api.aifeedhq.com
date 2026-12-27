@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import {
   buildCharacter3dConcatFile,
   CHARACTER_3D_CATALOG,
+  direct3dSceneBeat,
   extractSpeechVisemeTimeline,
   inferCharacter3dEmotionAndGesture,
   inferSceneChoreography,
@@ -56,6 +57,18 @@ test('3D character catalog, 240 baked sprites across 3 cast rigs, and multi-scen
     side: 'center',
   });
 
+  // Phase 3 AI Auto-Director topic/narration routing
+  const mobileBeat = direct3dSceneBeat('কিভাবে মোবাইল ফোন সেটিংস অপটিমাইজ করবেন', 1, 5);
+  assert.equal(mobileBeat.characterId, 'creator-3d');
+  assert.equal(mobileBeat.framing, 'pip');
+
+  const adviceBeat = direct3dSceneBeat('মাসিক বাজেট ও সঞ্চয় করার সঠিক পরামর্শ', 3, 5);
+  assert.equal(adviceBeat.characterId, 'advisor-3d');
+  assert.equal(adviceBeat.framing, 'pip');
+
+  const demoBeat = direct3dSceneBeat('উদাহরণ হিসেবে নিচের স্ক্রিনটি দেখুন', 2, 5);
+  assert.equal(demoBeat.framing, 'cutaway');
+
   assert.deepEqual(
     inferCharacter3dEmotionAndGesture('কেন মানুষ টাকা হারায়?', 1),
     { emotion: 'thinking', gesture: 'think' },
@@ -101,7 +114,10 @@ test('FFmpeg 8kHz viseme extraction & full 9:16 3D stage/PiP/cutaway Reel render
     { timeout: 15_000 },
   );
 
-  const visemes = await extractSpeechVisemeTimeline(audioPath, 1 / 15, ffmpeg);
+  const visemes = await extractSpeechVisemeTimeline(audioPath, 1 / 15, ffmpeg, [
+    { startSec: 0, endSec: 2.2, text: 'সবাই ভালো থাকুন ও শিখুন' },
+    { startSec: 2.2, endSec: 4.5, text: 'স্মার্ট বাজেট ও সেভিংস গাইড' },
+  ]);
   assert.ok(visemes.length >= 60, `Expected ~68 visemes, got ${visemes.length}`);
   assert.ok(visemes.includes('sil'), 'Expected silence visemes in gap');
   assert.ok(

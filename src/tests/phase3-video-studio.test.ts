@@ -483,6 +483,33 @@ test('Phase 3: Voice record + Gemini STT, ephemeral B-roll upload, and non-block
       fallbackStt.json.data.transcript,
       'OpenRouter fallback transcribed audio cleanly.',
     );
+
+    // 6. Workspace reelVisualStyle ('3d_presenter') persists cleanly for Bulk & Sheet automation
+    const patchWsRes = await apiRequest<{
+      ok: boolean;
+      data: { workspace: { id: string; reelVisualStyle: string } };
+    }>(`/api/v1/workspaces/${workspaceId}`, {
+      method: 'PUT',
+      cookie: user.cookie,
+      tenantId,
+      body: { reelVisualStyle: '3d_presenter' },
+    });
+    assert.equal(patchWsRes.status, 200, patchWsRes.rawText);
+    assert.equal(patchWsRes.json.data.workspace.reelVisualStyle, '3d_presenter');
+
+    const listWsRes = await apiRequest<{
+      ok: boolean;
+      data: { workspaces: Array<{ id: string; reelVisualStyle: string }> };
+    }>('/api/v1/workspaces', {
+      method: 'GET',
+      cookie: user.cookie,
+      tenantId,
+    });
+    assert.equal(listWsRes.status, 200, listWsRes.rawText);
+    assert.equal(
+      listWsRes.json.data.workspaces.find((w) => w.id === workspaceId)?.reelVisualStyle,
+      '3d_presenter',
+    );
   } finally {
     if (prevGeminiKey === undefined) delete process.env.GEMINI_API_KEY;
     else process.env.GEMINI_API_KEY = prevGeminiKey;

@@ -28,6 +28,7 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
       name: 'Primary Page',
       timezone: '',
       contentLanguage: 'both' as const,
+      reelVisualStyle: '2d_animation' as const,
       googleSheetId: defaultSheetId,
       googleDocBrainId: defaultDocBrainId,
       aiBrainSource: 'in_app' as const,
@@ -72,6 +73,10 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
       doc.contentLanguage === 'bn' || doc.contentLanguage === 'en' || doc.contentLanguage === 'both'
         ? doc.contentLanguage
         : ('both' as const),
+    reelVisualStyle:
+      doc.reelVisualStyle === '3d_presenter'
+        ? ('3d_presenter' as const)
+        : ('2d_animation' as const),
     googleSheetId: doc.googleSheetId || defaultSheetId,
     googleDocBrainId: doc.googleDocBrainId || defaultDocBrainId,
     aiBrainSource:

@@ -22,8 +22,7 @@ import {
 } from '../billing/credit.service.js';
 import { renderMotionGraphicsReelAsset } from '../content/content.service.js';
 import {
-  inferCharacter3dEmotionAndGesture,
-  inferSceneChoreography,
+  direct3dSceneBeat,
   normalizeCharacter3dId,
   type Character3dEmotion,
   type Character3dFraming,
@@ -272,11 +271,11 @@ export async function planStudioVideoScript(params: {
       caption: motion.caption,
       voiceoverScript: motion.voiceoverScript,
       scenes: motion.motionScenes.map((sc, idx) => {
-        const inferred = inferCharacter3dEmotionAndGesture(
+        const dir = direct3dSceneBeat(
           `${sc.narration || ''} ${sc.headline || ''}`,
           idx,
+          motion.motionScenes.length,
         );
-        const choreo = inferSceneChoreography(idx, motion.motionScenes.length);
         return {
           headline: sc.headline,
           visualPrompt: sc.subtext || sc.headline,
@@ -288,11 +287,11 @@ export async function planStudioVideoScript(params: {
               : ('ai_image' as const),
           presetCharacterId: 'guide-explaining',
           sceneVisualId: sc.sceneVisualId,
-          characterId: choreo.characterId,
-          emotion: inferred.emotion,
-          gesture: inferred.gesture,
-          framing: choreo.framing,
-          side: choreo.side,
+          characterId: dir.characterId,
+          emotion: dir.emotion,
+          gesture: dir.gesture,
+          framing: dir.framing,
+          side: dir.side,
         };
       }),
     };
@@ -330,11 +329,11 @@ export async function planStudioVideoScript(params: {
   const rawLongScenes = plan.scenes || [];
   const scenes = rawLongScenes.map((sc, idx) => {
     const matched = matchFinanceSceneForText(sc.narration || sc.visualPrompt || cleanTopic, idx, usedIds);
-    const inferred = inferCharacter3dEmotionAndGesture(
+    const dir = direct3dSceneBeat(
       sc.narration || sc.visualPrompt || cleanTopic,
       idx,
+      rawLongScenes.length,
     );
-    const choreo = inferSceneChoreography(idx, rawLongScenes.length);
     return {
       headline: `Scene ${idx + 1}`,
       visualPrompt: sc.visualPrompt,
@@ -346,11 +345,11 @@ export async function planStudioVideoScript(params: {
           : ('ai_image' as const),
       presetCharacterId: 'guide-explaining',
       sceneVisualId: matched.sceneVisualId,
-      characterId: choreo.characterId,
-      emotion: inferred.emotion,
-      gesture: inferred.gesture,
-      framing: choreo.framing,
-      side: choreo.side,
+      characterId: dir.characterId,
+      emotion: dir.emotion,
+      gesture: dir.gesture,
+      framing: dir.framing,
+      side: dir.side,
     };
   });
 
@@ -864,29 +863,29 @@ export async function executeQueuedVideoStudioJob(params: {
       ? {
           characterId: fallbackCharId,
           sceneStates: payload.scenes.map((sc, idx) => {
-            const inferred = inferCharacter3dEmotionAndGesture(
+            const dir = direct3dSceneBeat(
               `${sc.narration || ''} ${sc.headline || ''} ${sc.visualPrompt || ''}`,
               idx,
-              sc.emotion,
-              sc.gesture,
+              payload.scenes.length,
             );
-            const choreo = inferSceneChoreography(idx, payload.scenes.length);
+            const emotion: Character3dEmotion = sc.emotion || dir.emotion;
             const framing: Character3dFraming =
               sc.framing === 'stage' || sc.framing === 'pip' || sc.framing === 'cutaway'
                 ? sc.framing
-                : choreo.framing;
+                : dir.framing;
             const side: Character3dSide =
               sc.side === 'center' || sc.side === 'left' || sc.side === 'right'
                 ? sc.side
                 : framing === 'stage'
                   ? 'center'
-                  : choreo.side;
+                  : dir.side;
             return {
-              characterId: sc.characterId ? normalizeCharacter3dId(sc.characterId) : fallbackCharId,
-              emotion: inferred.emotion,
+              characterId: sc.characterId ? normalizeCharacter3dId(sc.characterId) : dir.characterId,
+              emotion,
               framing,
               side,
               headline: sc.headline,
+              narration: sc.narration,
             };
           }),
         }

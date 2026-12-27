@@ -30,6 +30,7 @@ import {
   IWorkspaceConfig,
   WorkspaceConfig,
   WorkspaceContentLanguage,
+  WorkspaceReelVisualStyle,
   WorkspaceVoiceMode,
 } from './workspaces.model.js';
 
@@ -38,6 +39,7 @@ export interface WorkspaceInputBody {
   name?: string;
   timezone?: string;
   contentLanguage?: WorkspaceContentLanguage;
+  reelVisualStyle?: WorkspaceReelVisualStyle;
   googleSheetId?: string;
   googleDocBrainId?: string;
   aiBrainSource?: AiBrainSource;
@@ -57,6 +59,7 @@ interface WorkspaceUpdateFields {
   name?: string;
   timezone?: string;
   contentLanguage?: WorkspaceContentLanguage;
+  reelVisualStyle?: WorkspaceReelVisualStyle;
   googleSheetId?: string;
   googleDocBrainId?: string;
   aiBrainSource?: AiBrainSource;
@@ -106,6 +109,9 @@ function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
   }
   if (body.contentLanguage === 'bn' || body.contentLanguage === 'en' || body.contentLanguage === 'both') {
     updateFields.contentLanguage = body.contentLanguage;
+  }
+  if (body.reelVisualStyle === '2d_animation' || body.reelVisualStyle === '3d_presenter') {
+    updateFields.reelVisualStyle = body.reelVisualStyle;
   }
   if (typeof body.googleSheetId === 'string') {
     updateFields.googleSheetId = extractGoogleResourceId(body.googleSheetId);

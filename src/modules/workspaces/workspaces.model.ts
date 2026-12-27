@@ -4,6 +4,7 @@ export type WorkspaceVoiceStatus = 'none' | 'training' | 'ready' | 'failed';
 export type WorkspaceVoiceMode = 'platform_default' | 'catalog_preset' | 'cloned_brand';
 export type AiBrainSource = 'google_doc' | 'in_app';
 export type WorkspaceContentLanguage = 'bn' | 'en' | 'both';
+export type WorkspaceReelVisualStyle = '2d_animation' | '3d_presenter';
 
 export interface IWorkspaceConfig extends Document {
   tenantId: string;
@@ -11,6 +12,7 @@ export interface IWorkspaceConfig extends Document {
   name: string;
   timezone: string;
   contentLanguage: WorkspaceContentLanguage;
+  reelVisualStyle: WorkspaceReelVisualStyle;
   googleSheetId: string;
   googleDocBrainId: string;
   aiBrainSource: AiBrainSource;
@@ -47,6 +49,11 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
       type: String,
       enum: ['bn', 'en', 'both'],
       default: 'both',
+    },
+    reelVisualStyle: {
+      type: String,
+      enum: ['2d_animation', '3d_presenter'],
+      default: '2d_animation',
     },
     googleSheetId: { type: String, default: '' },
     googleDocBrainId: { type: String, default: '' },
