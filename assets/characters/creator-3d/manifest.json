@@ -1,0 +1,28 @@
+{
+  "id": "creator-3d",
+  "displayName": "Tech & Story Creator",
+  "width": 480,
+  "height": 640,
+  "states": [
+    "explaining",
+    "happy",
+    "thinking",
+    "alert",
+    "chuckle"
+  ],
+  "phases": [
+    0,
+    1,
+    2
+  ],
+  "visemes": [
+    "sil",
+    "pp",
+    "aa",
+    "ee",
+    "oo"
+  ],
+  "pattern": "{state}_p{phase}_{viseme}.png",
+  "blinkPattern": "{state}_blink.png",
+  "totalSprites": 80
+}

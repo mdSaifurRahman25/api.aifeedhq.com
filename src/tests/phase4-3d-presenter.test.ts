@@ -10,6 +10,8 @@ import {
   CHARACTER_3D_CATALOG,
   extractSpeechVisemeTimeline,
   inferCharacter3dEmotionAndGesture,
+  inferSceneChoreography,
+  listCharacter3dCatalog,
   resolveCharacter3dSpriteDir,
 } from '../modules/content/character3d.service.js';
 import { renderHybridTimelineVideo, resolveFfmpegBinary } from '../modules/content/ffmpeg.service.js';
@@ -24,16 +26,35 @@ after(async () => {
   }
 });
 
-test('3D character catalog, 80 baked sprites, and keyword emotion inference', async () => {
-  const entry = CHARACTER_3D_CATALOG['mentor-3d'];
-  assert.equal(entry.id, 'mentor-3d');
+test('3D character catalog, 240 baked sprites across 3 cast rigs, and multi-scene choreography', async () => {
+  const catalog = listCharacter3dCatalog();
+  assert.equal(catalog.length, 3);
+  for (const id of ['mentor-3d', 'creator-3d', 'advisor-3d'] as const) {
+    const entry = CHARACTER_3D_CATALOG[id];
+    assert.equal(entry.id, id);
+    const spriteDir = resolveCharacter3dSpriteDir(id);
+    const files = await fs.readdir(spriteDir);
+    assert.ok(files.includes('manifest.json'), `${id} manifest.json must exist`);
+    assert.ok(files.includes('happy_p0_aa.png'), `${id} happy_p0_aa.png must exist`);
+    assert.ok(files.includes('explaining_blink.png'), `${id} explaining_blink.png must exist`);
+    assert.ok(files.length >= 80, `Expected >= 80 files in ${id}, found ${files.length}`);
+  }
 
-  const spriteDir = resolveCharacter3dSpriteDir('mentor-3d');
-  const files = await fs.readdir(spriteDir);
-  assert.ok(files.includes('manifest.json'), 'manifest.json must exist in 3D sprite pack');
-  assert.ok(files.includes('happy_p0_aa.png'), 'happy_p0_aa.png must exist');
-  assert.ok(files.includes('explaining_blink.png'), 'explaining_blink.png must exist');
-  assert.ok(files.length >= 80, `Expected >= 80 files in sprite pack, found ${files.length}`);
+  assert.deepEqual(inferSceneChoreography(0, 4), {
+    characterId: 'mentor-3d',
+    framing: 'stage',
+    side: 'center',
+  });
+  assert.deepEqual(inferSceneChoreography(1, 4), {
+    characterId: 'creator-3d',
+    framing: 'pip',
+    side: 'right',
+  });
+  assert.deepEqual(inferSceneChoreography(2, 4), {
+    characterId: 'creator-3d',
+    framing: 'cutaway',
+    side: 'center',
+  });
 
   assert.deepEqual(
     inferCharacter3dEmotionAndGesture('কেন মানুষ টাকা হারায়?', 1),
@@ -93,17 +114,18 @@ test('FFmpeg 8kHz viseme extraction & full 9:16 3D stage/PiP/cutaway Reel render
     audioPath,
     totalDurationSec: 4.5,
     windows: [
-      { startSec: 0, endSec: 1.5, emotion: 'happy', framing: 'stage' },
-      { startSec: 1.5, endSec: 3.0, emotion: 'alert', framing: 'pip' },
-      { startSec: 3.0, endSec: 4.5, emotion: 'thinking', framing: 'cutaway' },
+      { startSec: 0, endSec: 1.5, characterId: 'mentor-3d', emotion: 'happy', framing: 'stage', side: 'center' },
+      { startSec: 1.5, endSec: 3.0, characterId: 'creator-3d', emotion: 'alert', framing: 'pip', side: 'left' },
+      { startSec: 3.0, endSec: 4.5, characterId: 'advisor-3d', emotion: 'thinking', framing: 'pip', side: 'right' },
     ],
     tempDir: dir,
     ffmpegBin: ffmpeg,
   });
   assert.ok(concatRes !== null, 'Concat demuxer plan must build cleanly');
   const concatBody = await fs.readFile(concatRes.concatPath, 'utf8');
-  assert.ok(concatBody.includes('happy_p'), 'Must emit happy pose frames');
-  assert.ok(concatBody.includes('alert_p'), 'Must emit alert pose frames');
+  assert.ok(concatBody.includes('mentor-3d'), 'Must include mentor-3d sprite paths');
+  assert.ok(concatBody.includes('creator-3d'), 'Must switch to creator-3d sprite paths');
+  assert.ok(concatBody.includes('advisor-3d'), 'Must switch to advisor-3d sprite paths');
 
   const rendered = await renderHybridTimelineVideo({
     scenes: [
@@ -120,9 +142,9 @@ test('FFmpeg 8kHz viseme extraction & full 9:16 3D stage/PiP/cutaway Reel render
     character3d: {
       characterId: 'mentor-3d',
       sceneStates: [
-        { emotion: 'happy', framing: 'stage' },
-        { emotion: 'alert', framing: 'pip' },
-        { emotion: 'thinking', framing: 'cutaway' },
+        { characterId: 'mentor-3d', emotion: 'happy', framing: 'stage', side: 'center', headline: 'ধাপ ১: শুরু' },
+        { characterId: 'creator-3d', emotion: 'alert', framing: 'pip', side: 'left', headline: 'ধাপ ২: ডেমো' },
+        { characterId: 'advisor-3d', emotion: 'thinking', framing: 'pip', side: 'right', headline: 'ধাপ ৩: টিপস' },
       ],
     },
   });

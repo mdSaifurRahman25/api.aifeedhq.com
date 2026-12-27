@@ -11,6 +11,7 @@ import {
   type Character3dEmotion,
   type Character3dFraming,
   type Character3dId,
+  type Character3dSide,
 } from './character3d.service.js';
 import { ReelSceneVisualEffect } from './financeLibrary.js';
 
@@ -3104,8 +3105,11 @@ const XFADE_TRANSITIONS = ['fade', 'smoothleft', 'wipeleft', 'dissolve', 'fadebl
 export interface Character3dRenderSpec {
   characterId?: Character3dId;
   sceneStates: Array<{
+    characterId?: Character3dId;
     emotion: Character3dEmotion;
     framing: Character3dFraming;
+    side?: Character3dSide;
+    headline?: string;
   }>;
 }
 
@@ -3122,8 +3126,10 @@ async function compositeCharacter3dAndAudioPass(params: {
   windows: Array<{
     startSec: number;
     endSec: number;
+    characterId?: Character3dId;
     emotion: Character3dEmotion;
     framing: Character3dFraming;
+    side?: Character3dSide;
   }>;
   characterId?: Character3dId;
 }): Promise<string> {
@@ -3140,11 +3146,14 @@ async function compositeCharacter3dAndAudioPass(params: {
   const stageExprs = params.windows
     .filter((w) => w.framing === 'stage')
     .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
-  const pipExprs = params.windows
-    .filter((w) => w.framing === 'pip')
+  const pipLeftExprs = params.windows
+    .filter((w) => w.framing === 'pip' && w.side === 'left')
+    .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
+  const pipRightExprs = params.windows
+    .filter((w) => w.framing === 'pip' && w.side !== 'left')
     .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
 
-  if (!concatRes || (stageExprs.length === 0 && pipExprs.length === 0)) {
+  if (!concatRes || (stageExprs.length === 0 && pipLeftExprs.length === 0 && pipRightExprs.length === 0)) {
     if (params.assPath) {
       await runFfmpeg([
         '-y',
@@ -3203,51 +3212,60 @@ async function compositeCharacter3dAndAudioPass(params: {
       : Math.round(params.dims.width * 0.34);
   const pipW =
     params.aspectRatio === '9:16'
-      ? Math.round(params.dims.width * 0.33)
-      : Math.round(params.dims.width * 0.21);
+      ? Math.round(params.dims.width * 0.34)
+      : Math.round(params.dims.width * 0.22);
 
-  const stageXY =
-    params.aspectRatio === '9:16'
-      ? 'x=(W-w)/2:y=H-h-180'
-      : 'x=W-w-56:y=H-h-24';
-  const pipXY =
-    params.aspectRatio === '9:16'
-      ? 'x=W-w-32:y=H-h-330'
-      : 'x=W-w-36:y=H-h-40';
+  const slots: Array<{ name: string; width: number; xy: string; enableExpr: string }> = [];
+  if (stageExprs.length > 0) {
+    slots.push({
+      name: 'stage',
+      width: stageW,
+      xy: params.aspectRatio === '9:16' ? 'x=(W-w)/2:y=H-h-180' : 'x=W-w-56:y=H-h-24',
+      enableExpr: stageExprs.join('+'),
+    });
+  }
+  if (pipLeftExprs.length > 0) {
+    slots.push({
+      name: 'pipL',
+      width: pipW,
+      xy: params.aspectRatio === '9:16' ? 'x=28:y=H-h-330' : 'x=36:y=H-h-36',
+      enableExpr: pipLeftExprs.join('+'),
+    });
+  }
+  if (pipRightExprs.length > 0) {
+    slots.push({
+      name: 'pipR',
+      width: pipW,
+      xy: params.aspectRatio === '9:16' ? 'x=W-w-28:y=H-h-330' : 'x=W-w-36:y=H-h-36',
+      enableExpr: pipRightExprs.join('+'),
+    });
+  }
 
   const filterParts: string[] = [];
-  let videoPad = '[0:v]';
-
-  if (stageExprs.length > 0 && pipExprs.length > 0) {
-    filterParts.push(`[1:v]format=rgba,fps=${params.fps},split=2[c3ds][c3dp]`);
-    filterParts.push(`[c3ds]scale=${stageW}:-1:flags=lanczos[char_stage]`);
-    filterParts.push(`[c3dp]scale=${pipW}:-1:flags=lanczos[char_pip]`);
-    filterParts.push(
-      `[0:v][char_stage]overlay=${stageXY}:eof_action=pass:enable='${stageExprs.join('+')}'[v_stage]`,
-    );
-    const outNext = params.assPath ? '[v_chars]' : '[vout]';
-    filterParts.push(
-      `[v_stage][char_pip]overlay=${pipXY}:eof_action=pass:enable='${pipExprs.join('+')}'${outNext}`,
-    );
-    videoPad = outNext;
-  } else if (stageExprs.length > 0) {
-    filterParts.push(`[1:v]format=rgba,fps=${params.fps},scale=${stageW}:-1:flags=lanczos[char_stage]`);
-    const outNext = params.assPath ? '[v_chars]' : '[vout]';
-    filterParts.push(
-      `[0:v][char_stage]overlay=${stageXY}:eof_action=pass:enable='${stageExprs.join('+')}'${outNext}`,
-    );
-    videoPad = outNext;
+  if (slots.length === 1) {
+    const s = slots[0];
+    filterParts.push(`[1:v]format=rgba,fps=${params.fps},scale=${s.width}:-1:flags=lanczos[c_${s.name}]`);
   } else {
-    filterParts.push(`[1:v]format=rgba,fps=${params.fps},scale=${pipW}:-1:flags=lanczos[char_pip]`);
-    const outNext = params.assPath ? '[v_chars]' : '[vout]';
+    const splitNames = slots.map((s) => `[csrc_${s.name}]`).join('');
+    filterParts.push(`[1:v]format=rgba,fps=${params.fps},split=${slots.length}${splitNames}`);
+    for (const s of slots) {
+      filterParts.push(`[csrc_${s.name}]scale=${s.width}:-1:flags=lanczos[c_${s.name}]`);
+    }
+  }
+
+  let currentVideoPad = '[0:v]';
+  for (let i = 0; i < slots.length; i += 1) {
+    const s = slots[i];
+    const isLastSlot = i === slots.length - 1;
+    const outPad = isLastSlot && !params.assPath ? '[vout]' : `[v_slot_${i}]`;
     filterParts.push(
-      `[0:v][char_pip]overlay=${pipXY}:eof_action=pass:enable='${pipExprs.join('+')}'${outNext}`,
+      `${currentVideoPad}[c_${s.name}]overlay=${s.xy}:eof_action=pass:enable='${s.enableExpr}'${outPad}`,
     );
-    videoPad = outNext;
+    currentVideoPad = outPad;
   }
 
   if (params.assPath) {
-    filterParts.push(`${videoPad}${buildAssFilterExpr(params.assPath)}[vout]`);
+    filterParts.push(`${currentVideoPad}${buildAssFilterExpr(params.assPath)}[vout]`);
   }
 
   await runFfmpeg([
@@ -3406,8 +3424,9 @@ export async function renderHybridTimelineVideo(params: {
     Boolean(params.scriptText?.trim() || (params.subtitleSegments && params.subtitleSegments.length > 0));
 
   let assPath = '';
+  const has3d = Boolean(params.character3d && params.character3d.sceneStates.length > 0);
   if (hasSubsSource) {
-    const assText =
+    let assText =
       params.aspectRatio === '9:16'
         ? buildReelAssContent({
             scriptText: params.scriptText || '',
@@ -3428,13 +3447,33 @@ export async function renderHybridTimelineVideo(params: {
             resolution: params.resolution || '720p',
             segments: params.subtitleSegments,
           });
+
+    if (has3d && params.character3d) {
+      const topX = Math.round(dims.width / 2);
+      const topY = params.aspectRatio === '9:16' ? 140 : 62;
+      const topFontSize = params.aspectRatio === '9:16' ? 44 : 34;
+      const titleLines: string[] = [];
+      for (let i = 0; i < schedule.length; i += 1) {
+        const headline = (params.character3d.sceneStates[i]?.headline || '').trim();
+        if (!headline) continue;
+        const safeTitle = headline.replace(/[\r\n]+/g, ' ').replace(/[{}]/g, '').slice(0, 70);
+        const tStart = formatAssTimestamp(schedule[i].startSec);
+        const tEnd = formatAssTimestamp(schedule[i].endSec);
+        titleLines.push(
+          `Dialogue: 2,${tStart},${tEnd},Default,,0,0,0,,{\\an8\\pos(${topX},${topY})\\fs${topFontSize}\\b1\\1c&HFFFFFF&\\3c&H312E81&\\bord4\\shad2\\fad(220,180)}${safeTitle}`,
+        );
+      }
+      if (titleLines.length > 0) {
+        assText = `${assText.trimEnd()}\n${titleLines.join('\n')}\n`;
+      }
+    }
+
     assPath = path.join(params.tempDir, 'hybrid-subs.ass');
     await fs.writeFile(assPath, assText, 'utf8');
   }
 
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
   const durStr = audioDuration.toFixed(3);
-  const has3d = Boolean(params.character3d && params.character3d.sceneStates.length > 0);
   const baseVideoTarget = has3d
     ? path.join(params.tempDir, 'hybrid-3d-base.mp4')
     : params.outputPath;
@@ -3614,8 +3653,10 @@ export async function renderHybridTimelineVideo(params: {
         windows: schedule.map((sc, idx) => ({
           startSec: sc.startSec,
           endSec: sc.endSec,
+          characterId: params.character3d!.sceneStates[idx]?.characterId || params.character3d!.characterId,
           emotion: params.character3d!.sceneStates[idx]?.emotion || 'explaining',
           framing: params.character3d!.sceneStates[idx]?.framing || 'stage',
+          side: params.character3d!.sceneStates[idx]?.side || 'center',
         })),
       });
     }

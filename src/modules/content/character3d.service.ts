@@ -13,15 +13,17 @@ import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
 
-export type Character3dId = 'mentor-3d';
+export type Character3dId = 'mentor-3d' | 'creator-3d' | 'advisor-3d';
 export type Character3dEmotion = 'explaining' | 'happy' | 'thinking' | 'alert' | 'chuckle';
 export type Character3dGesture = 'explain' | 'idle' | 'point' | 'think' | 'laugh';
 export type Character3dFraming = 'stage' | 'pip' | 'cutaway';
+export type Character3dSide = 'center' | 'left' | 'right';
 export type Character3dViseme = 'sil' | 'pp' | 'aa' | 'ee' | 'oo';
 
 export interface Character3dCatalogEntry {
   id: Character3dId;
   displayName: string;
+  roleLabel: string;
   tagline: string;
   glbPublicPath: string;
   spriteDir: string;
@@ -31,11 +33,39 @@ export const CHARACTER_3D_CATALOG: Record<Character3dId, Character3dCatalogEntry
   'mentor-3d': {
     id: 'mentor-3d',
     displayName: 'Smart 3D Presenter',
-    tagline: 'Expressive 3D host in tailored blazer & shirt with audio-driven lip-sync',
+    roleLabel: 'Main Host (Indigo Blazer)',
+    tagline: 'Expressive host in tailored blazer & shirt with audio-driven lip-sync',
     glbPublicPath: '/characters/mentor-3d.glb',
     spriteDir: path.resolve(process.cwd(), 'assets', 'characters', 'mentor-3d'),
   },
+  'creator-3d': {
+    id: 'creator-3d',
+    displayName: 'Tech & Story Creator',
+    roleLabel: 'Tech / Demo Co-Host (Hoodie + Glasses)',
+    tagline: 'Energetic creator in emerald hoodie & glasses for app/mobile/product demos',
+    glbPublicPath: '/characters/creator-3d.glb',
+    spriteDir: path.resolve(process.cwd(), 'assets', 'characters', 'creator-3d'),
+  },
+  'advisor-3d': {
+    id: 'advisor-3d',
+    displayName: 'Friendly Advisor Host',
+    roleLabel: 'Advisor / Co-Host (Teal Jacket)',
+    tagline: 'Warm articulate advisor in teal jacket & coral scarf for Q&A and storytelling',
+    glbPublicPath: '/characters/advisor-3d.glb',
+    spriteDir: path.resolve(process.cwd(), 'assets', 'characters', 'advisor-3d'),
+  },
 };
+
+export function listCharacter3dCatalog(): Character3dCatalogEntry[] {
+  return Object.values(CHARACTER_3D_CATALOG);
+}
+
+export function normalizeCharacter3dId(raw?: string): Character3dId {
+  if (raw === 'creator-3d' || raw === 'advisor-3d' || raw === 'mentor-3d') {
+    return raw;
+  }
+  return 'mentor-3d';
+}
 
 const VALID_EMOTIONS = new Set<Character3dEmotion>([
   'explaining',
@@ -62,8 +92,39 @@ const STATE_TO_DEFAULT_GESTURE: Record<Character3dEmotion, Character3dGesture> =
 };
 
 export function resolveCharacter3dSpriteDir(characterId: Character3dId = 'mentor-3d'): string {
-  const entry = CHARACTER_3D_CATALOG[characterId] || CHARACTER_3D_CATALOG['mentor-3d'];
-  return entry.spriteDir;
+  const safeId = normalizeCharacter3dId(characterId);
+  return CHARACTER_3D_CATALOG[safeId].spriteDir;
+}
+
+/**
+ * Assigns dynamic multi-character cast & camera choreography across ordered story scenes
+ * so viewers see character switching, side-to-side PiP moves, and visual cutaways cleanly.
+ */
+export function inferSceneChoreography(
+  sceneIndex: number,
+  totalScenes: number,
+): {
+  characterId: Character3dId;
+  framing: Character3dFraming;
+  side: Character3dSide;
+} {
+  if (sceneIndex === 0) {
+    return { characterId: 'mentor-3d', framing: 'stage', side: 'center' };
+  }
+  if (totalScenes > 2 && sceneIndex === totalScenes - 1) {
+    return { characterId: 'mentor-3d', framing: 'stage', side: 'center' };
+  }
+  const beat = sceneIndex % 4;
+  if (beat === 1) {
+    return { characterId: 'creator-3d', framing: 'pip', side: 'right' };
+  }
+  if (beat === 2) {
+    return { characterId: 'creator-3d', framing: 'cutaway', side: 'center' };
+  }
+  if (beat === 3) {
+    return { characterId: 'advisor-3d', framing: 'pip', side: 'left' };
+  }
+  return { characterId: 'mentor-3d', framing: 'pip', side: 'right' };
 }
 
 /**
@@ -232,8 +293,10 @@ export async function extractSpeechVisemeTimeline(
 export interface Character3dTimelineWindow {
   startSec: number;
   endSec: number;
+  characterId?: Character3dId;
   emotion: Character3dEmotion;
   framing: Character3dFraming;
+  side?: Character3dSide;
 }
 
 export interface Character3dConcatResult {
@@ -260,8 +323,9 @@ export async function buildCharacter3dConcatFile(params: {
   tempDir: string;
   ffmpegBin?: string;
 }): Promise<Character3dConcatResult | null> {
-  const spriteDir = resolveCharacter3dSpriteDir(params.characterId || 'mentor-3d');
-  if (!existsSync(path.join(spriteDir, 'explaining_p0_sil.png'))) {
+  const defaultCharacterId = normalizeCharacter3dId(params.characterId);
+  const defaultSpriteDir = resolveCharacter3dSpriteDir(defaultCharacterId);
+  if (!existsSync(path.join(defaultSpriteDir, 'explaining_p0_sil.png'))) {
     return null;
   }
 
@@ -288,19 +352,22 @@ export async function buildCharacter3dConcatFile(params: {
       params.windows[params.windows.length - 1] || {
         startSec: 0,
         endSec: params.totalDurationSec,
+        characterId: defaultCharacterId,
         emotion: 'explaining' as Character3dEmotion,
         framing: 'stage' as Character3dFraming,
+        side: 'center' as Character3dSide,
       };
 
+    const charDir = resolveCharacter3dSpriteDir(win.characterId || defaultCharacterId);
     const viseme: Character3dViseme = visemes[i] || 'sil';
     const phase = posePattern[i % posePattern.length];
     // Natural eye blink ~every 3.5 seconds during brief pauses or low movement
     const isBlink = i > 6 && i % 52 === 0 && (viseme === 'sil' || viseme === 'pp');
 
     const candidate = isBlink
-      ? path.join(spriteDir, `${win.emotion}_blink.png`)
-      : path.join(spriteDir, `${win.emotion}_p${phase}_${viseme}.png`);
-    const fallback = path.join(spriteDir, 'explaining_p0_sil.png');
+      ? path.join(charDir, `${win.emotion}_blink.png`)
+      : path.join(charDir, `${win.emotion}_p${phase}_${viseme}.png`);
+    const fallback = path.join(defaultSpriteDir, 'explaining_p0_sil.png');
     frameFiles.push(existsSync(candidate) ? candidate : fallback);
   }
 
