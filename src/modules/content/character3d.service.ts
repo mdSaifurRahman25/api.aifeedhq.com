@@ -194,6 +194,38 @@ export function direct3dSceneBeat(
 }
 
 /**
+ * Chooses `'3d_presenter'` vs `'2d_animation'` cleanly when a workspace runs in `'mixed'` mode,
+ * alternating against the previous Reel style to avoid streaks while leaning toward topic fit.
+ */
+export function chooseMixedReelVisualStyle(params: {
+  topic: string;
+  previousWas3d?: boolean | null;
+  tieBreakerSeed?: string;
+}): '2d_animation' | '3d_presenter' {
+  if (params.previousWas3d === true) {
+    return '2d_animation';
+  }
+  if (params.previousWas3d === false) {
+    return '3d_presenter';
+  }
+
+  const lower = (params.topic || '').toLowerCase();
+  if (/কেন|কীভাবে|কিভাবে|গল্প|টিপস|ভুল|গাইড|story|how|guide|tip|mistake|tutorial/.test(lower)) {
+    return '3d_presenter';
+  }
+  if (/%|৫০-৩০-২০|ফর্মুলা|রিটার্ন|formula|percent|stats|checklist/.test(lower)) {
+    return '2d_animation';
+  }
+
+  const seed = params.tieBreakerSeed || params.topic || '';
+  let sum = 0;
+  for (let i = 0; i < seed.length; i += 1) {
+    sum += seed.charCodeAt(i);
+  }
+  return sum % 2 === 0 ? '3d_presenter' : '2d_animation';
+}
+
+/**
  * Infers expressive 3D emotional state & body gesture from scene narration/headline
  * when the user leaves auto-detect or wants scene-by-scene organic variety.
  */

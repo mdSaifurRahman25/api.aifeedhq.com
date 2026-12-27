@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import {
   buildCharacter3dConcatFile,
   CHARACTER_3D_CATALOG,
+  chooseMixedReelVisualStyle,
   direct3dSceneBeat,
   extractSpeechVisemeTimeline,
   inferCharacter3dEmotionAndGesture,
@@ -68,6 +69,20 @@ test('3D character catalog, 240 baked sprites across 3 cast rigs, and multi-scen
 
   const demoBeat = direct3dSceneBeat('উদাহরণ হিসেবে নিচের স্ক্রিনটি দেখুন', 2, 5);
   assert.equal(demoBeat.framing, 'cutaway');
+
+  // Natural 2D + 3D Mix alternation & topic matching
+  assert.equal(
+    chooseMixedReelVisualStyle({ topic: 'বাজেট টিপস', previousWas3d: true }),
+    '2d_animation',
+  );
+  assert.equal(
+    chooseMixedReelVisualStyle({ topic: 'বাজেট টিপস', previousWas3d: false }),
+    '3d_presenter',
+  );
+  assert.equal(
+    chooseMixedReelVisualStyle({ topic: 'কীভাবে মোবাইল ব্যবহার করবেন', previousWas3d: null }),
+    '3d_presenter',
+  );
 
   assert.deepEqual(
     inferCharacter3dEmotionAndGesture('কেন মানুষ টাকা হারায়?', 1),

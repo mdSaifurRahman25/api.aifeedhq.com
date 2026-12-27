@@ -1233,6 +1233,35 @@ export async function executeClaimedPostJob(
           });
         }
 
+        let effectiveReelStyle: '2d_animation' | '3d_presenter' = '2d_animation';
+        if (job.postType === 'Reel') {
+          if (workspace?.reelVisualStyle === '3d_presenter') {
+            effectiveReelStyle = '3d_presenter';
+          } else if (workspace?.reelVisualStyle === 'mixed') {
+            const prevReel = await PostLog.findOne({
+              workspaceId: job.workspaceId,
+              postType: 'Reel',
+              status: { $in: ['Published', 'Scheduled'] },
+              _id: { $ne: job._id },
+            })
+              .sort({ updatedAt: -1 })
+              .select('mediaUrl mediaPath')
+              .lean();
+            const previousWas3d = prevReel
+              ? Boolean(
+                  (prevReel.mediaUrl && prevReel.mediaUrl.includes('reel-auto3d-')) ||
+                    (prevReel.mediaPath && prevReel.mediaPath.includes('reel-auto3d-')),
+                )
+              : null;
+            const { chooseMixedReelVisualStyle } = await import('../content/character3d.service.js');
+            effectiveReelStyle = chooseMixedReelVisualStyle({
+              topic: job.topic,
+              previousWas3d,
+              tieBreakerSeed: job.postId || jobId,
+            });
+          }
+        }
+
         let generated: GeneratedContentOutput;
         try {
           generated = await generateContentForPost({
@@ -1240,7 +1269,7 @@ export async function executeClaimedPostJob(
             topic: job.topic,
             brainContent: brain.content,
             voiceOverride,
-            reelVisualStyle: workspace?.reelVisualStyle,
+            reelVisualStyle: effectiveReelStyle,
             longVideoOptions,
             followUpCommentCount:
               job.followUpCommentCount && job.followUpCommentCount >= FOLLOWUP_COMMENT_MIN

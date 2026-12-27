@@ -110,7 +110,11 @@ function buildUpdateFields(body: WorkspaceInputBody): WorkspaceUpdateFields {
   if (body.contentLanguage === 'bn' || body.contentLanguage === 'en' || body.contentLanguage === 'both') {
     updateFields.contentLanguage = body.contentLanguage;
   }
-  if (body.reelVisualStyle === '2d_animation' || body.reelVisualStyle === '3d_presenter') {
+  if (
+    body.reelVisualStyle === '2d_animation' ||
+    body.reelVisualStyle === '3d_presenter' ||
+    body.reelVisualStyle === 'mixed'
+  ) {
     updateFields.reelVisualStyle = body.reelVisualStyle;
   }
   if (typeof body.googleSheetId === 'string') {

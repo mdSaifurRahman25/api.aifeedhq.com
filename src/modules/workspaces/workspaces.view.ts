@@ -76,7 +76,9 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     reelVisualStyle:
       doc.reelVisualStyle === '3d_presenter'
         ? ('3d_presenter' as const)
-        : ('2d_animation' as const),
+        : doc.reelVisualStyle === 'mixed'
+          ? ('mixed' as const)
+          : ('2d_animation' as const),
     googleSheetId: doc.googleSheetId || defaultSheetId,
     googleDocBrainId: doc.googleDocBrainId || defaultDocBrainId,
     aiBrainSource:

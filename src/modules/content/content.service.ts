@@ -24,7 +24,6 @@ import {
   resolveTenantWorkspace,
   resolveWorkspaceBrainContent,
 } from '../workspaces/workspaces.service.js';
-import type { WorkspaceReelVisualStyle } from '../workspaces/workspaces.model.js';
 import {
   direct3dSceneBeat,
   type Character3dEmotion,
@@ -1015,7 +1014,7 @@ export async function generateContentForPost(params: {
   topic: string;
   brainContent: string;
   voiceOverride?: TtsOverrideConfig;
-  reelVisualStyle?: WorkspaceReelVisualStyle;
+  reelVisualStyle?: '2d_animation' | '3d_presenter';
   longVideoOptions?: {
     imagesPerMinute?: 6 | 8 | 10;
     subtitleStyle?: LongVideoSubtitleStyle;
