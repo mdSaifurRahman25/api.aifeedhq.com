@@ -140,73 +140,115 @@ export async function grantPoolCredits(params: {
     return { wallet, transaction: existingTx, alreadyApplied: true };
   }
 
-  const { wallet: currentWallet } = await getTenantCreditWallet(params.tenantId);
-  const beforeSub = currentWallet.subscriptionCredits || 0;
-  const beforeTopup = currentWallet.topupCredits || 0;
-  const beforeTotal = beforeSub + beforeTopup;
-
-  let nextSub = beforeSub;
-  let nextTopup = beforeTopup;
-  let subDelta = 0;
-  let topupDelta = 0;
-
-  if (params.pool === 'subscription') {
-    if (params.resetSubscriptionPoolBeforeGrant) {
-      nextSub = cleanAmount;
-      subDelta = cleanAmount - beforeSub;
-    } else {
-      nextSub = beforeSub + cleanAmount;
-      subDelta = cleanAmount;
-    }
-  } else {
-    nextTopup = beforeTopup + cleanAmount;
-    topupDelta = cleanAmount;
-  }
-
-  const nextTotal = nextSub + nextTopup;
-
-  const updatedWallet = await CreditWallet.findOneAndUpdate(
-    { tenantId: params.tenantId },
-    {
-      $set: {
-        subscriptionCredits: nextSub,
-        topupCredits: nextTopup,
-        ...(params.newSubscriptionExpiresAt !== undefined
-          ? { subscriptionExpiresAt: params.newSubscriptionExpiresAt }
-          : {}),
-      },
-      $inc: { totalCredited: cleanAmount },
-    },
-    { upsert: true, returnDocument: 'after' },
-  );
-
+  // Atomically claim the idempotency slot before mutating wallet balances so concurrent callers cannot double-credit.
+  let tx: ICreditTransaction;
   try {
-    const tx = await CreditTransaction.create({
+    tx = await CreditTransaction.create({
       tenantId: params.tenantId,
       userId: params.userId || '',
       direction: 'credit',
       type: params.type,
       action: params.action,
       amount: cleanAmount,
-      subscriptionDelta: subDelta,
-      topupDelta,
-      balanceBefore: beforeTotal,
-      balanceAfter: nextTotal,
-      subscriptionBalanceAfter: nextSub,
-      topupBalanceAfter: nextTopup,
+      subscriptionDelta: params.pool === 'subscription' ? cleanAmount : 0,
+      topupDelta: params.pool === 'topup' ? cleanAmount : 0,
+      balanceBefore: 0,
+      balanceAfter: 0,
+      subscriptionBalanceAfter: 0,
+      topupBalanceAfter: 0,
       idempotencyKey: params.idempotencyKey,
       referenceType: params.referenceType || '',
       referenceId: params.referenceId || '',
       description: params.description,
       metadata: params.metadata || {},
     });
-    return { wallet: updatedWallet, transaction: tx, alreadyApplied: false };
-  } catch (err) {
+  } catch {
     const dup = await CreditTransaction.findOne({ idempotencyKey: params.idempotencyKey });
     if (dup) {
       const { wallet } = await getTenantCreditWallet(params.tenantId);
       return { wallet, transaction: dup, alreadyApplied: true };
     }
+    throw new AppError('Could not reserve credit grant transaction', 500, 'INTERNAL_ERROR');
+  }
+
+  try {
+    let updatedWallet: ICreditWallet | null = null;
+    let beforeTotal = 0;
+    let subDelta = 0;
+    let topupDelta = 0;
+
+    if (params.pool === 'subscription' && params.resetSubscriptionPoolBeforeGrant) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const current = await ensureWalletDoc(params.tenantId);
+        const beforeSub = current.subscriptionCredits || 0;
+        const beforeTopup = current.topupCredits || 0;
+        beforeTotal = beforeSub + beforeTopup;
+        subDelta = cleanAmount - beforeSub;
+
+        updatedWallet = await CreditWallet.findOneAndUpdate(
+          { tenantId: params.tenantId, subscriptionCredits: beforeSub },
+          {
+            $set: {
+              subscriptionCredits: cleanAmount,
+              ...(params.newSubscriptionExpiresAt !== undefined
+                ? { subscriptionExpiresAt: params.newSubscriptionExpiresAt }
+                : {}),
+            },
+            $inc: { totalCredited: cleanAmount },
+          },
+          { returnDocument: 'after' },
+        );
+        if (updatedWallet) break;
+      }
+      if (!updatedWallet) {
+        throw new AppError('Concurrent wallet update while resetting subscription pool', 409, 'CONFLICT');
+      }
+    } else {
+      await ensureWalletDoc(params.tenantId);
+      const incObj: Record<string, number> = { totalCredited: cleanAmount };
+      if (params.pool === 'subscription') {
+        incObj.subscriptionCredits = cleanAmount;
+        subDelta = cleanAmount;
+      } else {
+        incObj.topupCredits = cleanAmount;
+        topupDelta = cleanAmount;
+      }
+      updatedWallet = await CreditWallet.findOneAndUpdate(
+        { tenantId: params.tenantId },
+        {
+          $inc: incObj,
+          ...(params.newSubscriptionExpiresAt !== undefined
+            ? { $set: { subscriptionExpiresAt: params.newSubscriptionExpiresAt } }
+            : {}),
+        },
+        { upsert: true, returnDocument: 'after' },
+      );
+      const afterTotal = (updatedWallet!.subscriptionCredits || 0) + (updatedWallet!.topupCredits || 0);
+      beforeTotal = Math.max(0, afterTotal - cleanAmount);
+    }
+
+    if (!updatedWallet) {
+      throw new AppError('Wallet could not be updated', 500, 'INTERNAL_ERROR');
+    }
+    const nextTotal = (updatedWallet.subscriptionCredits || 0) + (updatedWallet.topupCredits || 0);
+    await CreditTransaction.updateOne(
+      { _id: tx._id },
+      {
+        $set: {
+          subscriptionDelta: subDelta,
+          topupDelta,
+          balanceBefore: beforeTotal,
+          balanceAfter: nextTotal,
+          subscriptionBalanceAfter: updatedWallet.subscriptionCredits,
+          topupBalanceAfter: updatedWallet.topupCredits,
+        },
+      },
+    );
+
+    const savedTx = (await CreditTransaction.findById(tx._id)) || tx;
+    return { wallet: updatedWallet, transaction: savedTx, alreadyApplied: false };
+  } catch (err) {
+    await CreditTransaction.deleteOne({ _id: tx._id }).catch(() => undefined);
     throw err;
   }
 }
@@ -395,41 +437,61 @@ export async function refundTenantCredits(params: {
   const topupRestore = Math.max(0, Math.abs(original.topupDelta || 0));
   const totalRestore = subRestore + topupRestore || original.amount;
 
-  const { wallet: current } = await getTenantCreditWallet(params.tenantId);
-  const beforeTotal = (current.subscriptionCredits || 0) + (current.topupCredits || 0);
+  let refundTx: ICreditTransaction;
+  try {
+    refundTx = await CreditTransaction.create({
+      tenantId: params.tenantId,
+      userId: params.userId || original.userId || '',
+      direction: 'credit',
+      type: 'refund',
+      action: original.action,
+      amount: totalRestore,
+      subscriptionDelta: subRestore,
+      topupDelta: topupRestore,
+      balanceBefore: 0,
+      balanceAfter: 0,
+      subscriptionBalanceAfter: 0,
+      topupBalanceAfter: 0,
+      idempotencyKey: refundKey,
+      referenceType: original.referenceType,
+      referenceId: original.referenceId,
+      description: params.reason || `Auto-refunded ${totalRestore} credit(s) after generation failure.`,
+    });
+  } catch {
+    return true;
+  }
 
-  const updated = await CreditWallet.findOneAndUpdate(
-    { tenantId: params.tenantId },
-    {
-      $inc: {
-        subscriptionCredits: subRestore,
-        topupCredits: topupRestore,
-        totalSpent: -totalRestore,
+  try {
+    await ensureWalletDoc(params.tenantId);
+    const updated = await CreditWallet.findOneAndUpdate(
+      { tenantId: params.tenantId },
+      {
+        $inc: {
+          subscriptionCredits: subRestore,
+          topupCredits: topupRestore,
+          totalSpent: -totalRestore,
+        },
       },
-    },
-    { upsert: true, returnDocument: 'after' },
-  );
+      { upsert: true, returnDocument: 'after' },
+    );
 
-  await CreditTransaction.create({
-    tenantId: params.tenantId,
-    userId: params.userId || original.userId || '',
-    direction: 'credit',
-    type: 'refund',
-    action: original.action,
-    amount: totalRestore,
-    subscriptionDelta: subRestore,
-    topupDelta: topupRestore,
-    balanceBefore: beforeTotal,
-    balanceAfter: beforeTotal + totalRestore,
-    subscriptionBalanceAfter: updated.subscriptionCredits,
-    topupBalanceAfter: updated.topupCredits,
-    idempotencyKey: refundKey,
-    referenceType: original.referenceType,
-    referenceId: original.referenceId,
-    description: params.reason || `Auto-refunded ${totalRestore} credit(s) after generation failure.`,
-  }).catch(() => undefined);
-
-  return true;
+    const afterTotal = (updated.subscriptionCredits || 0) + (updated.topupCredits || 0);
+    await CreditTransaction.updateOne(
+      { _id: refundTx._id },
+      {
+        $set: {
+          balanceBefore: Math.max(0, afterTotal - totalRestore),
+          balanceAfter: afterTotal,
+          subscriptionBalanceAfter: updated.subscriptionCredits,
+          topupBalanceAfter: updated.topupCredits,
+        },
+      },
+    );
+    return true;
+  } catch (err) {
+    await CreditTransaction.deleteOne({ _id: refundTx._id }).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function getCreditLedgerOverview(

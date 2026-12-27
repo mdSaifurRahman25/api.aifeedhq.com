@@ -2,8 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { AuditLog } from '../../modules/admin/auditLog.model.js';
+import { Tenant } from '../../modules/tenants/tenants.model.js';
+import mongoose from 'mongoose';
 import { Request, Response } from 'express';
-import { sendApiSuccess, sendControllerError } from '../../core/errors.js';
+import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
 import {
   listZeoToolClonedVoices,
@@ -411,13 +414,16 @@ export async function adminGrantAiCreditsHandler(
     };
     const tenantId = String(req.params.tenantId || body.tenantId || '').trim();
     const amount = Math.round(Number(body.amount || 0));
-    if (!tenantId || !Number.isFinite(amount) || amount <= 0) {
-      sendControllerError(
-        res,
-        new Error('tenantId and positive amount are required'),
-        'Invalid credit grant payload',
+    if (!tenantId || !mongoose.Types.ObjectId.isValid(tenantId) || !Number.isFinite(amount) || amount <= 0 || amount > 1_000_000) {
+      throw new AppError(
+        'Valid tenantId and positive amount (<= 1,000,000) are required',
+        400,
+        'VALIDATION_ERROR',
       );
-      return;
+    }
+    const tenant = await Tenant.findById(tenantId);
+    if (!tenant) {
+      throw new AppError('Organization not found', 404, 'NOT_FOUND');
     }
     const granted = await grantPoolCredits({
       tenantId,
@@ -431,6 +437,20 @@ export async function adminGrantAiCreditsHandler(
       referenceId: req.auth!.user.id,
       description: body.note?.trim() || `Admin granted ${amount} AI credits.`,
     });
+    await AuditLog.create({
+      actorUserId: req.auth!.user.id,
+      actorRole: req.auth!.user.platformRole,
+      tenantId,
+      action: 'ADMIN_AI_CREDITS_GRANTED',
+      targetType: 'CreditWallet',
+      targetId: tenantId,
+      metadata: {
+        amount,
+        pool: body.pool === 'subscription' ? 'subscription' : 'topup',
+        note: body.note?.trim() || '',
+      },
+      ip: req.ip || '',
+    }).catch(() => undefined);
     sendApiSuccess(req, res, {
       wallet: {
         subscriptionCredits: granted.wallet.subscriptionCredits,
@@ -561,7 +581,7 @@ export async function setTelegramWebhookAdminHandler(req: Request, res: Response
     const body = (req.body || {}) as { webhookUrl?: string };
     const url = body.webhookUrl?.trim() || '';
     if (!url) {
-      throw new Error('webhookUrl is required');
+      throw new AppError('webhookUrl is required', 400, 'VALIDATION_ERROR');
     }
     const info = await registerAdminTelegramWebhook(url);
     sendApiSuccess(req, res, info);

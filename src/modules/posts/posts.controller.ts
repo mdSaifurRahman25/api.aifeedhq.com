@@ -231,6 +231,7 @@ export async function generatePostPreviewHandler(
 
     const preview = await generateInAppPostPreview({
       tenantId: req.tenant!.id,
+      userId: req.auth?.user.id,
       workspaceId: body.workspaceId,
       postType,
       topic: body.topic,
@@ -337,6 +338,7 @@ export async function syncVoicePreviewHandler(
     }
     const synced = await syncReelVoicePreviewInApp({
       tenantId: req.tenant!.id,
+      userId: req.auth?.user.id,
       workspaceId: body.workspaceId,
       voiceoverScript: body.voiceoverScript,
       voiceSpeed: body.voiceSpeed,

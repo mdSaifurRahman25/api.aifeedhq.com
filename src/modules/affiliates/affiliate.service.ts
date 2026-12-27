@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import mongoose from 'mongoose';
 import { AppError } from '../../core/errors.js';
 import { getEffectiveAiPlatformSettings } from '../admin/platformSettings.service.js';
 import { PaymentTransaction } from '../billing/billing.model.js';
@@ -303,13 +304,32 @@ export async function requestAffiliateWithdrawal(params: {
     throw new AppError('Bank account name, number, and bank name are required', 400, 'VALIDATION_ERROR');
   }
 
-  const eligible = await Commission.find({
+  const pendingWithdrawalId = new mongoose.Types.ObjectId();
+  const pendingWithdrawalIdStr = pendingWithdrawalId.toString();
+
+  const candidateEligible = await Commission.find({
     affiliateId: affId,
     status: 'approved',
     withdrawalId: '',
-  });
-  const totalAmount = eligible.reduce((sum, c) => sum + c.commissionAmountBdt, 0);
-  if (totalAmount < WITHDRAWAL_MINIMUM_BDT) {
+  }).select('_id');
+  const candidateIds = candidateEligible.map((c) => c._id);
+
+  if (candidateIds.length > 0) {
+    await Commission.updateMany(
+      { _id: { $in: candidateIds }, affiliateId: affId, status: 'approved', withdrawalId: '' },
+      { $set: { withdrawalId: pendingWithdrawalIdStr } },
+    );
+  }
+
+  const claimed = await Commission.find({ withdrawalId: pendingWithdrawalIdStr });
+  const totalAmount = claimed.reduce((sum, c) => sum + c.commissionAmountBdt, 0);
+  if (claimed.length === 0 || totalAmount < WITHDRAWAL_MINIMUM_BDT) {
+    if (claimed.length > 0) {
+      await Commission.updateMany(
+        { withdrawalId: pendingWithdrawalIdStr },
+        { $set: { withdrawalId: '' } },
+      );
+    }
     throw new AppError(
       `Minimum withdrawal is ৳${WITHDRAWAL_MINIMUM_BDT}. Your approved balance is ৳${totalAmount}.`,
       400,
@@ -317,24 +337,25 @@ export async function requestAffiliateWithdrawal(params: {
     );
   }
 
-  const withdrawal = await Withdrawal.create({
-    affiliateId: affId,
-    affiliateUserId: params.userId,
-    amountBdt: totalAmount,
-    method: params.method,
-    details: params.details,
-    status: 'requested',
-    commissionCount: eligible.length,
-    requestedAt: new Date(),
-  });
-
-  const ids = eligible.map((c) => c._id);
-  await Commission.updateMany(
-    { _id: { $in: ids }, withdrawalId: '' },
-    { $set: { withdrawalId: withdrawal._id.toString() } },
-  );
-
-  return withdrawal;
+  try {
+    return await Withdrawal.create({
+      _id: pendingWithdrawalId,
+      affiliateId: affId,
+      affiliateUserId: params.userId,
+      amountBdt: totalAmount,
+      method: params.method,
+      details: params.details,
+      status: 'requested',
+      commissionCount: claimed.length,
+      requestedAt: new Date(),
+    });
+  } catch (err) {
+    await Commission.updateMany(
+      { withdrawalId: pendingWithdrawalIdStr },
+      { $set: { withdrawalId: '' } },
+    ).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function listAdminAffiliateDashboard(options?: {
@@ -438,6 +459,9 @@ export async function adminUpdateAffiliate(
     }
     update.commissionPercent = pct;
   }
+  if (!mongoose.Types.ObjectId.isValid(affiliateId)) {
+    throw new AppError('Invalid affiliate ID', 400, 'VALIDATION_ERROR');
+  }
   const updated = await Affiliate.findByIdAndUpdate(
     affiliateId,
     { $set: update },
@@ -452,6 +476,9 @@ export async function adminUpdateCommissionStatus(
   status: Extract<CommissionStatus, 'approved' | 'rejected'>,
   adminNote = '',
 ) {
+  if (!mongoose.Types.ObjectId.isValid(commissionId)) {
+    throw new AppError('Invalid commission ID', 400, 'VALIDATION_ERROR');
+  }
   const c = await Commission.findById(commissionId);
   if (!c) throw new AppError('Commission not found', 404, 'NOT_FOUND');
   if (c.status === 'paid') {
@@ -469,6 +496,9 @@ export async function adminProcessWithdrawal(params: {
   actorUserId: string;
   adminNote?: string;
 }) {
+  if (!mongoose.Types.ObjectId.isValid(params.withdrawalId)) {
+    throw new AppError('Invalid withdrawal ID', 400, 'VALIDATION_ERROR');
+  }
   const w = await Withdrawal.findById(params.withdrawalId);
   if (!w) throw new AppError('Withdrawal not found', 404, 'NOT_FOUND');
   if (w.status !== 'requested') {

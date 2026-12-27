@@ -45,6 +45,7 @@ billingRouter.post(
   '/coupons/validate',
   requireAuth,
   requireTenantContext,
+  rateLimitByTenant({ keyPrefix: 'billing-coupon', limit: 20, windowSeconds: 60 }),
   validateCouponHandler,
 );
 billingRouter.post(
@@ -67,6 +68,7 @@ billingRouter.post(
   requireAuth,
   requireTenantContext,
   requireTenantRole(['TENANT_ADMIN']),
+  rateLimitByTenant({ keyPrefix: 'billing-eps-verify', limit: 20, windowSeconds: 60 }),
   verifyEpsPaymentHandler,
 );
 billingRouter.post(
@@ -74,5 +76,6 @@ billingRouter.post(
   requireAuth,
   requireTenantContext,
   requireTenantRole(['TENANT_ADMIN']),
+  rateLimitByTenant({ keyPrefix: 'billing-kelviq-verify', limit: 20, windowSeconds: 60 }),
   verifyKelviqPaymentHandler,
 );

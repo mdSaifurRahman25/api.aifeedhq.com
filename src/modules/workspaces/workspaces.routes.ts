@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { rateLimitByTenant } from '../../middleware/rateLimit.js';
 import { requireTenantRole } from '../../middleware/rbac.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { requireTenantContext } from '../../middleware/requireTenant.js';
@@ -31,6 +32,7 @@ workspacesRouter.get('/voice-catalog', listWorkspaceVoiceCatalogHandler);
 workspacesRouter.post(
   '/brain/generate',
   requireTenantRole(['TENANT_ADMIN']),
+  rateLimitByTenant({ keyPrefix: 'ws-brain-gen', limit: 15, windowSeconds: 60 }),
   generateWorkspaceAiBrainHandler,
 );
 workspacesRouter.post('/', requireTenantRole(['TENANT_ADMIN']), createWorkspaceHandler);
@@ -38,11 +40,13 @@ workspacesRouter.put('/:id', requireTenantRole(['TENANT_ADMIN']), updateWorkspac
 workspacesRouter.post(
   '/:id/voice',
   requireTenantRole(['TENANT_ADMIN']),
+  rateLimitByTenant({ keyPrefix: 'ws-voice-up', limit: 10, windowSeconds: 60 }),
   uploadWorkspaceVoiceHandler,
 );
 workspacesRouter.post(
   '/:id/voice/preview',
   requireTenantRole(['TENANT_ADMIN']),
+  rateLimitByTenant({ keyPrefix: 'ws-voice-prev', limit: 15, windowSeconds: 60 }),
   previewWorkspaceVoiceHandler,
 );
 workspacesRouter.delete(

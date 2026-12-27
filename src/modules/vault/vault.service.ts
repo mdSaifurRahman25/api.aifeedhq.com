@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
@@ -241,6 +242,9 @@ export async function uploadVaultAsset(params: {
 }
 
 export async function deleteVaultAsset(tenantId: string, assetId: string): Promise<void> {
+  if (!mongoose.Types.ObjectId.isValid(assetId)) {
+    throw new AppError('Invalid asset ID', 400, 'VALIDATION_ERROR');
+  }
   const asset = await BrandAsset.findOne({ _id: assetId, tenantId });
   if (!asset) {
     throw new AppError('Brand asset not found', 404, 'NOT_FOUND');

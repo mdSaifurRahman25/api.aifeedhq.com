@@ -1,3 +1,4 @@
+import mongoose from 'mongoose';
 import { AppError } from '../../core/errors.js';
 import {
   Affiliate,
@@ -90,23 +91,34 @@ export async function recordCouponRedemptionIfNeeded(params: {
   const coupon = await Coupon.findById(params.couponId);
   if (!coupon) return;
 
+  try {
+    await CouponRedemption.create({
+      couponId: coupon._id.toString(),
+      code: coupon.code,
+      tenantId: params.tenantId,
+      userId: params.userId || '',
+      paymentId: params.paymentId,
+      discountPercent: coupon.discountPercent,
+      originalAmount: params.originalAmount,
+      discountAmount: params.discountAmount,
+      finalAmount: params.finalAmount,
+      currency: params.currency,
+    });
+  } catch {
+    return;
+  }
+
   await Coupon.updateOne(
-    { _id: coupon._id },
+    {
+      _id: coupon._id,
+      $or: [
+        { maxRedemptions: null },
+        { maxRedemptions: { $lte: 0 } },
+        { $expr: { $lt: ['$usedCount', '$maxRedemptions'] } },
+      ],
+    },
     { $inc: { usedCount: 1 } },
   );
-
-  await CouponRedemption.create({
-    couponId: coupon._id.toString(),
-    code: coupon.code,
-    tenantId: params.tenantId,
-    userId: params.userId || '',
-    paymentId: params.paymentId,
-    discountPercent: coupon.discountPercent,
-    originalAmount: params.originalAmount,
-    discountAmount: params.discountAmount,
-    finalAmount: params.finalAmount,
-    currency: params.currency,
-  }).catch(() => undefined);
 }
 
 export async function createAdminCoupon(params: {
@@ -136,7 +148,7 @@ export async function createAdminCoupon(params: {
     const ref = params.affiliateCodeOrId.trim();
     const aff = await Affiliate.findOne({
       $or: [
-        ...(ref.length === 24 ? [{ _id: ref }] : []),
+        ...(mongoose.Types.ObjectId.isValid(ref) ? [{ _id: ref }] : []),
         { referralCode: ref.toUpperCase() },
       ],
     });
@@ -189,6 +201,9 @@ export async function updateAdminCoupon(
   couponId: string,
   patch: { active?: boolean; discountPercent?: number; maxRedemptions?: number | null },
 ) {
+  if (!mongoose.Types.ObjectId.isValid(couponId)) {
+    throw new AppError('Invalid coupon ID', 400, 'VALIDATION_ERROR');
+  }
   const update: Record<string, unknown> = {};
   if (typeof patch.active === 'boolean') update.active = patch.active;
   if (typeof patch.discountPercent === 'number') {

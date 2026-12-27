@@ -2352,6 +2352,19 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
       assert.equal('costIsEstimated' in logItem, false);
     }
 
+    // Seed test credits for preview generation checks
+    const { grantPoolCredits } = await import('../modules/billing/credit.service.js');
+    await grantPoolCredits({
+      tenantId,
+      userId,
+      pool: 'topup',
+      type: 'admin_adjust',
+      action: 'test_seed',
+      amount: 10,
+      idempotencyKey: `test-seed-preview-${runTag}`,
+      description: 'Test seed credits for image/reel preview checks',
+    });
+
     // Generate Runware Image draft preview without persisting a PostLog
     const imgPreviewRes = await apiRequest<{
       ok: boolean;

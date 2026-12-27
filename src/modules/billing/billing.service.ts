@@ -335,10 +335,13 @@ export async function initiateCheckout(params: {
     const stripeRes = await createStripeCheckoutSession({
       tenantId: params.tenantId,
       merchantTransactionId,
+      checkoutType,
+      creditsGranted,
       planCode: targetPlan.code,
       planName: targetPlan.name,
       amountUsd: finalAmount,
-      storedStripePriceId: discountAmount > 0 ? undefined : storedStripePriceId,
+      storedStripePriceId:
+        checkoutType === 'credit_topup' || discountAmount > 0 ? undefined : storedStripePriceId,
       customerEmail: params.userEmail || tenant.billingEmail || undefined,
       stripeCustomerId: subscription.stripeCustomerId || undefined,
       successUrl: `${frontendBase}/billing?payment=success&provider=stripe&tx=${encodeURIComponent(
@@ -744,6 +747,7 @@ export async function processStripeWebhook(
     const invoice = event.data.object as Stripe.Invoice & {
       subscription?: string | { id?: string } | null;
       subscription_details?: { metadata?: Record<string, string> } | null;
+      billing_reason?: string | null;
     };
     const subId =
       typeof invoice.subscription === 'string'
@@ -754,8 +758,12 @@ export async function processStripeWebhook(
     const amountPaid =
       typeof invoice.amount_paid === 'number' ? invoice.amount_paid / 100 : 0;
 
-    if (merchantTransactionId) {
-      await creditVerifiedPayment({
+    let handledInitialCheckout = false;
+    if (
+      merchantTransactionId &&
+      (!invoice.billing_reason || invoice.billing_reason === 'subscription_create')
+    ) {
+      const creditRes = await creditVerifiedPayment({
         merchantTransactionId,
         provider: 'stripe',
         providerTransactionId: invoice.id || event.id,
@@ -766,7 +774,10 @@ export async function processStripeWebhook(
           typeof invoice.customer === 'string' ? invoice.customer : undefined,
         stripeSubscriptionId: subId || undefined,
       });
-    } else if (subId) {
+      handledInitialCheckout = !creditRes.alreadyCredited || invoice.billing_reason === 'subscription_create';
+    }
+
+    if (!handledInitialCheckout && subId) {
       const existingSub = await Subscription.findOne({ stripeSubscriptionId: subId });
       if (existingSub) {
         const plan = await Plan.findOne({ code: existingSub.planCode });

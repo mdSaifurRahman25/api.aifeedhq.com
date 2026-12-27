@@ -1,6 +1,9 @@
+import mongoose from 'mongoose';
 import { Request, Response } from 'express';
 import { assertChannelSupportsPostType } from '../../channels/registry.js';
 import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors.js';
+import { getEffectiveAiPlatformSettings } from '../admin/platformSettings.service.js';
+import { debitTenantCredits, refundTenantCredits } from '../billing/credit.service.js';
 import { releasePostQuota, reservePostQuota } from '../billing/quota.service.js';
 import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
 import { SocialChannel } from '../channels/channels.model.js';
@@ -54,6 +57,9 @@ export async function generateContentHandler(req: Request, res: Response): Promi
 
     let resolvedWorkspaceId = body.workspaceId;
     if (body.channelId) {
+      if (!mongoose.Types.ObjectId.isValid(body.channelId)) {
+        throw new AppError('Invalid channelId', 400, 'VALIDATION_ERROR');
+      }
       const channel = await SocialChannel.findOne({
         _id: body.channelId,
         tenantId: req.tenant!.id,
@@ -69,6 +75,35 @@ export async function generateContentHandler(req: Request, res: Response): Promi
 
     // Atomically reserve 1 post quota unit BEFORE running AI/FFmpeg generation
     await reservePostQuota(req.tenant!.id);
+
+    let debitKey = '';
+    if (postType !== 'Text') {
+      const settings = await getEffectiveAiPlatformSettings();
+      const cp = settings.creditPricing;
+      const creditsNeeded =
+        postType === 'Long_Video'
+          ? Math.max(1, cp.longVideoBase)
+          : postType === 'Reel'
+            ? Math.max(1, cp.reel2dBase)
+            : postType === 'Carousel'
+              ? Math.max(1, cp.imageGenerate * 2)
+              : Math.max(1, cp.imageGenerate);
+      debitKey = `content-gen:${req.tenant!.id}:${Date.now()}`;
+      try {
+        await debitTenantCredits({
+          tenantId: req.tenant!.id,
+          userId: req.auth?.user.id,
+          amount: creditsNeeded,
+          action: `content_generate_${postType.toLowerCase()}`,
+          idempotencyKey: debitKey,
+          referenceType: postType,
+          description: `Generated ${postType}: ${topic.slice(0, 50)}`,
+        });
+      } catch (creditErr) {
+        await releasePostQuota(req.tenant!.id).catch(() => undefined);
+        throw creditErr;
+      }
+    }
 
     try {
       const workspace = await resolveTenantWorkspace(req.tenant!.id, resolvedWorkspaceId);
@@ -88,6 +123,14 @@ export async function generateContentHandler(req: Request, res: Response): Promi
 
       sendApiSuccess(req, res, serializeGeneratedContent(result));
     } catch (genErr) {
+      if (debitKey) {
+        await refundTenantCredits({
+          tenantId: req.tenant!.id,
+          userId: req.auth?.user.id,
+          originalIdempotencyKey: debitKey,
+          reason: `Auto-refunded credit(s) after ${postType} generation failure.`,
+        }).catch(() => undefined);
+      }
       if (genErr instanceof AiConfigError || genErr instanceof GoogleConfigError) {
         await releasePostQuota(req.tenant!.id);
       }

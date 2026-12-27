@@ -517,6 +517,43 @@ export async function grantTenantCreditsForAdmin(params: {
     );
   }
 
+  if (params.actorRole === 'PLATFORM_OPERATOR') {
+    const isSelfMember =
+      tenant.ownerUserId === params.actorUserId ||
+      Boolean(
+        await TenantMember.exists({
+          tenantId,
+          userId: params.actorUserId,
+          status: 'active',
+        }),
+      );
+    if (isSelfMember) {
+      throw new AppError(
+        'Moderators cannot grant credits or promo plans to their own organization.',
+        403,
+        'FORBIDDEN',
+      );
+    }
+    if (addPosts > 500 || addReplies > 1000) {
+      throw new AppError(
+        'Moderators can grant at most 500 bonus posts and 1,000 bonus replies per action. Contact a Super Admin for larger grants.',
+        403,
+        'FORBIDDEN',
+      );
+    }
+    if (
+      typeof params.promoDurationDays === 'number' &&
+      Number.isFinite(params.promoDurationDays) &&
+      params.promoDurationDays > 90
+    ) {
+      throw new AppError(
+        'Moderators can grant promo plans for up to 90 days. Contact a Super Admin for longer promos.',
+        403,
+        'FORBIDDEN',
+      );
+    }
+  }
+
   if (promoPlanCode) {
     await grantTenantPromoPlan({
       tenantId,

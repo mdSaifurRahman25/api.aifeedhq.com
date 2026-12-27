@@ -3,7 +3,7 @@ import { AppError } from '../../core/errors.js';
 import { findPlatformUserById } from '../../core/userLookup.js';
 import { SocialPlatform } from '../../channels/types.js';
 import { SocialChannel } from '../channels/channels.model.js';
-import { Tenant } from '../tenants/tenants.model.js';
+import { Tenant, TenantMember } from '../tenants/tenants.model.js';
 import { WorkspaceConfig } from '../workspaces/workspaces.model.js';
 import {
   IPlan,
@@ -171,7 +171,14 @@ export async function isSuperAdminTenant(tenantId: string): Promise<boolean> {
   const tenant = await Tenant.findById(tenantId).select('ownerUserId').lean();
   if (!tenant?.ownerUserId) return false;
   const owner = await findPlatformUserById(tenant.ownerUserId);
-  return owner?.platformRole === 'SUPER_ADMIN';
+  if (owner?.platformRole !== 'SUPER_ADMIN') return false;
+
+  // Prevent external invited members from inheriting Super Admin's unlimited bypass.
+  const externalMembers = await TenantMember.countDocuments({
+    tenantId,
+    userId: { $ne: tenant.ownerUserId },
+  });
+  return externalMembers === 0;
 }
 
 /**

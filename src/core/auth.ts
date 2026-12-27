@@ -81,6 +81,10 @@ export const auth = betterAuth({
     customRules: {
       '/sign-in/email': { window: 10, max: 10 },
       '/sign-up/email': { window: 10, max: 10 },
+      '/email-otp/send-verification-otp': { window: 60, max: 12 },
+      '/forget-password/email-otp': { window: 60, max: 8 },
+      '/email-otp/verify-email': { window: 60, max: 15 },
+      '/email-otp/reset-password': { window: 60, max: 10 },
     },
   },
   plugins: [

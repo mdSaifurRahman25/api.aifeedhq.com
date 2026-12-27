@@ -227,6 +227,18 @@ export async function createTenant(params: {
     throw new AppError('Organization name is required', 400, 'VALIDATION_ERROR');
   }
 
+  const caller = await findPlatformUserById(params.userId);
+  if (caller?.platformRole !== 'SUPER_ADMIN') {
+    const ownedCount = await Tenant.countDocuments({ ownerUserId: params.userId });
+    if (ownedCount >= 20) {
+      throw new AppError(
+        'Maximum organization limit (20) reached for this account.',
+        403,
+        'QUOTA_EXCEEDED',
+      );
+    }
+  }
+
   const slug = await generateUniqueSlug(cleanName);
   const tenant = await Tenant.create({
     name: cleanName,

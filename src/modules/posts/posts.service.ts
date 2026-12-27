@@ -12,7 +12,8 @@ import {
 } from '../../core/urlSecurity.js';
 import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
 import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
-import { refundTenantCredits } from '../billing/credit.service.js';
+import { getEffectiveAiPlatformSettings } from '../admin/platformSettings.service.js';
+import { debitTenantCredits, refundTenantCredits } from '../billing/credit.service.js';
 import { reserveFreeTextDraftQuota, reservePostQuota } from '../billing/quota.service.js';
 import { executeQueuedVideoStudioJob } from '../studio/studioVideo.service.js';
 import {
@@ -69,7 +70,10 @@ import {
   SuggestedTopicItem,
   syncMotionGraphicsFromVoice,
 } from '../content/textGenerator.service.js';
-import { resolveWorkspaceVoiceOverride } from '../content/tts.service.js';
+import {
+  getAvailableTtsProvider,
+  resolveWorkspaceVoiceOverride,
+} from '../content/tts.service.js';
 import { getUpcomingPendingRows, updateSheetRow } from '../google/sheets.service.js';
 import { InteractionLog } from '../interactions/interactions.model.js';
 import { UserProfile } from '../profile/profile.model.js';
@@ -400,6 +404,7 @@ export interface PostDraftPreview {
  */
 export async function generateInAppPostPreview(params: {
   tenantId: string;
+  userId?: string;
   workspaceId: string;
   postType: PostType;
   topic: string;
@@ -447,22 +452,46 @@ export async function generateInAppPostPreview(params: {
   });
 
   if (params.postType === 'Image' || params.postType === 'Story') {
-    const draft = await generateImageDraftAsset({
-      postType: params.postType,
-      topic: cleanTopic,
-      brainContent: brain.content,
-      instructions: params.instructions,
-      visualStyle: params.visualStyle,
-      colorMood: params.colorMood,
-      headlineMode: params.headlineMode,
-      referenceImages: params.referenceImages,
-      aspectRatio: params.aspectRatio,
-      regenerateImageOnly: params.regenerateImageOnly,
-      existingCaption: params.existingCaption,
-      existingHeadline: params.existingHeadline,
-      followUpCommentCount: params.postType === 'Image' ? params.followUpCommentCount : undefined,
-      existingFollowUpComments: params.existingFollowUpComments,
+    const settings = await getEffectiveAiPlatformSettings();
+    const imgCredits = Math.max(1, settings.creditPricing.imageGenerate);
+    const debitKey = `posts-img-prev:${params.tenantId}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+    await debitTenantCredits({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      amount: imgCredits,
+      action: `posts_${params.postType.toLowerCase()}_preview`,
+      idempotencyKey: debitKey,
+      referenceType: params.postType,
+      description: `Generated ${params.postType} preview: ${cleanTopic.slice(0, 50)}`,
     });
+
+    let draft;
+    try {
+      draft = await generateImageDraftAsset({
+        postType: params.postType,
+        topic: cleanTopic,
+        brainContent: brain.content,
+        instructions: params.instructions,
+        visualStyle: params.visualStyle,
+        colorMood: params.colorMood,
+        headlineMode: params.headlineMode,
+        referenceImages: params.referenceImages,
+        aspectRatio: params.aspectRatio,
+        regenerateImageOnly: params.regenerateImageOnly,
+        existingCaption: params.existingCaption,
+        existingHeadline: params.existingHeadline,
+        followUpCommentCount: params.postType === 'Image' ? params.followUpCommentCount : undefined,
+        existingFollowUpComments: params.existingFollowUpComments,
+      });
+    } catch (err) {
+      await refundTenantCredits({
+        tenantId: params.tenantId,
+        userId: params.userId,
+        originalIdempotencyKey: debitKey,
+        reason: `Auto-refunded ${imgCredits} credit(s) after ${params.postType} preview failure.`,
+      }).catch(() => undefined);
+      throw err;
+    }
     await recordAiCostTelemetry({
       tenantId: params.tenantId,
       workspaceId: params.workspaceId,
@@ -571,6 +600,7 @@ export async function generateMotionReelScriptsInApp(params: {
 
 export async function syncReelVoicePreviewInApp(params: {
   tenantId: string;
+  userId?: string;
   workspaceId: string;
   voiceoverScript: string;
   voiceSpeed?: number;
@@ -594,12 +624,46 @@ export async function syncReelVoicePreviewInApp(params: {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
   const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
-  return synthesizeReelVoicePreviewAsset({
-    voiceoverScript: params.voiceoverScript,
-    voiceOverride,
-    voiceSpeed: params.voiceSpeed,
-    items: params.scenes,
-  });
+  const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
+  const isPaidVoice =
+    effectiveProvider === 'zeotool' ||
+    effectiveProvider === 'fish-audio' ||
+    effectiveProvider === 'elevenlabs';
+
+  let voiceDebitKey = '';
+  if (isPaidVoice && params.voiceoverScript?.trim()) {
+    const settings = await getEffectiveAiPlatformSettings();
+    const voiceCredits = Math.max(1, settings.creditPricing.reelPaidVoiceExtra || 1);
+    voiceDebitKey = `posts-voice-prev:${params.tenantId}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+    await debitTenantCredits({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      amount: voiceCredits,
+      action: 'posts_reel_voice_preview',
+      idempotencyKey: voiceDebitKey,
+      referenceType: 'Reel',
+      description: `Synthesized paid TTS preview (${effectiveProvider})`,
+    });
+  }
+
+  try {
+    return await synthesizeReelVoicePreviewAsset({
+      voiceoverScript: params.voiceoverScript,
+      voiceOverride,
+      voiceSpeed: params.voiceSpeed,
+      items: params.scenes,
+    });
+  } catch (err) {
+    if (voiceDebitKey) {
+      await refundTenantCredits({
+        tenantId: params.tenantId,
+        userId: params.userId,
+        originalIdempotencyKey: voiceDebitKey,
+        reason: 'Auto-refunded paid TTS preview credit(s) after synthesis error.',
+      }).catch(() => undefined);
+    }
+    throw err;
+  }
 }
 
 export async function renderMotionReelStudioVideoInApp(params: {
@@ -686,8 +750,31 @@ export async function renderMotionReelStudioVideoInApp(params: {
   }
 
   const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
-  return renderMotionGraphicsReelAsset({
-    voiceoverScript: params.voiceoverScript,
+  const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
+  const isPaidVoice =
+    effectiveProvider === 'zeotool' ||
+    effectiveProvider === 'fish-audio' ||
+    effectiveProvider === 'elevenlabs';
+  const settings = await getEffectiveAiPlatformSettings();
+  const cp = settings.creditPricing;
+  const renderCredits = Math.max(
+    1,
+    (cp.reel2dBase || 1) + (isPaidVoice ? cp.reelPaidVoiceExtra || 0 : 0),
+  );
+  const renderDebitKey = `posts-reel-render:${params.tenantId}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
+  await debitTenantCredits({
+    tenantId: params.tenantId,
+    userId: params.userId,
+    amount: renderCredits,
+    action: 'posts_reel_motion_render',
+    idempotencyKey: renderDebitKey,
+    referenceType: 'Reel',
+    description: `Rendered Motion Reel (${effectiveProvider})`,
+  });
+
+  try {
+    return await renderMotionGraphicsReelAsset({
+      voiceoverScript: params.voiceoverScript,
     voiceOverride,
     voiceSpeed: params.voiceSpeed,
     fixedCardDurationSec: params.fixedCardDurationSec,
@@ -701,7 +788,16 @@ export async function renderMotionReelStudioVideoInApp(params: {
     watermark: params.watermark,
     audioMix: params.audioMix,
     scenes: resolvedScenesInput,
-  });
+    });
+  } catch (err) {
+    await refundTenantCredits({
+      tenantId: params.tenantId,
+      userId: params.userId,
+      originalIdempotencyKey: renderDebitKey,
+      reason: 'Auto-refunded Motion Reel credits after render failure.',
+    }).catch(() => undefined);
+    throw err;
+  }
 }
 
 export async function uploadStudioAudioAsset(params: {
@@ -1106,17 +1202,61 @@ export async function executeClaimedPostJob(
         generationCostUsd = studioRendered.generationCostUsd;
         costIsEstimated = studioRendered.costIsEstimated;
       } else {
-        const generated = await generateContentForPost({
-          postType: job.postType,
-          topic: job.topic,
-          brainContent: brain.content,
-          voiceOverride,
-          longVideoOptions,
-          followUpCommentCount:
-            job.followUpCommentCount && job.followUpCommentCount >= FOLLOWUP_COMMENT_MIN
-              ? job.followUpCommentCount
-              : 'auto',
-        });
+        let workerDebitKey = '';
+        if (
+          job.tenantId &&
+          job.postType !== 'Text' &&
+          !mediaPath &&
+          !mediaUrl &&
+          (!mediaUrls || mediaUrls.length === 0)
+        ) {
+          const settings = await getEffectiveAiPlatformSettings();
+          const cp = settings.creditPricing;
+          const workerCreditsNeeded =
+            job.postType === 'Long_Video'
+              ? Math.max(1, cp.longVideoBase)
+              : job.postType === 'Reel'
+                ? Math.max(1, cp.reel2dBase)
+                : job.postType === 'Carousel'
+                  ? Math.max(1, cp.imageGenerate * 2)
+                  : Math.max(1, cp.imageGenerate);
+          workerDebitKey = `worker-ai:${jobId}`;
+          await debitTenantCredits({
+            tenantId: job.tenantId,
+            userId: job.userId || workspace?.userId,
+            amount: workerCreditsNeeded,
+            action: `worker_generate_${job.postType.toLowerCase()}`,
+            idempotencyKey: workerDebitKey,
+            referenceType: job.postType,
+            referenceId: jobId,
+            description: `Background AI generation for ${job.postType}: ${job.topic.slice(0, 50)}`,
+          });
+        }
+
+        let generated: GeneratedContentOutput;
+        try {
+          generated = await generateContentForPost({
+            postType: job.postType,
+            topic: job.topic,
+            brainContent: brain.content,
+            voiceOverride,
+            longVideoOptions,
+            followUpCommentCount:
+              job.followUpCommentCount && job.followUpCommentCount >= FOLLOWUP_COMMENT_MIN
+                ? job.followUpCommentCount
+                : 'auto',
+          });
+        } catch (genErr) {
+          if (workerDebitKey && job.tenantId) {
+            await refundTenantCredits({
+              tenantId: job.tenantId,
+              userId: job.userId || workspace?.userId,
+              originalIdempotencyKey: workerDebitKey,
+              reason: `Auto-refunded background ${job.postType} generation credits after error.`,
+            }).catch(() => undefined);
+          }
+          throw genErr;
+        }
         genMs = Date.now() - genStartMs;
 
         if (!caption) {

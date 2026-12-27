@@ -32,6 +32,8 @@ function resolveEnvStripePriceId(planCode: PlanCode, storedPriceId?: string): st
 export async function createStripeCheckoutSession(params: {
   tenantId: string;
   merchantTransactionId: string;
+  checkoutType?: 'subscription' | 'credit_topup';
+  creditsGranted?: number;
   planCode: PlanCode;
   planName: string;
   amountUsd: number;
@@ -42,10 +44,10 @@ export async function createStripeCheckoutSession(params: {
   cancelUrl: string;
 }): Promise<{ checkoutUrl: string; sessionId: string }> {
   const stripe = getStripeClient();
-  const configuredPriceId = resolveEnvStripePriceId(
-    params.planCode,
-    params.storedStripePriceId,
-  );
+  const isTopup = params.checkoutType === 'credit_topup';
+  const configuredPriceId = isTopup
+    ? ''
+    : resolveEnvStripePriceId(params.planCode, params.storedStripePriceId);
 
   const lineItem: Stripe.Checkout.SessionCreateParams.LineItem = configuredPriceId
     ? { price: configuredPriceId, quantity: 1 }
@@ -53,16 +55,18 @@ export async function createStripeCheckoutSession(params: {
         price_data: {
           currency: 'usd',
           unit_amount: Math.round(params.amountUsd * 100),
-          recurring: { interval: 'month' },
+          ...(isTopup ? {} : { recurring: { interval: 'month' } }),
           product_data: {
-            name: `AIFeedHQ ${params.planName} Plan`,
+            name: isTopup
+              ? `AIFeedHQ ${params.creditsGranted || ''} Add-on Credits`.replace(/\s+/g, ' ').trim()
+              : `AIFeedHQ ${params.planName} Plan`,
           },
         },
         quantity: 1,
       };
 
   const session = await stripe.checkout.sessions.create({
-    mode: 'subscription',
+    mode: isTopup ? 'payment' : 'subscription',
     line_items: [lineItem],
     ...(params.stripeCustomerId
       ? { customer: params.stripeCustomerId }
@@ -74,14 +78,18 @@ export async function createStripeCheckoutSession(params: {
       tenantId: params.tenantId,
       merchantTransactionId: params.merchantTransactionId,
       planCode: params.planCode,
+      checkoutType: isTopup ? 'credit_topup' : 'subscription',
     },
-    subscription_data: {
-      metadata: {
-        tenantId: params.tenantId,
-        merchantTransactionId: params.merchantTransactionId,
-        planCode: params.planCode,
-      },
-    },
+    ...(isTopup
+      ? {}
+      : {
+          subscription_data: {
+            metadata: {
+              tenantId: params.tenantId,
+              planCode: params.planCode,
+            },
+          },
+        }),
     success_url: params.successUrl,
     cancel_url: params.cancelUrl,
   });
