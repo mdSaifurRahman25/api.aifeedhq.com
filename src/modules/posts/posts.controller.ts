@@ -10,6 +10,7 @@ import {
   getDashboardMetrics,
   listPostLogs,
   renderMotionReelStudioVideoInApp,
+  retryPostFollowUpComments,
   scheduleBulkInAppPosts,
   suggestWorkspaceTopics,
   syncReelVoicePreviewInApp,
@@ -68,6 +69,8 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
       mediaPath?: string;
       mediaUrl?: string;
       mediaUrls?: string[];
+      followUpCommentCount?: number;
+      followUpComments?: Array<string | { text?: string }>;
       scheduledTime?: string;
       publishNow?: boolean;
     };
@@ -107,6 +110,8 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
           mediaPath: body.mediaPath,
           mediaUrl: body.mediaUrl,
           mediaUrls: Array.isArray(body.mediaUrls) ? body.mediaUrls : undefined,
+          followUpCommentCount: body.followUpCommentCount,
+          followUpComments: body.followUpComments,
           scheduledTime,
         },
       ],
@@ -141,6 +146,8 @@ export async function scheduleBulkPostsHandler(
         caption?: string;
         mediaPath?: string;
         mediaUrl?: string;
+        followUpCommentCount?: number;
+        followUpComments?: Array<string | { text?: string }>;
         scheduledTime?: string;
       }>;
     };
@@ -168,6 +175,8 @@ export async function scheduleBulkPostsHandler(
       mediaUrls: Array.isArray((item as { mediaUrls?: unknown }).mediaUrls)
         ? ((item as { mediaUrls: unknown[] }).mediaUrls.filter((u): u is string => typeof u === 'string'))
         : undefined,
+      followUpCommentCount: item.followUpCommentCount,
+      followUpComments: item.followUpComments,
       scheduledTime: parseOptionalIsoDate(item.scheduledTime) ?? new Date(),
     }));
 
@@ -205,6 +214,8 @@ export async function generatePostPreviewHandler(
       regenerateImageOnly?: boolean;
       existingCaption?: string;
       existingHeadline?: string;
+      followUpCommentCount?: number | 'auto';
+      existingFollowUpComments?: string[];
     };
 
     if (!body.workspaceId || !body.topic?.trim()) {
@@ -232,6 +243,8 @@ export async function generatePostPreviewHandler(
       regenerateImageOnly: body.regenerateImageOnly,
       existingCaption: body.existingCaption,
       existingHeadline: body.existingHeadline,
+      followUpCommentCount: body.followUpCommentCount,
+      existingFollowUpComments: body.existingFollowUpComments,
     });
 
     sendApiSuccess(req, res, { preview });
@@ -478,6 +491,8 @@ export async function updateQueuedPostHandler(req: Request, res: Response): Prom
       topic?: string;
       caption?: string;
       mediaUrl?: string;
+      followUpCommentCount?: number;
+      followUpComments?: Array<string | { text?: string }>;
       scheduledTime?: string;
     };
 
@@ -492,6 +507,8 @@ export async function updateQueuedPostHandler(req: Request, res: Response): Prom
       topic: body.topic,
       caption: body.caption,
       mediaUrl: body.mediaUrl,
+      followUpCommentCount: body.followUpCommentCount,
+      followUpComments: body.followUpComments,
       scheduledTime: parseOptionalIsoDate(body.scheduledTime),
     });
     sendApiSuccess(req, res, { job: serializePostJob(job, isPlatformTelemetryRole(req)) });
@@ -603,5 +620,21 @@ export async function getDashboardMetricsHandler(
     sendApiSuccess(req, res, metrics);
   } catch (err) {
     sendControllerError(res, err, 'Failed to load dashboard metrics');
+  }
+}
+
+export async function retryFollowUpCommentsHandler(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  try {
+    const postLogId = String(req.params.postLogId || '');
+    const job = await retryPostFollowUpComments({
+      tenantId: req.tenant!.id,
+      postLogId,
+    });
+    sendApiSuccess(req, res, { job: serializePostJob(job, isPlatformTelemetryRole(req)) });
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to retry follow-up comments');
   }
 }

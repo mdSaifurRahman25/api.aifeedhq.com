@@ -25,10 +25,55 @@ export interface GeneratedPostPlan {
   caption: string;
   headline?: string;
   imagePrompt?: string;
+  followUpComments?: string[];
   voiceoverScript?: string;
   scenes?: VideoScenePlan[];
   provider: TextProvider;
   model?: string;
+}
+
+export const FOLLOWUP_COMMENT_MIN = 2;
+export const FOLLOWUP_COMMENT_MAX = 6;
+
+const NATURAL_FOLLOWUP_COUNTS = [4, 3, 5, 2, 6, 3, 4, 5, 2, 4] as const;
+
+export const THREAD_HOOK_ANGLES: readonly string[] = [
+  'Mistake / Costly Trap Hook: Spotlight the #1 common mistake most people make here, then direct them into the comments below for the step-by-step fix.',
+  'Numbered Blueprint Hook: Promise an ordered, practical roadmap (e.g. step-by-step sequence below that works only in order), and unpack each step across the comments.',
+  'Myth vs Reality Hook: Challenge a widespread misconception in 1-2 crisp lines, then break down what actually works in the thread below.',
+  'Curated Resource / Tool Vault Hook: Tease a tight shortlist of tools, checklists, or methods, and drop each item one-by-one inside the comments below.',
+  'Mini Case Study / Real Turnaround Hook: Open with a concrete real-life shift or before/after outcome, then walk through the exact steps taken in Comments 1-N.',
+  'Diagnostic / Red-Flag Checklist Hook: Ask whether the reader is seeing specific warning signs, and lay out each sign and fix across the comments.',
+  'Side-by-Side Comparison Hook: Frame a common practical trade-off (Option A vs Option B), and unpack each breakdown cleanly in the comment thread.',
+];
+
+function stableSeedHash(seed: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < seed.length; i += 1) {
+    hash ^= seed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+/**
+ * Resolves the requested follow-up comment count (`2..6`), or picks a natural non-uniform count
+ * between 2 and 6 based on the topic so scheduled threads feel organic rather than robotic.
+ */
+export function resolveFollowUpCommentCount(
+  pref?: number | 'auto' | null,
+  seed = '',
+): number {
+  if (typeof pref === 'number' && Number.isFinite(pref) && pref >= FOLLOWUP_COMMENT_MIN) {
+    return Math.min(FOLLOWUP_COMMENT_MAX, Math.round(pref));
+  }
+  const idx = stableSeedHash(seed.trim() || 'default-topic') % NATURAL_FOLLOWUP_COUNTS.length;
+  return NATURAL_FOLLOWUP_COUNTS[idx];
+}
+
+export function selectThreadHookAngle(seed = ''): string {
+  const idx = stableSeedHash(`hook:${seed.trim()}`) % THREAD_HOOK_ANGLES.length;
+  return THREAD_HOOK_ANGLES[idx];
 }
 
 export class AiConfigError extends Error {
@@ -440,6 +485,7 @@ export async function generatePostPlan(params: {
   colorMood?: string;
   headlineMode?: 'clean' | 'ai_text';
   referenceImagesCount?: number;
+  followUpCommentCount?: number | 'auto';
 }): Promise<GeneratedPostPlan> {
   const baseBrainPrompt = buildSystemPrompt(params.brainContent);
   const rawGlobalTextBrain =
@@ -475,9 +521,17 @@ export async function generatePostPlan(params: {
         ].join('\n')
       : baseBrainPrompt;
 
+  const resolvedFollowUpCount =
+    params.postType === 'Text' || params.postType === 'Image'
+      ? resolveFollowUpCommentCount(params.followUpCommentCount, params.topic)
+      : 0;
+  const threadHookAngle =
+    resolvedFollowUpCount > 0 ? selectThreadHookAngle(params.topic) : '';
+
   const schemaHintByType: Record<PostType, string> = {
-    Text: '{"caption": "..."}',
-    Image: '{"caption": "...", "headline": "...", "imagePrompt": "..."}',
+    Text: '{"caption": "40-95 word punchy hook + versatile comment bridge + 3-5 hashtags", "followUpComments": ["1. Title\\nActionable point...", "2. Title\\nActionable point..."]}',
+    Image:
+      '{"caption": "40-95 word punchy hook + versatile comment bridge + 3-5 hashtags", "headline": "...", "imagePrompt": "...", "followUpComments": ["1. Title\\nActionable point...", "2. Title\\nActionable point..."]}',
     Carousel:
       '{"caption": "...", "headline": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 4}]}',
     Reel: '{"caption": "...", "voiceoverScript": "...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 5}]}',
@@ -485,6 +539,17 @@ export async function generatePostPlan(params: {
     Long_Video:
       '{"caption": "...", "voiceoverScript": "500-750 word full 3-5 minute spoken narration...", "scenes": [{"visualPrompt": "...", "narration": "...", "durationSec": 20}]}',
   };
+
+  const threadHookRule =
+    resolvedFollowUpCount > 0
+      ? [
+          `THREAD COMMENT ARCHITECTURE (STRICT FOR ${params.postType.toUpperCase()}):`,
+          `- MAIN CAPTION = PUNCHY HOOK ONLY (40–95 words max + 3–5 hashtags): Never reveal the steps or full solution inside "caption". Hook curiosity and lead the reader smoothly to check the comments below.`,
+          `- ASSIGNED HOOK ANGLE FOR THIS POST: ${threadHookAngle}`,
+          `- ANTI-REPETITION BRIDGE RULE: Never use repetitive cliché phrases like "বিস্তারিত কমেন্টে দেখুন" or "Check comments for details" verbatim — craft a natural, topic-specific curiosity bridge.`,
+          `- FOLLOW-UP COMMENTS ("followUpComments"): Return an array of EXACTLY ${resolvedFollowUpCount} distinct, sequential plain-text comments (Comment #1 through Comment #${resolvedFollowUpCount}). Each comment covers ONE concrete numbered step/resource (e.g., "১. [Title]\\n[2-4 actionable lines]" or "1. [Title]\\n[2-4 actionable lines]" matching the Workspace AI Brain language).`,
+        ].join('\n')
+      : '';
 
   const longVideoRule =
     params.postType === 'Long_Video'
@@ -516,6 +581,7 @@ export async function generatePostPlan(params: {
     extraInstructions,
     styleLine,
     moodLine,
+    threadHookRule,
     longVideoRule,
     visualRule,
     textFormattingRule,
@@ -625,10 +691,18 @@ export async function generatePostPlan(params: {
       }))
     : undefined;
 
+  const rawFollowUpList = Array.isArray(parsed.followUpComments)
+    ? parsed.followUpComments
+        .map((c) => (typeof c === 'string' ? sanitizeSocialPlainText(c) : ''))
+        .filter(Boolean)
+        .slice(0, resolvedFollowUpCount || FOLLOWUP_COMMENT_MAX)
+    : [];
+
   return {
     ...parsed,
     ...(resolvedVoiceoverScript ? { voiceoverScript: resolvedVoiceoverScript } : {}),
     caption: cleanCaption,
+    ...(rawFollowUpList.length > 0 ? { followUpComments: rawFollowUpList } : {}),
     ...(enhancedImagePrompt ? { imagePrompt: enhancedImagePrompt } : {}),
     ...(enhancedScenes ? { scenes: enhancedScenes } : {}),
     ...(typeof parsed.headline === 'string'

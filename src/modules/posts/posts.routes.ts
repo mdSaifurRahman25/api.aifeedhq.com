@@ -9,6 +9,7 @@ import {
   getDashboardMetricsHandler,
   getPostLogsHandler,
   renderMotionReelPreviewHandler,
+  retryFollowUpCommentsHandler,
   scheduleBulkPostsHandler,
   schedulePostHandler,
   suggestTopicsHandler,
@@ -77,6 +78,7 @@ postsRouter.post(
   rateLimitByTenant({ keyPrefix: 'posts-sync', limit: 20, windowSeconds: 60 }),
   syncPostsHandler,
 );
+postsRouter.post('/:postLogId/retry-comments', retryFollowUpCommentsHandler);
 postsRouter.patch('/:postLogId', updateQueuedPostHandler);
 postsRouter.delete('/:postLogId', cancelQueuedPostHandler);
 postLogsRouter.get('/posts', getPostLogsHandler);

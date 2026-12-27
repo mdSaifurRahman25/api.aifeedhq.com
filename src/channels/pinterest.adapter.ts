@@ -251,6 +251,14 @@ export class PinterestChannelAdapter implements SocialChannelAdapter {
     );
   }
 
+  async commentOnPost() {
+    return {
+      remoteCommentId: '',
+      skipped: true,
+      reason: 'Pinterest API v5 does not support automated post comments',
+    };
+  }
+
   async replyToMessage(): Promise<string> {
     throw new AppError(
       'Pinterest API v5 does not support direct message replies',

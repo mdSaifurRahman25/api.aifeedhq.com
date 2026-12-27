@@ -316,6 +316,26 @@ export class InstagramChannelAdapter implements SocialChannelAdapter {
     return data.id;
   }
 
+  async commentOnPost(
+    _channel: ChannelTarget,
+    accessToken: string,
+    remotePostId: string,
+    commentText: string,
+  ) {
+    const res = await fetch(
+      `${graphBaseUrl()}/${encodeURIComponent(remotePostId)}/comments`,
+      {
+        method: 'POST',
+        body: new URLSearchParams({
+          message: commentText,
+          access_token: accessToken,
+        }),
+      },
+    );
+    const data = await parseIgResponse<{ id: string }>(res, 'igCommentOnPost');
+    return { remoteCommentId: data.id };
+  }
+
   async replyToMessage(
     channel: ChannelTarget,
     accessToken: string,

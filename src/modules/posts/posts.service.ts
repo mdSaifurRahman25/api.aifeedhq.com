@@ -77,7 +77,12 @@ import {
   resolveWorkspaceBrainContent,
   resolveWorkspaceEffectiveTimeZone,
 } from '../workspaces/workspaces.service.js';
-import { IPostLog, PostLog, PostType } from './posts.model.js';
+import {
+  FOLLOWUP_COMMENT_MAX,
+  FOLLOWUP_COMMENT_MIN,
+} from '../content/textGenerator.service.js';
+import { IFollowUpCommentItem, IPostLog, PostLog, PostType } from './posts.model.js';
+import { SocialChannelAdapter } from '../../channels/types.js';
 
 export interface SyncSummary {
   processed: number;
@@ -179,7 +184,47 @@ export interface BulkScheduleItemInput {
   mediaUrl?: string;
   mediaUrls?: string[];
   studioPayload?: Record<string, unknown>;
+  followUpCommentCount?: number;
+  followUpComments?: Array<string | { text?: string }>;
   scheduledTime?: Date;
+}
+
+function normalizeFollowUpCommentsInput(
+  raw?: Array<string | { text?: string }>,
+): IFollowUpCommentItem[] {
+  if (!Array.isArray(raw)) return [];
+  const items: IFollowUpCommentItem[] = [];
+  for (const entry of raw) {
+    const text =
+      typeof entry === 'string'
+        ? entry.trim()
+        : typeof entry?.text === 'string'
+          ? entry.text.trim()
+          : '';
+    if (!text) continue;
+    items.push({
+      text,
+      status: 'pending',
+      remoteCommentId: '',
+      error: '',
+      postedAt: null,
+    });
+    if (items.length >= FOLLOWUP_COMMENT_MAX) break;
+  }
+  return items;
+}
+
+function resolveRequestedFollowUpCount(
+  postType: PostType,
+  rawCount?: number,
+  normalizedCommentsLength = 0,
+): number {
+  if (postType !== 'Text' && postType !== 'Image') return 0;
+  if (normalizedCommentsLength > 0) return normalizedCommentsLength;
+  if (typeof rawCount === 'number' && Number.isFinite(rawCount) && rawCount >= FOLLOWUP_COMMENT_MIN) {
+    return Math.min(FOLLOWUP_COMMENT_MAX, Math.round(rawCount));
+  }
+  return 0; // 0 => auto natural (2..6) at generation time
 }
 
 /**
@@ -246,6 +291,15 @@ export async function scheduleBulkInAppPosts(params: {
 
   const docsToInsert: Array<Record<string, unknown>> = [];
   for (const item of params.items) {
+    const isThreadEligible = item.postType === 'Text' || item.postType === 'Image';
+    const followUpComments = isThreadEligible
+      ? normalizeFollowUpCommentsInput(item.followUpComments)
+      : [];
+    const followUpCommentCount = resolveRequestedFollowUpCount(
+      item.postType,
+      item.followUpCommentCount,
+      followUpComments.length,
+    );
     for (const channel of orderedChannels) {
       const postId = `APP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       docsToInsert.push({
@@ -266,6 +320,8 @@ export async function scheduleBulkInAppPosts(params: {
           ? item.mediaUrls.map((u) => u.trim()).filter(Boolean).slice(0, 10)
           : [],
         studioPayload: item.studioPayload || null,
+        followUpCommentCount,
+        followUpComments: followUpComments.map((c) => ({ ...c })),
         scheduledTime: item.scheduledTime || new Date(),
         status: 'QUEUED',
         workerLockOwner: '',
@@ -292,6 +348,7 @@ export interface PostDraftPreview {
   postType: PostType;
   topic: string;
   caption: string;
+  followUpComments?: string[];
   headline: string;
   voiceoverScript?: string;
   reelMode?: 'motion';
@@ -319,6 +376,8 @@ export async function generateInAppPostPreview(params: {
   regenerateImageOnly?: boolean;
   existingCaption?: string;
   existingHeadline?: string;
+  followUpCommentCount?: number | 'auto';
+  existingFollowUpComments?: string[];
 }): Promise<PostDraftPreview> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
     throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
@@ -365,6 +424,8 @@ export async function generateInAppPostPreview(params: {
       regenerateImageOnly: params.regenerateImageOnly,
       existingCaption: params.existingCaption,
       existingHeadline: params.existingHeadline,
+      followUpCommentCount: params.postType === 'Image' ? params.followUpCommentCount : undefined,
+      existingFollowUpComments: params.existingFollowUpComments,
     });
     await recordAiCostTelemetry({
       tenantId: params.tenantId,
@@ -398,6 +459,7 @@ export async function generateInAppPostPreview(params: {
       postType: draft.postType,
       topic: draft.topic,
       caption: draft.caption,
+      ...(draft.followUpComments?.length ? { followUpComments: draft.followUpComments } : {}),
       headline: draft.headline,
       aspectRatio: draft.aspectRatio,
       imageDataUrl: draft.imageDataUrl,
@@ -428,12 +490,14 @@ export async function generateInAppPostPreview(params: {
     topic: cleanTopic,
     instructions: params.instructions,
     visualStyle: params.visualStyle,
+    followUpCommentCount: params.postType === 'Text' ? params.followUpCommentCount : undefined,
   });
 
   return {
     postType: params.postType,
     topic: cleanTopic,
     caption: plan.caption,
+    ...(plan.followUpComments?.length ? { followUpComments: plan.followUpComments } : {}),
     headline: plan.headline || '',
   };
 }
@@ -729,6 +793,8 @@ export async function updateQueuedInAppPost(params: {
   topic?: string;
   caption?: string;
   mediaUrl?: string;
+  followUpCommentCount?: number;
+  followUpComments?: Array<string | { text?: string }>;
   scheduledTime?: Date;
 }): Promise<IPostLog> {
   if (!mongoose.Types.ObjectId.isValid(params.postLogId)) {
@@ -766,6 +832,18 @@ export async function updateQueuedInAppPost(params: {
   }
   if (params.scheduledTime) {
     job.scheduledTime = params.scheduledTime;
+  }
+  if (typeof params.followUpCommentCount === 'number' && Number.isFinite(params.followUpCommentCount)) {
+    job.followUpCommentCount =
+      params.followUpCommentCount >= FOLLOWUP_COMMENT_MIN
+        ? Math.min(FOLLOWUP_COMMENT_MAX, Math.round(params.followUpCommentCount))
+        : 0;
+  }
+  if (Array.isArray(params.followUpComments)) {
+    job.followUpComments = normalizeFollowUpCommentsInput(params.followUpComments);
+    if (job.followUpComments.length > 0) {
+      job.followUpCommentCount = job.followUpComments.length;
+    }
   }
 
   await job.save();
@@ -989,11 +1067,23 @@ export async function executeClaimedPostJob(
           brainContent: brain.content,
           voiceOverride,
           longVideoOptions,
+          followUpCommentCount:
+            job.followUpCommentCount && job.followUpCommentCount >= FOLLOWUP_COMMENT_MIN
+              ? job.followUpCommentCount
+              : 'auto',
         });
         genMs = Date.now() - genStartMs;
 
         if (!caption) {
           caption = generated.caption;
+        }
+        if (
+          (job.postType === 'Text' || job.postType === 'Image') &&
+          (!Array.isArray(job.followUpComments) || job.followUpComments.length === 0) &&
+          Array.isArray(generated.followUpComments) &&
+          generated.followUpComments.length > 0
+        ) {
+          job.followUpComments = normalizeFollowUpCommentsInput(generated.followUpComments);
         }
         if (!mediaPath && !mediaUrl && (!mediaUrls || mediaUrls.length === 0)) {
           mediaPath = generated.mediaPath;
@@ -1051,6 +1141,16 @@ export async function executeClaimedPostJob(
     job.generationCostUsd = generationCostUsd;
     job.costIsEstimated = costIsEstimated;
     await job.save();
+
+    if (
+      published.finalStatus === 'Published' &&
+      published.remotePostId &&
+      (job.postType === 'Text' || job.postType === 'Image') &&
+      Array.isArray(job.followUpComments) &&
+      job.followUpComments.length > 0
+    ) {
+      await publishPendingFollowUpCommentsForJob(job, channel, adapter, accessToken);
+    }
 
     if (workspace?.googleSheetId && job.sheetRowIndex > 0) {
       await updateSheetRow(workspace.googleSheetId, job.sheetRowIndex, {
@@ -2045,4 +2145,121 @@ export async function getDashboardMetrics(params: {
     recentPosts: attachChannelNames(recentPosts, channels),
     upcomingPosts: attachChannelNames(upcomingPosts, channels),
   };
+}
+
+function getFollowUpCommentDelayMs(): number {
+  const envVal = process.env.FOLLOWUP_COMMENT_DELAY_MS;
+  if (envVal !== undefined) {
+    const parsed = Number(envVal);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return process.env.NODE_ENV === 'test' ? 0 : 2200;
+}
+
+/**
+ * Publishes pending or previously failed follow-up thread comments sequentially (`1 -> N`)
+ * under an already-live `Published` Text or Image post without failing the main post itself.
+ */
+async function publishPendingFollowUpCommentsForJob(
+  job: IPostLog,
+  channel: ISocialChannel,
+  adapter: SocialChannelAdapter,
+  accessToken: string,
+): Promise<void> {
+  if (!job.fbPostId || !Array.isArray(job.followUpComments) || job.followUpComments.length === 0) {
+    return;
+  }
+
+  const delayMs = getFollowUpCommentDelayMs();
+  let targetId = job.fbPostId;
+
+  // On X (Twitter), self-replies form a chained thread from the most recent posted reply ID.
+  if (channel.platform === 'x') {
+    for (let i = job.followUpComments.length - 1; i >= 0; i -= 1) {
+      if (job.followUpComments[i].status === 'posted' && job.followUpComments[i].remoteCommentId) {
+        targetId = job.followUpComments[i].remoteCommentId!;
+        break;
+      }
+    }
+  }
+
+  const channelTarget = {
+    id: channel._id.toString(),
+    platform: channel.platform,
+    externalAccountId: channel.externalAccountId,
+    displayName: channel.displayName,
+  };
+
+  for (let i = 0; i < job.followUpComments.length; i += 1) {
+    const item = job.followUpComments[i];
+    if (!item || item.status === 'posted' || item.status === 'skipped') {
+      continue;
+    }
+
+    if (delayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+
+    try {
+      const res = await adapter.commentOnPost(channelTarget, accessToken, targetId, item.text);
+      if (res.skipped) {
+        item.status = 'skipped';
+        item.error = res.reason || 'Comments not supported on this platform';
+      } else {
+        item.status = 'posted';
+        item.remoteCommentId = res.remoteCommentId || '';
+        item.error = '';
+        item.postedAt = new Date();
+        if (channel.platform === 'x' && res.remoteCommentId) {
+          targetId = res.remoteCommentId;
+        }
+      }
+    } catch (err) {
+      item.status = 'failed';
+      item.error = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  job.markModified('followUpComments');
+  await job.save();
+}
+
+/**
+ * Retries any `pending` or `failed` follow-up comments on an already-published Text/Image PostLog.
+ */
+export async function retryPostFollowUpComments(params: {
+  tenantId: string;
+  postLogId: string;
+}): Promise<IPostLog> {
+  if (!mongoose.Types.ObjectId.isValid(params.postLogId)) {
+    throw new AppError('Invalid postLogId', 400, 'VALIDATION_ERROR');
+  }
+
+  const job = await PostLog.findOne({ _id: params.postLogId, tenantId: params.tenantId });
+  if (!job) {
+    throw new AppError('Post job not found', 404, 'NOT_FOUND');
+  }
+  if (job.status !== 'Published' || !job.fbPostId) {
+    throw new AppError(
+      'Follow-up comments can only be retried after the main post is Published',
+      400,
+      'VALIDATION_ERROR',
+    );
+  }
+  if (!Array.isArray(job.followUpComments) || job.followUpComments.length === 0) {
+    throw new AppError('No follow-up comments configured on this post', 400, 'VALIDATION_ERROR');
+  }
+
+  const channel = job.channelId ? await SocialChannel.findById(job.channelId) : null;
+  if (!channel || channel.status !== 'connected') {
+    throw new AppError('Connected SocialChannel not found for post', 400, 'VALIDATION_ERROR');
+  }
+  const accessToken = getDecryptedChannelToken(channel);
+  if (!accessToken) {
+    throw new AppError('SocialChannel access token is missing', 400, 'VALIDATION_ERROR');
+  }
+
+  const adapter = getSocialChannelAdapter(channel.platform);
+  await publishPendingFollowUpCommentsForJob(job, channel, adapter, accessToken);
+  return job;
 }

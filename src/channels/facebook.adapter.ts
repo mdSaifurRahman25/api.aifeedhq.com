@@ -10,6 +10,7 @@ import {
 import { PostType } from '../modules/posts/posts.model.js';
 import {
   ChannelCredentialsCheckResult,
+  ChannelPostCommentResult,
   ChannelPostType,
   ChannelPublishPayload,
   ChannelPublishResult,
@@ -128,6 +129,16 @@ export class FacebookChannelAdapter implements SocialChannelAdapter {
     replyText: string,
   ): Promise<string> {
     return metaReplyToComment(commentId, replyText, accessToken);
+  }
+
+  async commentOnPost(
+    _channel: ChannelTarget,
+    accessToken: string,
+    remotePostId: string,
+    commentText: string,
+  ): Promise<ChannelPostCommentResult> {
+    const remoteCommentId = await metaReplyToComment(remotePostId, commentText, accessToken);
+    return { remoteCommentId };
   }
 
   async replyToMessage(

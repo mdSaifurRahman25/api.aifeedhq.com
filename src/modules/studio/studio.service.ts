@@ -118,7 +118,8 @@ export async function generateStudioTextDraft(params: {
   topic: string;
   instructions?: string;
   visualStyle?: string;
-}): Promise<{ caption: string; usedTextModel: string }> {
+  followUpCommentCount?: number | 'auto';
+}): Promise<{ caption: string; followUpComments: string[]; usedTextModel: string }> {
   const cleanTopic = params.topic.trim();
   if (!cleanTopic) {
     throw new AppError('Topic is required', 400, 'VALIDATION_ERROR');
@@ -143,6 +144,7 @@ export async function generateStudioTextDraft(params: {
     topic: cleanTopic,
     instructions: params.instructions,
     visualStyle: params.visualStyle,
+    followUpCommentCount: params.followUpCommentCount,
   });
 
   await recordAiCostTelemetry({
@@ -168,6 +170,7 @@ export async function generateStudioTextDraft(params: {
 
   return {
     caption: plan.caption,
+    followUpComments: plan.followUpComments || [],
     usedTextModel: plan.model || '',
   };
 }
@@ -187,6 +190,8 @@ export async function generateStudioImageWithCredits(params: {
   regenerateImageOnly?: boolean;
   existingCaption?: string;
   existingHeadline?: string;
+  followUpCommentCount?: number | 'auto';
+  existingFollowUpComments?: string[];
 }) {
   const cleanTopic = params.topic.trim();
   if (!cleanTopic) {
@@ -241,6 +246,8 @@ export async function generateStudioImageWithCredits(params: {
       regenerateImageOnly: params.regenerateImageOnly,
       existingCaption: params.existingCaption,
       existingHeadline: params.existingHeadline,
+      followUpCommentCount: params.followUpCommentCount,
+      existingFollowUpComments: params.existingFollowUpComments,
     });
 
     await recordAiCostTelemetry({
@@ -280,6 +287,7 @@ export async function generateStudioImageWithCredits(params: {
         postType: 'Image' as const,
         topic: draft.topic,
         caption: draft.caption,
+        followUpComments: draft.followUpComments || [],
         headline: draft.headline,
         aspectRatio: draft.aspectRatio,
         imageDataUrl: draft.imageDataUrl,

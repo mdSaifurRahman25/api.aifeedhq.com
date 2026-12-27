@@ -46,6 +46,7 @@ export async function studioGenerateTextHandler(req: Request, res: Response): Pr
       topic?: string;
       instructions?: string;
       visualStyle?: string;
+      followUpCommentCount?: number | 'auto';
     };
     if (!body.workspaceId || !body.topic?.trim()) {
       throw new AppError('workspaceId and topic are required', 400, 'VALIDATION_ERROR');
@@ -57,6 +58,7 @@ export async function studioGenerateTextHandler(req: Request, res: Response): Pr
       topic: body.topic,
       instructions: body.instructions,
       visualStyle: body.visualStyle,
+      followUpCommentCount: body.followUpCommentCount,
     });
     sendApiSuccess(req, res, result);
   } catch (err) {
@@ -79,6 +81,8 @@ export async function studioGenerateImageHandler(req: Request, res: Response): P
       regenerateImageOnly?: boolean;
       existingCaption?: string;
       existingHeadline?: string;
+      followUpCommentCount?: number | 'auto';
+      existingFollowUpComments?: string[];
     };
     if (!body.workspaceId || !body.topic?.trim()) {
       throw new AppError('workspaceId and topic are required', 400, 'VALIDATION_ERROR');
@@ -98,6 +102,8 @@ export async function studioGenerateImageHandler(req: Request, res: Response): P
       regenerateImageOnly: body.regenerateImageOnly,
       existingCaption: body.existingCaption,
       existingHeadline: body.existingHeadline,
+      followUpCommentCount: body.followUpCommentCount,
+      existingFollowUpComments: body.existingFollowUpComments,
     });
     sendApiSuccess(req, res, result);
   } catch (err) {

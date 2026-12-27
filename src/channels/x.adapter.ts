@@ -274,6 +274,21 @@ export class XChannelAdapter implements SocialChannelAdapter {
     return data.data?.id || '';
   }
 
+  async commentOnPost(
+    channel: ChannelTarget,
+    accessToken: string,
+    remotePostId: string,
+    commentText: string,
+  ) {
+    const remoteCommentId = await this.replyToComment(
+      channel,
+      accessToken,
+      remotePostId,
+      commentText,
+    );
+    return { remoteCommentId };
+  }
+
   async replyToMessage(
     _channel: ChannelTarget,
     accessToken: string,

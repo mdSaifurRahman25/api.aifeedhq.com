@@ -286,6 +286,14 @@ export class TikTokChannelAdapter implements SocialChannelAdapter {
     );
   }
 
+  async commentOnPost() {
+    return {
+      remoteCommentId: '',
+      skipped: true,
+      reason: 'TikTok API does not support automated post comments on Content Posting API',
+    };
+  }
+
   async replyToMessage(): Promise<string> {
     throw new AppError(
       'TikTok automated DM reply is not available on standard Content Posting API',

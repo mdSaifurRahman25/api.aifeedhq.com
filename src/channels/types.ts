@@ -30,6 +30,12 @@ export interface ChannelPublishResult {
   queuedStory?: boolean;
 }
 
+export interface ChannelPostCommentResult {
+  remoteCommentId: string;
+  skipped?: boolean;
+  reason?: string;
+}
+
 export interface ChannelCredentialsCheckResult {
   valid: boolean;
   externalAccountId: string;
@@ -76,6 +82,13 @@ export interface SocialChannelAdapter {
     commentId: string,
     replyText: string,
   ): Promise<string>;
+
+  commentOnPost(
+    channel: ChannelTarget,
+    accessToken: string,
+    remotePostId: string,
+    commentText: string,
+  ): Promise<ChannelPostCommentResult>;
 
   replyToMessage(
     channel: ChannelTarget,

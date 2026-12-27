@@ -711,3 +711,213 @@ test('Dashboard today/7-day metrics ignore purged media updatedAt & logs date/fo
   assert.equal(inboxToday.json.data.logs[0].senderName, 'Today Commenter');
   assert.equal(inboxToday.json.data.counts.all, 1);
 });
+
+test('Text & Image hook + 2-6 follow-up thread comments: Studio draft, sequential FB comments & partial retry', async () => {
+  const { resolveFollowUpCommentCount, selectThreadHookAngle } = await import(
+    '../modules/content/textGenerator.service.js'
+  );
+  const counts = new Set(
+    [
+      'Topic Alpha Blogging',
+      'Topic Beta Freelancing Tips',
+      'Topic Gamma Saving Money',
+      'Topic Delta Passive Income Checklist',
+      'Topic Epsilon AI Tools Review',
+      'Topic Zeta Career Switch',
+      'Topic Eta Portfolio Audit',
+    ].map((t) => resolveFollowUpCommentCount('auto', t)),
+  );
+  assert.ok(counts.size >= 2, 'Auto mode should naturally vary follow-up comment counts between 2 and 6');
+  for (const c of counts) {
+    assert.ok(c >= 2 && c <= 6);
+  }
+  assert.equal(resolveFollowUpCommentCount(5, 'anything'), 5);
+  assert.ok(selectThreadHookAngle('Blogging 2027').length > 20);
+
+  const user = await signUpTestUser('threads');
+  const meRes = await apiRequest<{
+    ok: boolean;
+    data: { tenants: Array<{ id: string }> };
+  }>('/api/v1/me', { cookie: user.cookie });
+  assert.equal(meRes.status, 200);
+  const tenantId = meRes.json.data.tenants[0].id;
+  createdTenantIds.push(tenantId);
+
+  const wsRes = await apiRequest<{ ok: boolean; data: { workspace: { id: string } } }>(
+    '/api/v1/workspaces',
+    {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        name: 'Thread Brand',
+        aiBrainText: 'Practical Bengali & English digital marketing coaching.',
+        aiBrainSource: 'in_app',
+      },
+    },
+  );
+  assert.equal(wsRes.status, 201);
+  const workspaceId = wsRes.json.data.workspace.id;
+
+  const chRes = await apiRequest<{ ok: boolean; data: { channel: { id: string } } }>(
+    '/api/v1/channels/connect/facebook',
+    {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        externalAccountId: `fb-thread-${runTag}`,
+        displayName: 'Thread Page',
+        accessToken: 'mock-fb-thread-token',
+      },
+    },
+  );
+  assert.equal(chRes.status, 201);
+  const channelId = chRes.json.data.channel.id;
+
+  const prevDelay = process.env.FOLLOWUP_COMMENT_DELAY_MS;
+  const prevOpenRouterKey = process.env.OPENROUTER_API_KEY;
+  const prevAiProvider = process.env.AI_TEXT_PROVIDER;
+  process.env.FOLLOWUP_COMMENT_DELAY_MS = '0';
+  process.env.OPENROUTER_API_KEY = 'test-openrouter-thread-key';
+  process.env.AI_TEXT_PROVIDER = 'openrouter';
+
+  const postedComments: Array<{ url: string; message: string }> = [];
+  let failSecondCommentOnce = true;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === 'string'
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url;
+    if (url.startsWith(baseUrl)) {
+      return originalFetch(input, init);
+    }
+    if (url.includes('openrouter.ai/api/v1/chat/completions')) {
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: JSON.stringify({
+                  caption: '২০২৭ সালে ব্লগিং শুরু করার আগে এই ৩টি ভুল এড়িয়ে চলুন 👇\n\n#Blogging #Bangladesh',
+                  followUpComments: [
+                    '১. নিশ বাছাই: ছোট ও নির্দিষ্ট নিশ দিয়ে শুরু করুন।',
+                    '২. কন্টেন্ট প্ল্যান: প্রতি সপ্তাহে ৩টি সমস্যা-সমাধান আর্টিকেল লিখুন।',
+                    '৩. SEO ও ট্র্যাফিক: প্রথম দিন থেকেই সার্চ ইন্টেন্ট মেনে লিখুন।',
+                  ],
+                }),
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    if (url.includes('graph.facebook.com') && url.endsWith('/feed')) {
+      return new Response(JSON.stringify({ id: `fb-post-${runTag}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    if (url.includes('graph.facebook.com') && url.includes('/comments')) {
+      const bodyStr = init?.body ? init.body.toString() : '';
+      const params = new URLSearchParams(bodyStr);
+      const msg = params.get('message') || '';
+      if (failSecondCommentOnce && msg.startsWith('২.')) {
+        failSecondCommentOnce = false;
+        return new Response(
+          JSON.stringify({ error: { message: 'Temporary Meta rate limit on step 2' } }),
+          { status: 500, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      postedComments.push({ url, message: msg });
+      return new Response(JSON.stringify({ id: `fb-cmt-${postedComments.length}` }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    // 1. Studio Text draft generation returns Hook caption + 3 followUpComments
+    const genRes = await apiRequest<{
+      ok: boolean;
+      data: { caption: string; followUpComments: string[] };
+    }>('/api/v1/studio/text/generate', {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        topic: '2027 Blogging Roadmap',
+        followUpCommentCount: 3,
+      },
+    });
+    assert.equal(genRes.status, 200, genRes.rawText);
+    assert.equal(genRes.json.data.followUpComments.length, 3);
+    assert.ok(genRes.json.data.caption.includes('২০২৭'));
+
+    // 2. Publish Text post immediately with 3 followUpComments (comment #2 fails once)
+    const pubRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        job: {
+          _id: string;
+          status: string;
+          fbPostId: string;
+          followUpComments: Array<{ text: string; status: string; remoteCommentId?: string }>;
+        };
+      };
+    }>('/api/v1/posts/schedule', {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        channelIds: [channelId],
+        postType: 'Text',
+        topic: '2027 Blogging Roadmap',
+        caption: genRes.json.data.caption,
+        followUpComments: genRes.json.data.followUpComments,
+        publishNow: true,
+      },
+    });
+    assert.equal(pubRes.status, 201, pubRes.rawText);
+    assert.equal(pubRes.json.data.job.status, 'Published');
+    assert.equal(pubRes.json.data.job.fbPostId, `fb-post-${runTag}`);
+    assert.equal(pubRes.json.data.job.followUpComments[0].status, 'posted');
+    assert.equal(pubRes.json.data.job.followUpComments[1].status, 'failed');
+    assert.equal(pubRes.json.data.job.followUpComments[2].status, 'posted');
+    assert.equal(postedComments.length, 2);
+
+    // 3. Retry remaining comments only posts the failed #2 without duplicating #1 or #3
+    const retryRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        job: {
+          followUpComments: Array<{ status: string; remoteCommentId?: string }>;
+        };
+      };
+    }>(`/api/v1/posts/${pubRes.json.data.job._id}/retry-comments`, {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+    });
+    assert.equal(retryRes.status, 200, retryRes.rawText);
+    assert.equal(retryRes.json.data.job.followUpComments.every((c) => c.status === 'posted'), true);
+    assert.equal(postedComments.length, 3);
+    assert.ok(postedComments[2].message.startsWith('২.'));
+  } finally {
+    if (prevDelay === undefined) delete process.env.FOLLOWUP_COMMENT_DELAY_MS;
+    else process.env.FOLLOWUP_COMMENT_DELAY_MS = prevDelay;
+    if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
+    else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
+    if (prevAiProvider === undefined) delete process.env.AI_TEXT_PROVIDER;
+    else process.env.AI_TEXT_PROVIDER = prevAiProvider;
+  }
+});

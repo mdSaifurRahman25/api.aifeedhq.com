@@ -81,6 +81,7 @@ export interface GeneratedContentOutput {
   postType: PostType;
   topic: string;
   caption: string;
+  followUpComments?: string[];
   mediaPath: string;
   mediaUrl: string;
   mediaUrls?: string[];
@@ -225,6 +226,7 @@ export interface ImageDraftAssetOutput {
   postType: PostType;
   topic: string;
   caption: string;
+  followUpComments?: string[];
   headline: string;
   imagePrompt: string;
   aspectRatio: ImageAspectRatio;
@@ -253,6 +255,8 @@ export async function generateImageDraftAsset(params: {
   regenerateImageOnly?: boolean;
   existingCaption?: string;
   existingHeadline?: string;
+  followUpCommentCount?: number | 'auto';
+  existingFollowUpComments?: string[];
 }): Promise<ImageDraftAssetOutput> {
   const aspectRatio: ImageAspectRatio =
     params.aspectRatio === '1:1' ||
@@ -278,6 +282,7 @@ export async function generateImageDraftAsset(params: {
     colorMood: params.colorMood,
     headlineMode: params.headlineMode,
     referenceImagesCount: refs.length,
+    followUpCommentCount: params.postType === 'Image' ? params.followUpCommentCount : undefined,
   });
 
   const prompt = plan.imagePrompt?.trim() || params.topic;
@@ -299,11 +304,24 @@ export async function generateImageDraftAsset(params: {
       params.regenerateImageOnly && typeof params.existingCaption === 'string' && params.existingCaption.trim().length > 0;
     const useExistingHeadline =
       params.regenerateImageOnly && typeof params.existingHeadline === 'string' && params.existingHeadline.trim().length > 0;
+    const useExistingComments =
+      params.regenerateImageOnly &&
+      Array.isArray(params.existingFollowUpComments) &&
+      params.existingFollowUpComments.some((c) => Boolean(c?.trim()));
 
     return {
       postType: params.postType,
       topic: params.topic,
       caption: useExistingCaption ? params.existingCaption!.trim() : plan.caption,
+      ...(useExistingComments
+        ? {
+            followUpComments: params.existingFollowUpComments!
+              .map((c) => c.trim())
+              .filter(Boolean),
+          }
+        : plan.followUpComments && plan.followUpComments.length > 0
+          ? { followUpComments: plan.followUpComments }
+          : {}),
       headline: useExistingHeadline
         ? params.existingHeadline!.trim()
         : plan.headline?.trim() || params.topic,
@@ -992,6 +1010,7 @@ export async function generateContentForPost(params: {
     subtitleStyle?: LongVideoSubtitleStyle;
     resolution?: LongVideoResolution;
   };
+  followUpCommentCount?: number | 'auto';
 }): Promise<GeneratedContentOutput> {
   if (params.postType === 'Reel') {
     const motionDraft = await generateMotionGraphicsScript({
@@ -1036,6 +1055,7 @@ export async function generateContentForPost(params: {
     brainContent: params.brainContent,
     postType: params.postType,
     topic: params.topic,
+    followUpCommentCount: params.followUpCommentCount,
   });
 
   if (params.postType === 'Text') {
@@ -1043,6 +1063,7 @@ export async function generateContentForPost(params: {
       postType: params.postType,
       topic: params.topic,
       caption: plan.caption,
+      ...(plan.followUpComments?.length ? { followUpComments: plan.followUpComments } : {}),
       mediaPath: '',
       mediaUrl: '',
       usedTextModel: plan.model || '',
@@ -1063,6 +1084,7 @@ export async function generateContentForPost(params: {
       postType: params.postType,
       topic: params.topic,
       caption: plan.caption,
+      ...(plan.followUpComments?.length ? { followUpComments: plan.followUpComments } : {}),
       mediaPath: img.filePath,
       mediaUrl: img.publicUrl,
       usedTextModel: plan.model || '',

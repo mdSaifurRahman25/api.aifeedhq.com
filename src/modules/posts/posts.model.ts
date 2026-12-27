@@ -16,6 +16,16 @@ export type PostStatus =
   | 'Published'
   | 'Failed';
 
+export type FollowUpCommentStatus = 'pending' | 'posted' | 'failed' | 'skipped';
+
+export interface IFollowUpCommentItem {
+  text: string;
+  status: FollowUpCommentStatus;
+  remoteCommentId?: string;
+  error?: string;
+  postedAt?: Date | null;
+}
+
 export interface IPostLog extends Document {
   tenantId: string;
   userId: string;
@@ -32,6 +42,8 @@ export interface IPostLog extends Document {
   mediaUrl: string;
   mediaUrls?: string[];
   studioPayload?: Record<string, unknown> | null;
+  followUpCommentCount?: number;
+  followUpComments?: IFollowUpCommentItem[];
   scheduledTime: Date;
   fbPostId: string;
   status: PostStatus;
@@ -50,6 +62,21 @@ export interface IPostLog extends Document {
   createdAt: Date;
   updatedAt: Date;
 }
+
+const followUpCommentSchema = new Schema<IFollowUpCommentItem>(
+  {
+    text: { type: String, required: true },
+    status: {
+      type: String,
+      enum: ['pending', 'posted', 'failed', 'skipped'],
+      default: 'pending',
+    },
+    remoteCommentId: { type: String, default: '' },
+    error: { type: String, default: '' },
+    postedAt: { type: Date, default: null },
+  },
+  { _id: false },
+);
 
 const postLogSchema = new Schema<IPostLog>(
   {
@@ -76,6 +103,8 @@ const postLogSchema = new Schema<IPostLog>(
     mediaUrl: { type: String, default: '' },
     mediaUrls: { type: [String], default: [] },
     studioPayload: { type: Schema.Types.Mixed, default: null },
+    followUpCommentCount: { type: Number, default: 0 },
+    followUpComments: { type: [followUpCommentSchema], default: [] },
     scheduledTime: { type: Date, required: true, index: true },
     fbPostId: { type: String, default: '' },
     status: {

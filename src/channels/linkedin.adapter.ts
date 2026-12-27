@@ -350,6 +350,21 @@ export class LinkedInChannelAdapter implements SocialChannelAdapter {
     return res.headers.get('x-restli-id') || data.id || '';
   }
 
+  async commentOnPost(
+    channel: ChannelTarget,
+    accessToken: string,
+    remotePostId: string,
+    commentText: string,
+  ) {
+    const remoteCommentId = await this.replyToComment(
+      channel,
+      accessToken,
+      remotePostId,
+      commentText,
+    );
+    return { remoteCommentId };
+  }
+
   async replyToMessage(): Promise<string> {
     throw new AppError(
       'LinkedIn Community Management API does not support automated DM replies',

@@ -2740,8 +2740,9 @@ test('Admin & Maintenance panel credit grant and influencer promo plan access (S
   assert.equal(diagRes.json.data.billing?.subscription.provider, 'promo');
   assert.equal(diagRes.json.data.billing?.usage.postLimit, 400);
 
-  // 5. SUPER_ADMIN can read/update Global Image & Global Text AI Brains (Title + 300+ words + Hashtags) without overwriting client rules
-  assert.ok(DEFAULT_GLOBAL_TEXT_BRAIN.includes('300 words'));
+  // 5. SUPER_ADMIN can read/update Global Image & Global Text AI Brains (Hook + 2-6 Thread Comments) without overwriting client rules
+  assert.ok(DEFAULT_GLOBAL_TEXT_BRAIN.includes('followUpComments'));
+  assert.ok(DEFAULT_GLOBAL_TEXT_BRAIN.includes('40–95 WORDS MAX'));
   assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('HERO SUBJECT & STORYTELLING EMOTION'));
   assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('NO UNSOLICITED WOMEN'));
   assert.ok(DEFAULT_GLOBAL_IMAGE_BRAIN.includes('STRICTLY NO PIG OR PIGGY-BANK IMAGERY'));
