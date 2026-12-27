@@ -6,6 +6,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import zlib from 'node:zlib';
 import { getActiveOverlayFonts } from '../admin/platformSettings.service.js';
+import {
+  buildCharacter3dConcatFile,
+  type Character3dEmotion,
+  type Character3dFraming,
+  type Character3dId,
+} from './character3d.service.js';
 import { ReelSceneVisualEffect } from './financeLibrary.js';
 
 const execFileAsync = promisify(execFile);
@@ -3095,10 +3101,199 @@ export interface HybridSceneClipSpec {
 
 const XFADE_TRANSITIONS = ['fade', 'smoothleft', 'wipeleft', 'dissolve', 'fadeblack'] as const;
 
+export interface Character3dRenderSpec {
+  characterId?: Character3dId;
+  sceneStates: Array<{
+    emotion: Character3dEmotion;
+    framing: Character3dFraming;
+  }>;
+}
+
+async function compositeCharacter3dAndAudioPass(params: {
+  baseVideoPath: string;
+  audioPath: string;
+  outputPath: string;
+  tempDir: string;
+  aspectRatio: '9:16' | '16:9';
+  dims: { width: number; height: number };
+  fps: number;
+  audioDuration: number;
+  assPath: string;
+  windows: Array<{
+    startSec: number;
+    endSec: number;
+    emotion: Character3dEmotion;
+    framing: Character3dFraming;
+  }>;
+  characterId?: Character3dId;
+}): Promise<string> {
+  const durStr = params.audioDuration.toFixed(3);
+  const concatRes = await buildCharacter3dConcatFile({
+    characterId: params.characterId || 'mentor-3d',
+    audioPath: params.audioPath,
+    totalDurationSec: params.audioDuration,
+    windows: params.windows,
+    tempDir: params.tempDir,
+    ffmpegBin: resolveFfmpegBinary(),
+  });
+
+  const stageExprs = params.windows
+    .filter((w) => w.framing === 'stage')
+    .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
+  const pipExprs = params.windows
+    .filter((w) => w.framing === 'pip')
+    .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
+
+  if (!concatRes || (stageExprs.length === 0 && pipExprs.length === 0)) {
+    if (params.assPath) {
+      await runFfmpeg([
+        '-y',
+        '-i',
+        params.baseVideoPath,
+        '-i',
+        params.audioPath,
+        '-vf',
+        buildAssFilterExpr(params.assPath),
+        '-c:v',
+        'libx264',
+        '-preset',
+        'veryfast',
+        '-crf',
+        '21',
+        '-pix_fmt',
+        'yuv420p',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        '-t',
+        durStr,
+        '-shortest',
+        params.outputPath,
+      ]);
+    } else {
+      await runFfmpeg([
+        '-y',
+        '-i',
+        params.baseVideoPath,
+        '-i',
+        params.audioPath,
+        '-c:v',
+        'copy',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+        '-movflags',
+        '+faststart',
+        '-t',
+        durStr,
+        '-shortest',
+        params.outputPath,
+      ]);
+    }
+    return params.outputPath;
+  }
+
+  const stageW =
+    params.aspectRatio === '9:16'
+      ? Math.round(params.dims.width * 0.65)
+      : Math.round(params.dims.width * 0.34);
+  const pipW =
+    params.aspectRatio === '9:16'
+      ? Math.round(params.dims.width * 0.33)
+      : Math.round(params.dims.width * 0.21);
+
+  const stageXY =
+    params.aspectRatio === '9:16'
+      ? 'x=(W-w)/2:y=H-h-180'
+      : 'x=W-w-56:y=H-h-24';
+  const pipXY =
+    params.aspectRatio === '9:16'
+      ? 'x=W-w-32:y=H-h-330'
+      : 'x=W-w-36:y=H-h-40';
+
+  const filterParts: string[] = [];
+  let videoPad = '[0:v]';
+
+  if (stageExprs.length > 0 && pipExprs.length > 0) {
+    filterParts.push(`[1:v]format=rgba,fps=${params.fps},split=2[c3ds][c3dp]`);
+    filterParts.push(`[c3ds]scale=${stageW}:-1:flags=lanczos[char_stage]`);
+    filterParts.push(`[c3dp]scale=${pipW}:-1:flags=lanczos[char_pip]`);
+    filterParts.push(
+      `[0:v][char_stage]overlay=${stageXY}:eof_action=pass:enable='${stageExprs.join('+')}'[v_stage]`,
+    );
+    const outNext = params.assPath ? '[v_chars]' : '[vout]';
+    filterParts.push(
+      `[v_stage][char_pip]overlay=${pipXY}:eof_action=pass:enable='${pipExprs.join('+')}'${outNext}`,
+    );
+    videoPad = outNext;
+  } else if (stageExprs.length > 0) {
+    filterParts.push(`[1:v]format=rgba,fps=${params.fps},scale=${stageW}:-1:flags=lanczos[char_stage]`);
+    const outNext = params.assPath ? '[v_chars]' : '[vout]';
+    filterParts.push(
+      `[0:v][char_stage]overlay=${stageXY}:eof_action=pass:enable='${stageExprs.join('+')}'${outNext}`,
+    );
+    videoPad = outNext;
+  } else {
+    filterParts.push(`[1:v]format=rgba,fps=${params.fps},scale=${pipW}:-1:flags=lanczos[char_pip]`);
+    const outNext = params.assPath ? '[v_chars]' : '[vout]';
+    filterParts.push(
+      `[0:v][char_pip]overlay=${pipXY}:eof_action=pass:enable='${pipExprs.join('+')}'${outNext}`,
+    );
+    videoPad = outNext;
+  }
+
+  if (params.assPath) {
+    filterParts.push(`${videoPad}${buildAssFilterExpr(params.assPath)}[vout]`);
+  }
+
+  await runFfmpeg([
+    '-y',
+    '-i',
+    params.baseVideoPath,
+    '-f',
+    'concat',
+    '-safe',
+    '0',
+    '-i',
+    concatRes.concatPath,
+    '-i',
+    params.audioPath,
+    '-filter_complex',
+    filterParts.join(';'),
+    '-map',
+    '[vout]',
+    '-map',
+    '2:a',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-crf',
+    '21',
+    '-pix_fmt',
+    'yuv420p',
+    '-c:a',
+    'aac',
+    '-b:a',
+    '128k',
+    '-movflags',
+    '+faststart',
+    '-t',
+    durStr,
+    params.outputPath,
+  ]);
+
+  return params.outputPath;
+}
+
 /**
  * Renders either vertical (9:16) Reel or horizontal (16:9) Long_Video from a mixed timeline
  * of AI/custom images and user B-roll video clips, applying Ken Burns motion, normalized scaling,
- * smooth `xfade` transitions, synced subtitles, and voice muxing.
+ * smooth `xfade` transitions, optional 3D presenter stage/PiP overlay, synced subtitles, and voice muxing.
  */
 export async function renderHybridTimelineVideo(params: {
   scenes: HybridSceneClipSpec[];
@@ -3110,6 +3305,7 @@ export async function renderHybridTimelineVideo(params: {
   scriptText?: string;
   subtitleStyle?: LongVideoSubtitleStyle;
   subtitleSegments?: ReelSubtitleSegment[];
+  character3d?: Character3dRenderSpec;
 }): Promise<string> {
   if (params.scenes.length === 0) {
     throw new Error('At least one visual scene is required to render video');
@@ -3238,6 +3434,10 @@ export async function renderHybridTimelineVideo(params: {
 
   await fs.mkdir(path.dirname(params.outputPath), { recursive: true });
   const durStr = audioDuration.toFixed(3);
+  const has3d = Boolean(params.character3d && params.character3d.sceneStates.length > 0);
+  const baseVideoTarget = has3d
+    ? path.join(params.tempDir, 'hybrid-3d-base.mp4')
+    : params.outputPath;
 
   try {
     if (useXfade && clipPaths.length >= 2) {
@@ -3245,7 +3445,9 @@ export async function renderHybridTimelineVideo(params: {
       for (const cp of clipPaths) {
         inputArgs.push('-i', cp);
       }
-      inputArgs.push('-i', params.audioPath);
+      if (!has3d) {
+        inputArgs.push('-i', params.audioPath);
+      }
       const audioIdx = clipPaths.length;
 
       const filterSteps: string[] = [];
@@ -3255,111 +3457,174 @@ export async function renderHybridTimelineVideo(params: {
         offsetCursor += schedule[i - 1].displayDur;
         const offset = Math.max(0.2, offsetCursor);
         const trans = XFADE_TRANSITIONS[(i - 1) % XFADE_TRANSITIONS.length];
-        const outLabel = i === clipPaths.length - 1 && !assPath ? '[vout]' : `[vx${i}]`;
+        const isLast = i === clipPaths.length - 1;
+        const outLabel = isLast && (!assPath || has3d) ? '[vout]' : `[vx${i}]`;
         filterSteps.push(
           `${prevLabel}[${i}:v]xfade=transition=${trans}:duration=${xfadeDur.toFixed(2)}:offset=${offset.toFixed(3)}${outLabel}`,
         );
         prevLabel = outLabel;
       }
 
-      if (assPath) {
+      if (assPath && !has3d) {
         filterSteps.push(`${prevLabel}${buildAssFilterExpr(assPath)}[vout]`);
       }
 
-      await runFfmpeg([
-        '-y',
-        ...inputArgs,
-        '-filter_complex',
-        filterSteps.join(';'),
-        '-map',
-        '[vout]',
-        '-map',
-        `${audioIdx}:a`,
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '21',
-        '-pix_fmt',
-        'yuv420p',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        '-t',
-        durStr,
-        '-shortest',
-        params.outputPath,
-      ]);
-      return params.outputPath;
+      if (has3d) {
+        await runFfmpeg([
+          '-y',
+          ...inputArgs,
+          '-filter_complex',
+          filterSteps.join(';'),
+          '-map',
+          '[vout]',
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '20',
+          '-pix_fmt',
+          'yuv420p',
+          '-an',
+          '-t',
+          durStr,
+          baseVideoTarget,
+        ]);
+      } else {
+        await runFfmpeg([
+          '-y',
+          ...inputArgs,
+          '-filter_complex',
+          filterSteps.join(';'),
+          '-map',
+          '[vout]',
+          '-map',
+          `${audioIdx}:a`,
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '21',
+          '-pix_fmt',
+          'yuv420p',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          '-t',
+          durStr,
+          '-shortest',
+          baseVideoTarget,
+        ]);
+      }
+    } else {
+      // Single clip or >12 clips: concat base timeline
+      const concatPath = path.join(params.tempDir, 'hybrid-concat.txt');
+      const lines = clipPaths.map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`);
+      await fs.writeFile(concatPath, lines.join('\n'), 'utf8');
+
+      if (has3d) {
+        await runFfmpeg([
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatPath,
+          '-c:v',
+          'copy',
+          '-an',
+          '-t',
+          durStr,
+          baseVideoTarget,
+        ]);
+      } else if (assPath) {
+        await runFfmpeg([
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatPath,
+          '-i',
+          params.audioPath,
+          '-vf',
+          buildAssFilterExpr(assPath),
+          '-c:v',
+          'libx264',
+          '-preset',
+          'veryfast',
+          '-crf',
+          '21',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          '-t',
+          durStr,
+          '-shortest',
+          baseVideoTarget,
+        ]);
+      } else {
+        await runFfmpeg([
+          '-y',
+          '-f',
+          'concat',
+          '-safe',
+          '0',
+          '-i',
+          concatPath,
+          '-i',
+          params.audioPath,
+          '-c:v',
+          'copy',
+          '-c:a',
+          'aac',
+          '-b:a',
+          '128k',
+          '-movflags',
+          '+faststart',
+          '-t',
+          durStr,
+          '-shortest',
+          baseVideoTarget,
+        ]);
+      }
     }
 
-    // Single clip or >12 clips: concat + optional subtitle burn + audio mux
-    const concatPath = path.join(params.tempDir, 'hybrid-concat.txt');
-    const lines = clipPaths.map((p) => `file '${p.replace(/\\/g, '/').replace(/'/g, "'\\''")}'`);
-    await fs.writeFile(concatPath, lines.join('\n'), 'utf8');
-
-    if (assPath) {
-      await runFfmpeg([
-        '-y',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        concatPath,
-        '-i',
-        params.audioPath,
-        '-vf',
-        buildAssFilterExpr(assPath),
-        '-c:v',
-        'libx264',
-        '-preset',
-        'veryfast',
-        '-crf',
-        '21',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        '-t',
-        durStr,
-        '-shortest',
-        params.outputPath,
-      ]);
-    } else {
-      await runFfmpeg([
-        '-y',
-        '-f',
-        'concat',
-        '-safe',
-        '0',
-        '-i',
-        concatPath,
-        '-i',
-        params.audioPath,
-        '-c:v',
-        'copy',
-        '-c:a',
-        'aac',
-        '-b:a',
-        '128k',
-        '-movflags',
-        '+faststart',
-        '-t',
-        durStr,
-        '-shortest',
-        params.outputPath,
-      ]);
+    if (has3d && params.character3d) {
+      await compositeCharacter3dAndAudioPass({
+        baseVideoPath: baseVideoTarget,
+        audioPath: params.audioPath,
+        outputPath: params.outputPath,
+        tempDir: params.tempDir,
+        aspectRatio: params.aspectRatio,
+        dims,
+        fps,
+        audioDuration,
+        assPath,
+        characterId: params.character3d.characterId,
+        windows: schedule.map((sc, idx) => ({
+          startSec: sc.startSec,
+          endSec: sc.endSec,
+          emotion: params.character3d!.sceneStates[idx]?.emotion || 'explaining',
+          framing: params.character3d!.sceneStates[idx]?.framing || 'stage',
+        })),
+      });
     }
 
     return params.outputPath;
   } finally {
+    if (has3d) {
+      await fs.rm(baseVideoTarget, { force: true }).catch(() => undefined);
+    }
     if (assPath) {
       await fs.rm(assPath, { force: true }).catch(() => undefined);
     }

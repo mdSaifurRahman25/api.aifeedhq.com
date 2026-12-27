@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { after, test } from 'node:test';
+import { promisify } from 'node:util';
+import {
+  buildCharacter3dConcatFile,
+  CHARACTER_3D_CATALOG,
+  extractSpeechVisemeTimeline,
+  inferCharacter3dEmotionAndGesture,
+  resolveCharacter3dSpriteDir,
+} from '../modules/content/character3d.service.js';
+import { renderHybridTimelineVideo, resolveFfmpegBinary } from '../modules/content/ffmpeg.service.js';
+import { publishPostToMeta } from '../modules/posts/metaPublisher.service.js';
+
+const execFileAsync = promisify(execFile);
+const tempDirs: string[] = [];
+
+after(async () => {
+  for (const dir of tempDirs) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('3D character catalog, 80 baked sprites, and keyword emotion inference', async () => {
+  const entry = CHARACTER_3D_CATALOG['mentor-3d'];
+  assert.equal(entry.id, 'mentor-3d');
+
+  const spriteDir = resolveCharacter3dSpriteDir('mentor-3d');
+  const files = await fs.readdir(spriteDir);
+  assert.ok(files.includes('manifest.json'), 'manifest.json must exist in 3D sprite pack');
+  assert.ok(files.includes('happy_p0_aa.png'), 'happy_p0_aa.png must exist');
+  assert.ok(files.includes('explaining_blink.png'), 'explaining_blink.png must exist');
+  assert.ok(files.length >= 80, `Expected >= 80 files in sprite pack, found ${files.length}`);
+
+  assert.deepEqual(
+    inferCharacter3dEmotionAndGesture('কেন মানুষ টাকা হারায়?', 1),
+    { emotion: 'thinking', gesture: 'think' },
+  );
+  assert.deepEqual(
+    inferCharacter3dEmotionAndGesture('এই ভুল কখনো করবেন না সতর্ক থাকুন!', 2),
+    { emotion: 'alert', gesture: 'point' },
+  );
+  assert.deepEqual(
+    inferCharacter3dEmotionAndGesture('হাসির একটি মজার গল্প শুনি', 3),
+    { emotion: 'chuckle', gesture: 'laugh' },
+  );
+});
+
+test('FFmpeg 8kHz viseme extraction & full 9:16 3D stage/PiP/cutaway Reel render', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-3d-test-'));
+  tempDirs.push(dir);
+
+  const ffmpeg = resolveFfmpegBinary();
+  const audioPath = path.join(dir, 'speech-sim.wav');
+  const img1 = path.join(dir, 'scene1.png');
+  const img2 = path.join(dir, 'scene2.png');
+  const img3 = path.join(dir, 'scene3.png');
+  const outMp4 = path.join(dir, 'reel-3d.mp4');
+
+  await Promise.all([
+    execFileAsync(ffmpeg, ['-y', '-f', 'lavfi', '-i', 'color=c=#312e81:s=360x640', '-frames:v', '1', img1]),
+    execFileAsync(ffmpeg, ['-y', '-f', 'lavfi', '-i', 'color=c=#064e3b:s=360x640', '-frames:v', '1', img2]),
+    execFileAsync(ffmpeg, ['-y', '-f', 'lavfi', '-i', 'color=c=#78350f:s=360x640', '-frames:v', '1', img3]),
+  ]);
+
+  // Synthesize a 4.5s speech-like modulated tone + silence gap
+  await execFileAsync(
+    ffmpeg,
+    [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'aevalsrc=0.45*sin(2*PI*220*t)*(0.5+0.5*sin(2*PI*4*t))*gt(mod(t\\,1.5)\\,0.2):d=4.5:s=16000',
+      audioPath,
+    ],
+    { timeout: 15_000 },
+  );
+
+  const visemes = await extractSpeechVisemeTimeline(audioPath, 1 / 15, ffmpeg);
+  assert.ok(visemes.length >= 60, `Expected ~68 visemes, got ${visemes.length}`);
+  assert.ok(visemes.includes('sil'), 'Expected silence visemes in gap');
+  assert.ok(
+    visemes.some((v) => v !== 'sil'),
+    'Expected active mouth visemes during vocal tone',
+  );
+
+  const concatRes = await buildCharacter3dConcatFile({
+    characterId: 'mentor-3d',
+    audioPath,
+    totalDurationSec: 4.5,
+    windows: [
+      { startSec: 0, endSec: 1.5, emotion: 'happy', framing: 'stage' },
+      { startSec: 1.5, endSec: 3.0, emotion: 'alert', framing: 'pip' },
+      { startSec: 3.0, endSec: 4.5, emotion: 'thinking', framing: 'cutaway' },
+    ],
+    tempDir: dir,
+    ffmpegBin: ffmpeg,
+  });
+  assert.ok(concatRes !== null, 'Concat demuxer plan must build cleanly');
+  const concatBody = await fs.readFile(concatRes.concatPath, 'utf8');
+  assert.ok(concatBody.includes('happy_p'), 'Must emit happy pose frames');
+  assert.ok(concatBody.includes('alert_p'), 'Must emit alert pose frames');
+
+  const rendered = await renderHybridTimelineVideo({
+    scenes: [
+      { kind: 'image', filePath: img1, durationSec: 1.5 },
+      { kind: 'image', filePath: img2, durationSec: 1.5 },
+      { kind: 'image', filePath: img3, durationSec: 1.5 },
+    ],
+    aspectRatio: '9:16',
+    audioPath,
+    outputPath: outMp4,
+    tempDir: dir,
+    scriptText: 'স্বাগতম! আজ শিখব কীভাবে সঠিকভাবে বাজেট করবেন।',
+    subtitleStyle: 'pill',
+    character3d: {
+      characterId: 'mentor-3d',
+      sceneStates: [
+        { emotion: 'happy', framing: 'stage' },
+        { emotion: 'alert', framing: 'pip' },
+        { emotion: 'thinking', framing: 'cutaway' },
+      ],
+    },
+  });
+
+  const stat = await fs.stat(rendered);
+  assert.ok(stat.size > 15_000, `Expected non-trivial rendered MP4 (>15KB), got ${stat.size} bytes`);
+});
+
+test('Facebook Reel & Long_Video publish cleanly when media is stored remotely (mediaUrl only, empty mediaPath)', async () => {
+  const originalFetch = globalThis.fetch;
+  let uploadedBinarySize = 0;
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url === 'https://cdn.example.com/reel-3d.mp4') {
+      return new Response(Buffer.from('fake-mp4-video-stream'), {
+        status: 200,
+        headers: { 'Content-Type': 'video/mp4' },
+      });
+    }
+    if (url.includes('graph.facebook.com') && url.includes('video_reels')) {
+      if (String(init?.body || '').includes('upload_phase=start')) {
+        return new Response(
+          JSON.stringify({ video_id: 'fb-reel-r2-1', upload_url: 'https://rupload.facebook.test/upload' }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    if (url === 'https://rupload.facebook.test/upload') {
+      const body = init?.body as Buffer | Uint8Array | undefined;
+      uploadedBinarySize = body ? body.byteLength : 0;
+      return new Response(JSON.stringify({ success: true }), { status: 200 });
+    }
+    return new Response(JSON.stringify({ id: 'fb-long-r2-1' }), { status: 200 });
+  }) as typeof fetch;
+
+  try {
+    const reelRes = await publishPostToMeta({
+      pageId: '123456',
+      accessToken: 'test-token',
+      postType: 'Reel',
+      topic: 'R2 URL Reel Test',
+      caption: 'R2 hosted Reel test caption',
+      mediaPath: '',
+      mediaUrl: 'https://cdn.example.com/reel-3d.mp4',
+      scheduledTime: new Date(Date.now() - 5000),
+    });
+    assert.equal(reelRes.fbPostId, 'fb-reel-r2-1');
+    assert.equal(reelRes.finalStatus, 'Published');
+    assert.equal(uploadedBinarySize, Buffer.byteLength('fake-mp4-video-stream'));
+
+    const longRes = await publishPostToMeta({
+      pageId: '123456',
+      accessToken: 'test-token',
+      postType: 'Long_Video',
+      topic: 'R2 URL Long Video Test',
+      caption: 'R2 hosted Long Video test caption',
+      mediaPath: '',
+      mediaUrl: 'https://cdn.example.com/reel-3d.mp4',
+      scheduledTime: new Date(Date.now() - 5000),
+    });
+    assert.equal(longRes.fbPostId, 'fb-long-r2-1');
+    assert.equal(longRes.finalStatus, 'Published');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

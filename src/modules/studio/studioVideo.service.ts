@@ -22,6 +22,13 @@ import {
 } from '../billing/credit.service.js';
 import { renderMotionGraphicsReelAsset } from '../content/content.service.js';
 import {
+  inferCharacter3dEmotionAndGesture,
+  type Character3dEmotion,
+  type Character3dFraming,
+  type Character3dGesture,
+  type Character3dId,
+} from '../content/character3d.service.js';
+import {
   cleanRecordedVoiceAudio,
   getAudioDurationSec,
   HybridSceneClipSpec,
@@ -58,7 +65,7 @@ import {
 } from '../workspaces/workspaces.service.js';
 import { transcribeAudioWithGemini } from './geminiStt.service.js';
 
-export type VideoVisualMode = '2d_animation' | 'ai_images' | 'hybrid';
+export type VideoVisualMode = '2d_animation' | 'ai_images' | 'hybrid' | '3d_presenter';
 export type VideoVoiceSource = 'ai' | 'recorded';
 
 export interface StudioVideoSceneInput {
@@ -69,6 +76,9 @@ export interface StudioVideoSceneInput {
   mediaKind?: '2d' | 'ai_image' | 'custom_image' | 'custom_clip';
   presetCharacterId?: string;
   sceneVisualId?: string;
+  emotion?: Character3dEmotion;
+  gesture?: Character3dGesture;
+  framing?: Character3dFraming;
   customImageUrl?: string;
   customImagePath?: string;
   customClipUrl?: string;
@@ -77,6 +87,7 @@ export interface StudioVideoSceneInput {
 
 export interface QueuedStudioVideoPayload {
   visualMode: VideoVisualMode;
+  character3dId?: Character3dId;
   voiceSource: VideoVoiceSource;
   customAudioPath?: string;
   customAudioUrl?: string;
@@ -255,18 +266,33 @@ export async function planStudioVideoScript(params: {
     return {
       caption: motion.caption,
       voiceoverScript: motion.voiceoverScript,
-      scenes: motion.motionScenes.map((sc) => ({
-        headline: sc.headline,
-        visualPrompt: sc.subtext || sc.headline,
-        narration: sc.narration,
-        durationSec: sc.durationSec || 5,
-        mediaKind:
-          params.visualMode === '2d_animation'
-            ? ('2d' as const)
-            : ('ai_image' as const),
-        presetCharacterId: 'guide-explaining',
-        sceneVisualId: sc.sceneVisualId,
-      })),
+      scenes: motion.motionScenes.map((sc, idx) => {
+        const inferred = inferCharacter3dEmotionAndGesture(
+          `${sc.narration || ''} ${sc.headline || ''}`,
+          idx,
+        );
+        const defaultFraming: Character3dFraming =
+          idx === 0 || idx === motion.motionScenes.length - 1
+            ? 'stage'
+            : idx % 3 === 2
+              ? 'cutaway'
+              : 'pip';
+        return {
+          headline: sc.headline,
+          visualPrompt: sc.subtext || sc.headline,
+          narration: sc.narration,
+          durationSec: sc.durationSec || 5,
+          mediaKind:
+            params.visualMode === '2d_animation' || params.visualMode === '3d_presenter'
+              ? ('2d' as const)
+              : ('ai_image' as const),
+          presetCharacterId: 'guide-explaining',
+          sceneVisualId: sc.sceneVisualId,
+          emotion: inferred.emotion,
+          gesture: inferred.gesture,
+          framing: defaultFraming,
+        };
+      }),
     };
   }
 
@@ -301,17 +327,26 @@ export async function planStudioVideoScript(params: {
   const usedIds = new Set<string>();
   const scenes = (plan.scenes || []).map((sc, idx) => {
     const matched = matchFinanceSceneForText(sc.narration || sc.visualPrompt || cleanTopic, idx, usedIds);
+    const inferred = inferCharacter3dEmotionAndGesture(
+      sc.narration || sc.visualPrompt || cleanTopic,
+      idx,
+    );
+    const defaultFraming: Character3dFraming =
+      idx === 0 ? 'stage' : idx % 3 === 2 ? 'cutaway' : 'pip';
     return {
       headline: `Scene ${idx + 1}`,
       visualPrompt: sc.visualPrompt,
       narration: sc.narration,
       durationSec: sc.durationSec || 18,
       mediaKind:
-        params.visualMode === '2d_animation'
+        params.visualMode === '2d_animation' || params.visualMode === '3d_presenter'
           ? ('2d' as const)
           : ('ai_image' as const),
       presetCharacterId: 'guide-explaining',
       sceneVisualId: matched.sceneVisualId,
+      emotion: inferred.emotion,
+      gesture: inferred.gesture,
+      framing: defaultFraming,
     };
   });
 
@@ -450,6 +485,7 @@ export async function queueStudioVideoJob(params: {
   customAudioUrl?: string;
   voiceoverScript?: string;
   visualMode: VideoVisualMode;
+  character3dId?: Character3dId;
   scenes: StudioVideoSceneInput[];
   resolution?: LongVideoResolution;
   subtitleStyle?: LongVideoSubtitleStyle;
@@ -565,6 +601,9 @@ export async function queueStudioVideoJob(params: {
 
   const studioPayload: QueuedStudioVideoPayload = {
     visualMode: params.visualMode,
+    ...(params.visualMode === '3d_presenter'
+      ? { character3dId: params.character3dId || 'mentor-3d' }
+      : {}),
     voiceSource: params.voiceSource,
     customAudioPath: safeCustomAudioPath,
     customAudioUrl: safeCustomAudioUrl,
@@ -747,7 +786,9 @@ export async function executeQueuedVideoStudioJob(params: {
       const dur = Math.max(2, Number(sc.durationSec) || voiceDuration / Math.max(1, payload.scenes.length));
       const kind =
         sc.mediaKind ||
-        (payload.visualMode === '2d_animation' ? '2d' : 'ai_image');
+        (payload.visualMode === '2d_animation' || payload.visualMode === '3d_presenter'
+          ? '2d'
+          : 'ai_image');
 
       if (kind === 'custom_clip' && (sc.customClipPath || sc.customClipUrl)) {
         const resolved = await resolveLocalFileForHybridAsset({
@@ -813,6 +854,31 @@ export async function executeQueuedVideoStudioJob(params: {
     const subDir = isLong ? 'videos' : 'reels';
     const outPath = path.resolve(process.cwd(), 'uploads', subDir, filename);
 
+    const is3dPresenter = payload.visualMode === '3d_presenter';
+    const character3dSpec = is3dPresenter
+      ? {
+          characterId: payload.character3dId || ('mentor-3d' as Character3dId),
+          sceneStates: payload.scenes.map((sc, idx) => {
+            const inferred = inferCharacter3dEmotionAndGesture(
+              `${sc.narration || ''} ${sc.headline || ''} ${sc.visualPrompt || ''}`,
+              idx,
+              sc.emotion,
+              sc.gesture,
+            );
+            const framing: Character3dFraming =
+              sc.framing === 'stage' || sc.framing === 'pip' || sc.framing === 'cutaway'
+                ? sc.framing
+                : idx === 0
+                  ? 'stage'
+                  : 'pip';
+            return {
+              emotion: inferred.emotion,
+              framing,
+            };
+          }),
+        }
+      : undefined;
+
     await renderHybridTimelineVideo({
       scenes: clipSpecs,
       aspectRatio,
@@ -822,6 +888,7 @@ export async function executeQueuedVideoStudioJob(params: {
       tempDir,
       scriptText: payload.voiceoverScript || '',
       subtitleStyle: payload.subtitleStyle || 'pill',
+      character3d: character3dSpec,
     });
 
     const stored = await uploadMediaToObjectStorage({

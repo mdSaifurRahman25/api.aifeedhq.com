@@ -105,10 +105,11 @@ export function buildLocalPublicUploadUrl(filePath: string): string {
   return `${getPublicBaseUrl()}/uploads/${relative}`;
 }
 
-const CLEANABLE_UPLOAD_SUBDIRS = new Set(['images', 'videos', 'stories', 'audios', 'vault']);
+const CLEANABLE_UPLOAD_SUBDIRS = new Set(['images', 'videos', 'reels', 'stories', 'audios', 'vault']);
 const MANAGED_UPLOAD_SUBDIRS = new Set([
   'images',
   'videos',
+  'reels',
   'stories',
   'audios',
   'vault',

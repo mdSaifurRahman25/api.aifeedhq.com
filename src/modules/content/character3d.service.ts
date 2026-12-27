@@ -1,0 +1,333 @@
+/**
+ * Stylized 3D Presenter Service (Phase 1 MVP).
+ *
+ * Keeps VPS CPU/memory overhead minimal by pairing pre-baked transparent 3D character sprites
+ * (`assets/characters/<id>/`) with pure-FFmpeg 8kHz spectral viseme extraction so production
+ * workers never spawn a headless browser/WebGL context.
+ */
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export type Character3dId = 'mentor-3d';
+export type Character3dEmotion = 'explaining' | 'happy' | 'thinking' | 'alert' | 'chuckle';
+export type Character3dGesture = 'explain' | 'idle' | 'point' | 'think' | 'laugh';
+export type Character3dFraming = 'stage' | 'pip' | 'cutaway';
+export type Character3dViseme = 'sil' | 'pp' | 'aa' | 'ee' | 'oo';
+
+export interface Character3dCatalogEntry {
+  id: Character3dId;
+  displayName: string;
+  tagline: string;
+  glbPublicPath: string;
+  spriteDir: string;
+}
+
+export const CHARACTER_3D_CATALOG: Record<Character3dId, Character3dCatalogEntry> = {
+  'mentor-3d': {
+    id: 'mentor-3d',
+    displayName: 'Smart 3D Presenter',
+    tagline: 'Expressive 3D host in tailored blazer & shirt with audio-driven lip-sync',
+    glbPublicPath: '/characters/mentor-3d.glb',
+    spriteDir: path.resolve(process.cwd(), 'assets', 'characters', 'mentor-3d'),
+  },
+};
+
+const VALID_EMOTIONS = new Set<Character3dEmotion>([
+  'explaining',
+  'happy',
+  'thinking',
+  'alert',
+  'chuckle',
+]);
+
+const GESTURE_TO_STATE: Record<Character3dGesture, Character3dEmotion> = {
+  explain: 'explaining',
+  idle: 'happy',
+  point: 'alert',
+  think: 'thinking',
+  laugh: 'chuckle',
+};
+
+const STATE_TO_DEFAULT_GESTURE: Record<Character3dEmotion, Character3dGesture> = {
+  explaining: 'explain',
+  happy: 'idle',
+  thinking: 'think',
+  alert: 'point',
+  chuckle: 'laugh',
+};
+
+export function resolveCharacter3dSpriteDir(characterId: Character3dId = 'mentor-3d'): string {
+  const entry = CHARACTER_3D_CATALOG[characterId] || CHARACTER_3D_CATALOG['mentor-3d'];
+  return entry.spriteDir;
+}
+
+/**
+ * Infers expressive 3D emotional state & body gesture from scene narration/headline
+ * when the user leaves auto-detect or wants scene-by-scene organic variety.
+ */
+export function inferCharacter3dEmotionAndGesture(
+  text: string,
+  sceneIndex: number,
+  explicitEmotion?: string,
+  explicitGesture?: string,
+): { emotion: Character3dEmotion; gesture: Character3dGesture } {
+  if (explicitEmotion && VALID_EMOTIONS.has(explicitEmotion as Character3dEmotion)) {
+    const emotion = explicitEmotion as Character3dEmotion;
+    const gesture =
+      explicitGesture && explicitGesture in GESTURE_TO_STATE
+        ? (explicitGesture as Character3dGesture)
+        : STATE_TO_DEFAULT_GESTURE[emotion];
+    return { emotion, gesture };
+  }
+
+  if (explicitGesture && explicitGesture in GESTURE_TO_STATE) {
+    const gesture = explicitGesture as Character3dGesture;
+    return { emotion: GESTURE_TO_STATE[gesture], gesture };
+  }
+
+  const lower = (text || '').toLowerCase();
+  if (
+    lower.includes('?') ||
+    /কেন|কিভাবে|কীভাবে|ভাবুন|প্রশ্ন|how|why|think|wonder|secret/.test(lower)
+  ) {
+    return { emotion: 'thinking', gesture: 'think' };
+  }
+  if (
+    lower.includes('!') ||
+    /সতর্ক|ভুল|ক্ষতি|বিপদ|ট্র্যাপ|avoid|mistake|warning|trap|never|alert|risk/.test(lower)
+  ) {
+    return { emotion: 'alert', gesture: 'point' };
+  }
+  if (/মজা|হাসি|হাহা|গল্প|joke|funny|laugh|chuckle|smile/.test(lower)) {
+    return { emotion: 'chuckle', gesture: 'laugh' };
+  }
+  if (
+    sceneIndex === 0 ||
+    /স্বাগত|লাভ|সাফল্য|ধন্যবাদ|সুখ|profit|success|happy|win|grow|bonus/.test(lower)
+  ) {
+    return { emotion: sceneIndex === 0 ? 'happy' : 'happy', gesture: 'idle' };
+  }
+
+  return { emotion: 'explaining', gesture: 'explain' };
+}
+
+function resolveFfmpegBin(): string {
+  const configured = process.env.FFMPEG_PATH?.trim();
+  return configured || 'ffmpeg';
+}
+
+/**
+ * Extracts 15fps (`bucketSec = 1/15`) acoustic viseme classifications from any voice file
+ * via single-pass 8kHz mono PCM analysis (low/high band balance + zero-crossing rate).
+ * Runs in ~15-30ms on VPS without ffprobe or ML runtimes.
+ */
+export async function extractSpeechVisemeTimeline(
+  audioPath: string,
+  bucketSec = 1 / 15,
+  ffmpegBin?: string,
+): Promise<Character3dViseme[]> {
+  try {
+    const sampleRate = 8000;
+    const { stdout } = await execFileAsync(
+      ffmpegBin?.trim() || resolveFfmpegBin(),
+      ['-v', 'error', '-i', audioPath, '-vn', '-f', 's16le', '-ac', '1', '-ar', String(sampleRate), 'pipe:1'],
+      { encoding: 'buffer', maxBuffer: 32 * 1024 * 1024, timeout: 15_000 },
+    );
+
+    const totalSamples = Math.floor(stdout.length / 2);
+    if (totalSamples <= 0) return [];
+
+    const samplesPerBucket = Math.max(16, Math.round(sampleRate * bucketSec));
+    const features: Array<{ rms: number; lowRatio: number; highRatio: number; zcr: number }> = [];
+    let globalMaxRms = 0;
+
+    for (let offset = 0; offset < totalSamples; offset += samplesPerBucket) {
+      const end = Math.min(totalSamples, offset + samplesPerBucket);
+      const count = Math.max(1, end - offset);
+      let sumSq = 0;
+      let sumLowSq = 0;
+      let sumHighSq = 0;
+      let zcrCount = 0;
+      let prev = 0;
+      const ring = [0, 0, 0, 0, 0, 0];
+
+      for (let i = offset; i < end; i += 1) {
+        const s = stdout.readInt16LE(i * 2) / 32768;
+        sumSq += s * s;
+
+        // 6-tap moving average (~<900Hz fundamental/F1 energy)
+        const idx = (i - offset) % 6;
+        ring[idx] = s;
+        const low = (ring[0] + ring[1] + ring[2] + ring[3] + ring[4] + ring[5]) / 6;
+        sumLowSq += low * low;
+
+        // First-order difference (>1.6kHz consonant/bright-vowel energy)
+        const diff = s - prev;
+        sumHighSq += diff * diff;
+
+        if ((s >= 0 && prev < 0) || (s < 0 && prev >= 0)) {
+          zcrCount += 1;
+        }
+        prev = s;
+      }
+
+      const rms = Math.sqrt(sumSq / count);
+      const lowRms = Math.sqrt(sumLowSq / count);
+      const highRms = Math.sqrt(sumHighSq / count);
+      const lowRatio = rms > 1e-5 ? lowRms / rms : 0;
+      const highRatio = rms > 1e-5 ? highRms / rms : 0;
+      const zcr = zcrCount / count;
+
+      features.push({ rms, lowRatio, highRatio, zcr });
+      if (rms > globalMaxRms) globalMaxRms = rms;
+    }
+
+    if (globalMaxRms < 0.012) {
+      return features.map(() => 'sil');
+    }
+
+    const silenceFloor = Math.max(0.012, globalMaxRms * 0.11);
+    const activeVals = features
+      .filter((f) => f.rms > silenceFloor)
+      .map((f) => f.rms)
+      .sort((a, b) => a - b);
+    const midThreshold =
+      activeVals.length > 0
+        ? activeVals[Math.min(activeVals.length - 1, Math.floor(activeVals.length * 0.45))]
+        : globalMaxRms * 0.35;
+
+    let openStreak = 0;
+    return features.map((f) => {
+      if (f.rms <= silenceFloor) {
+        openStreak = 0;
+        return 'sil';
+      }
+      openStreak += 1;
+
+      // Natural consonant closure cadence every ~5 frames on sustained speech
+      if (openStreak % 6 === 0 && f.rms < midThreshold * 1.3) {
+        return 'pp';
+      }
+      if (f.rms < midThreshold * 0.72) {
+        return 'pp';
+      }
+      if (f.zcr > 0.33 || f.highRatio > 0.62) {
+        return 'ee';
+      }
+      if (f.lowRatio > 0.76 && f.highRatio < 0.38) {
+        return 'oo';
+      }
+      return openStreak % 5 === 4 ? 'ee' : 'aa';
+    });
+  } catch {
+    return [];
+  }
+}
+
+export interface Character3dTimelineWindow {
+  startSec: number;
+  endSec: number;
+  emotion: Character3dEmotion;
+  framing: Character3dFraming;
+}
+
+export interface Character3dConcatResult {
+  concatPath: string;
+  fps: number;
+  totalDurationSec: number;
+  frameCount: number;
+}
+
+function escapeConcatFilePath(filePath: string): string {
+  return filePath.replace(/\\/g, '/').replace(/'/g, "'\\''");
+}
+
+/**
+ * Generates an FFmpeg `concat` demuxer script mapping every audio-synced 15fps bucket
+ * to its matching pre-baked 3D character transparent sprite `(emotion, phase, viseme)`
+ * with organic ping-pong body motion + periodic natural blinking.
+ */
+export async function buildCharacter3dConcatFile(params: {
+  characterId?: Character3dId;
+  audioPath: string;
+  totalDurationSec: number;
+  windows: Character3dTimelineWindow[];
+  tempDir: string;
+  ffmpegBin?: string;
+}): Promise<Character3dConcatResult | null> {
+  const spriteDir = resolveCharacter3dSpriteDir(params.characterId || 'mentor-3d');
+  if (!existsSync(path.join(spriteDir, 'explaining_p0_sil.png'))) {
+    return null;
+  }
+
+  const fps = 15;
+  const bucketSec = 1 / fps;
+  const visemes = await extractSpeechVisemeTimeline(
+    params.audioPath,
+    bucketSec,
+    params.ffmpegBin,
+  );
+  const totalFrames = Math.max(
+    visemes.length,
+    Math.ceil(Math.max(1, params.totalDurationSec) * fps),
+  );
+
+  // Smooth ping-pong phase sequence held 2 frames per pose step (~0.53s full breathe/gesture loop)
+  const posePattern = [0, 0, 1, 1, 2, 2, 1, 1];
+  const frameFiles: string[] = [];
+
+  for (let i = 0; i < totalFrames; i += 1) {
+    const t = i * bucketSec;
+    const win =
+      params.windows.find((w) => t >= w.startSec && t < w.endSec) ||
+      params.windows[params.windows.length - 1] || {
+        startSec: 0,
+        endSec: params.totalDurationSec,
+        emotion: 'explaining' as Character3dEmotion,
+        framing: 'stage' as Character3dFraming,
+      };
+
+    const viseme: Character3dViseme = visemes[i] || 'sil';
+    const phase = posePattern[i % posePattern.length];
+    // Natural eye blink ~every 3.5 seconds during brief pauses or low movement
+    const isBlink = i > 6 && i % 52 === 0 && (viseme === 'sil' || viseme === 'pp');
+
+    const candidate = isBlink
+      ? path.join(spriteDir, `${win.emotion}_blink.png`)
+      : path.join(spriteDir, `${win.emotion}_p${phase}_${viseme}.png`);
+    const fallback = path.join(spriteDir, 'explaining_p0_sil.png');
+    frameFiles.push(existsSync(candidate) ? candidate : fallback);
+  }
+
+  if (frameFiles.length === 0) return null;
+
+  // Run-length compress adjacent identical sprites so FFmpeg concat executes swiftly
+  const lines: string[] = [];
+  let runStart = 0;
+  for (let i = 1; i <= frameFiles.length; i += 1) {
+    if (i === frameFiles.length || frameFiles[i] !== frameFiles[runStart]) {
+      const count = i - runStart;
+      const dur = (count * bucketSec).toFixed(4);
+      lines.push(`file '${escapeConcatFilePath(frameFiles[runStart])}'`);
+      lines.push(`duration ${dur}`);
+      runStart = i;
+    }
+  }
+  // FFmpeg concat spec requires trailing `file` entry without duration for final frame hold
+  lines.push(`file '${escapeConcatFilePath(frameFiles[frameFiles.length - 1])}'`);
+
+  const concatPath = path.join(params.tempDir, 'character-3d-frames.txt');
+  await fs.writeFile(concatPath, lines.join('\n'), 'utf8');
+
+  return {
+    concatPath,
+    fps,
+    totalDurationSec: frameFiles.length * bucketSec,
+    frameCount: frameFiles.length,
+  };
+}

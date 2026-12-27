@@ -106,11 +106,13 @@ export class FacebookChannelAdapter implements SocialChannelAdapter {
     channel: ChannelTarget,
     accessToken: string,
     mediaPath: string,
+    mediaUrl?: string,
   ): Promise<ChannelPublishResult> {
     const res = await metaPublishStoryLive({
       pageId: channel.externalAccountId,
       accessToken,
       mediaPath,
+      mediaUrl,
     });
     return {
       remotePostId: res.fbPostId,

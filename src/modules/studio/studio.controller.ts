@@ -20,6 +20,7 @@ import {
   VideoVisualMode,
   VideoVoiceSource,
 } from './studioVideo.service.js';
+import type { Character3dId } from '../content/character3d.service.js';
 import { LongVideoResolution, LongVideoSubtitleStyle, ReelMotionBackdropTheme } from '../content/ffmpeg.service.js';
 
 export async function studioEstimateHandler(req: Request, res: Response): Promise<void> {
@@ -331,6 +332,7 @@ export async function studioVideoQueueHandler(req: Request, res: Response): Prom
       customAudioUrl?: string;
       voiceoverScript?: string;
       visualMode?: VideoVisualMode;
+      character3dId?: Character3dId;
       scenes?: StudioVideoSceneInput[];
       resolution?: LongVideoResolution;
       subtitleStyle?: LongVideoSubtitleStyle;
@@ -369,6 +371,7 @@ export async function studioVideoQueueHandler(req: Request, res: Response): Prom
       customAudioUrl: body.customAudioUrl,
       voiceoverScript: body.voiceoverScript,
       visualMode: body.visualMode || '2d_animation',
+      character3dId: body.character3dId,
       scenes: Array.isArray(body.scenes) ? body.scenes : [],
       resolution: body.resolution,
       subtitleStyle: body.subtitleStyle,

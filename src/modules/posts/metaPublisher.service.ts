@@ -230,11 +230,13 @@ async function publishReelPost(params: {
   accessToken: string;
   caption: string;
   mediaPath: string;
+  mediaUrl?: string;
   scheduledTime: Date;
 }): Promise<MetaPublishResult> {
   const timing = resolveScheduleTiming(params.scheduledTime);
   const videoBuffer = await loadSafeMediaBuffer({
     mediaPath: params.mediaPath,
+    mediaUrl: params.mediaUrl,
     label: 'Facebook Reel',
     timeoutMs: 120_000,
   });
@@ -299,11 +301,13 @@ async function publishLongVideoPost(params: {
   caption: string;
   topic: string;
   mediaPath: string;
+  mediaUrl?: string;
   scheduledTime: Date;
 }): Promise<MetaPublishResult> {
   const timing = resolveScheduleTiming(params.scheduledTime);
   const videoBuffer = await loadSafeMediaBuffer({
     mediaPath: params.mediaPath,
+    mediaUrl: params.mediaUrl,
     label: 'Facebook Long Video',
     timeoutMs: 180_000,
   });
@@ -316,7 +320,7 @@ async function publishLongVideoPost(params: {
   if (timing.isScheduled && timing.unixTime) {
     form.append('scheduled_publish_time', String(timing.unixTime));
   }
-  form.append('source', new Blob([videoBuffer]), path.basename(params.mediaPath));
+  form.append('source', new Blob([videoBuffer]), path.basename(params.mediaPath || 'video.mp4'));
 
   const res = await fetch(`${graphVideoBaseUrl()}/${params.pageId}/videos`, {
     method: 'POST',
@@ -337,18 +341,21 @@ export async function publishStoryLive(params: {
   pageId: string;
   accessToken: string;
   mediaPath: string;
+  mediaUrl?: string;
 }): Promise<MetaPublishResult> {
-  const isVideo = params.mediaPath.toLowerCase().endsWith('.mp4');
+  const cleanTarget = (params.mediaPath || params.mediaUrl || '').split('?')[0].toLowerCase();
+  const isVideo = cleanTarget.endsWith('.mp4');
 
   if (!isVideo) {
     const form = new FormData();
     const imgBuffer = await loadSafeMediaBuffer({
       mediaPath: params.mediaPath,
+      mediaUrl: params.mediaUrl,
       label: 'Facebook Photo Story',
     });
     form.append('published', 'false');
     form.append('access_token', params.accessToken);
-    form.append('source', new Blob([imgBuffer]), path.basename(params.mediaPath));
+    form.append('source', new Blob([imgBuffer]), path.basename(params.mediaPath || 'story.jpg'));
 
     const photoRes = await fetch(`${graphBaseUrl()}/${params.pageId}/photos`, {
       method: 'POST',
@@ -380,6 +387,7 @@ export async function publishStoryLive(params: {
 
   const videoBuffer = await loadSafeMediaBuffer({
     mediaPath: params.mediaPath,
+    mediaUrl: params.mediaUrl,
     label: 'Facebook Video Story',
     timeoutMs: 120_000,
   });
