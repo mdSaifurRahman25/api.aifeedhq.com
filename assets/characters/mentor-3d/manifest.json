@@ -13,7 +13,10 @@
   "phases": [
     0,
     1,
-    2
+    2,
+    3,
+    4,
+    5
   ],
   "visemes": [
     "sil",
@@ -24,5 +27,5 @@
   ],
   "pattern": "{state}_p{phase}_{viseme}.png",
   "blinkPattern": "{state}_blink.png",
-  "totalSprites": 80
+  "totalSprites": 155
 }

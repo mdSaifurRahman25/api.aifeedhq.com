@@ -765,6 +765,49 @@ export function buildFinanceScenePromptCatalog(): string {
   ).join('\n');
 }
 
+export function matchFinanceSceneStrict(
+  text: string,
+  sceneIndex = 0,
+  alreadyUsed?: Set<string>,
+): { matched: boolean; score: number; sceneVisualId: string; visualEffect: ReelSceneVisualEffect } {
+  const lower = (text || '').toLowerCase();
+  let best: FinanceSceneCatalogItem | undefined;
+  let bestScore = 0;
+
+  for (const item of BUILT_IN_FINANCE_SCENES) {
+    let score = 0;
+    for (const kw of item.keywords) {
+      if (lower.includes(kw.toLowerCase())) {
+        score += kw.length >= 4 ? 3 : 2;
+      }
+    }
+    if (score > 0 && alreadyUsed?.has(item.id)) {
+      score -= 1.5;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = item;
+    }
+  }
+
+  if (best && bestScore >= 4) {
+    alreadyUsed?.add(best.id);
+    return {
+      matched: true,
+      score: bestScore,
+      sceneVisualId: best.id,
+      visualEffect: best.defaultEffect,
+    };
+  }
+
+  const fallback = matchFinanceSceneForText(text, sceneIndex, alreadyUsed);
+  return {
+    matched: false,
+    score: bestScore,
+    ...fallback,
+  };
+}
+
 /**
  * Matches a voiceover sentence to the most fitting built-in Finance Scene Visual & Effect,
  * rotating unused entries when multiple scenes compete so adjacent scenes stay visually varied.

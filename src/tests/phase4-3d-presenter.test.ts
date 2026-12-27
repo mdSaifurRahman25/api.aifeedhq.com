@@ -10,13 +10,19 @@ import {
   CHARACTER_3D_CATALOG,
   chooseMixedReelVisualStyle,
   direct3dSceneBeat,
+  extractSpeechPerformanceTimeline,
   extractSpeechVisemeTimeline,
   inferCharacter3dEmotionAndGesture,
   inferSceneChoreography,
   listCharacter3dCatalog,
   resolveCharacter3dSpriteDir,
 } from '../modules/content/character3d.service.js';
-import { renderHybridTimelineVideo, resolveFfmpegBinary } from '../modules/content/ffmpeg.service.js';
+import { matchFinanceSceneStrict } from '../modules/content/financeLibrary.js';
+import {
+  generateNeutralStudioBackdropPng,
+  renderHybridTimelineVideo,
+  resolveFfmpegBinary,
+} from '../modules/content/ffmpeg.service.js';
 import { publishPostToMeta } from '../modules/posts/metaPublisher.service.js';
 
 const execFileAsync = promisify(execFile);
@@ -39,8 +45,14 @@ test('3D character catalog, 240 baked sprites across 3 cast rigs, and multi-scen
     assert.ok(files.includes('manifest.json'), `${id} manifest.json must exist`);
     assert.ok(files.includes('happy_p0_aa.png'), `${id} happy_p0_aa.png must exist`);
     assert.ok(files.includes('explaining_blink.png'), `${id} explaining_blink.png must exist`);
-    assert.ok(files.length >= 80, `Expected >= 80 files in ${id}, found ${files.length}`);
+    assert.ok(files.length >= 155, `Expected >= 155 6-phase sprites in ${id}, found ${files.length}`);
   }
+
+  // Strict topic relevance guard: non-finance topics must NOT trigger random FDR bank vault fallback
+  const ecomMatch = matchFinanceSceneStrict('হোমমেড কেক ও পাস্তা রেসিপি বানানোর নিয়ম', 2);
+  assert.equal(ecomMatch.matched, false);
+  const finMatch = matchFinanceSceneStrict('প্রতি মাসে এফডিআর এবং টাকা জমানো শিখুন', 0);
+  assert.equal(finMatch.matched, true);
 
   assert.deepEqual(inferSceneChoreography(0, 4), {
     characterId: 'mentor-3d',
@@ -69,6 +81,9 @@ test('3D character catalog, 240 baked sprites across 3 cast rigs, and multi-scen
 
   const demoBeat = direct3dSceneBeat('উদাহরণ হিসেবে নিচের স্ক্রিনটি দেখুন', 2, 5);
   assert.equal(demoBeat.framing, 'cutaway');
+
+  const punchBeat = direct3dSceneBeat('কেন মানুষ এখানে সবচেয়ে বড় ভুল করে?', 2, 5);
+  assert.equal(punchBeat.framing, 'closeup');
 
   // Natural 2D + 3D Mix alternation & topic matching
   assert.equal(
@@ -129,10 +144,16 @@ test('FFmpeg 8kHz viseme extraction & full 9:16 3D stage/PiP/cutaway Reel render
     { timeout: 15_000 },
   );
 
+  const perfFrames = await extractSpeechPerformanceTimeline(audioPath, 1 / 15, ffmpeg, [
+    { startSec: 0, endSec: 2.2, text: 'সবাই ভালো থাকুন ও শিখুন' },
+    { startSec: 2.2, endSec: 4.5, text: 'স্মার্ট বাজেট ও সেভিংস গাইড' },
+  ]);
   const visemes = await extractSpeechVisemeTimeline(audioPath, 1 / 15, ffmpeg, [
     { startSec: 0, endSec: 2.2, text: 'সবাই ভালো থাকুন ও শিখুন' },
     { startSec: 2.2, endSec: 4.5, text: 'স্মার্ট বাজেট ও সেভিংস গাইড' },
   ]);
+  assert.ok(perfFrames.some((f) => f.energyLevel === 0), 'Expected pause energyLevel=0');
+  assert.ok(perfFrames.some((f) => f.energyLevel === 2), 'Expected peak energyLevel=2');
   assert.ok(visemes.length >= 60, `Expected ~68 visemes, got ${visemes.length}`);
   assert.ok(visemes.includes('sil'), 'Expected silence visemes in gap');
   assert.ok(
@@ -158,10 +179,13 @@ test('FFmpeg 8kHz viseme extraction & full 9:16 3D stage/PiP/cutaway Reel render
   assert.ok(concatBody.includes('creator-3d'), 'Must switch to creator-3d sprite paths');
   assert.ok(concatBody.includes('advisor-3d'), 'Must switch to advisor-3d sprite paths');
 
+  const neutralBackdrop = path.join(dir, 'neutral-studio.png');
+  await generateNeutralStudioBackdropPng(neutralBackdrop, 0);
+
   const rendered = await renderHybridTimelineVideo({
     scenes: [
-      { kind: 'image', filePath: img1, durationSec: 1.5 },
-      { kind: 'image', filePath: img2, durationSec: 1.5 },
+      { kind: 'image', filePath: neutralBackdrop, durationSec: 1.5 },
+      { kind: 'image', filePath: img2, durationSec: 1.5, containCard: true },
       { kind: 'image', filePath: img3, durationSec: 1.5 },
     ],
     aspectRatio: '9:16',
@@ -174,8 +198,8 @@ test('FFmpeg 8kHz viseme extraction & full 9:16 3D stage/PiP/cutaway Reel render
       characterId: 'mentor-3d',
       sceneStates: [
         { characterId: 'mentor-3d', emotion: 'happy', framing: 'stage', side: 'center', headline: 'ধাপ ১: শুরু' },
-        { characterId: 'creator-3d', emotion: 'alert', framing: 'pip', side: 'left', headline: 'ধাপ ২: ডেমো' },
-        { characterId: 'advisor-3d', emotion: 'thinking', framing: 'pip', side: 'right', headline: 'ধাপ ৩: টিপস' },
+        { characterId: 'creator-3d', emotion: 'alert', framing: 'pip', side: 'left', headline: 'ধাপ ২: ডেমো', subtext: 'বাজেট সেটিংস দেখুন' },
+        { characterId: 'advisor-3d', emotion: 'thinking', framing: 'closeup', side: 'center', headline: 'ধাপ ৩: মূল সূত্র' },
       ],
     },
   });

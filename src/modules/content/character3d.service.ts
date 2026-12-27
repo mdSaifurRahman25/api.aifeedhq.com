@@ -16,7 +16,7 @@ const execFileAsync = promisify(execFile);
 export type Character3dId = 'mentor-3d' | 'creator-3d' | 'advisor-3d';
 export type Character3dEmotion = 'explaining' | 'happy' | 'thinking' | 'alert' | 'chuckle';
 export type Character3dGesture = 'explain' | 'idle' | 'point' | 'think' | 'laugh';
-export type Character3dFraming = 'stage' | 'pip' | 'cutaway';
+export type Character3dFraming = 'stage' | 'closeup' | 'pip' | 'cutaway';
 export type Character3dSide = 'center' | 'left' | 'right';
 export type Character3dViseme = 'sil' | 'pp' | 'aa' | 'ee' | 'oo';
 
@@ -160,6 +160,21 @@ export function direct3dSceneBeat(
     };
   }
   if (
+    lower.includes('?') ||
+    lower.includes('!') ||
+    /গুরুত্বপূর্ণ|সতর্ক|রহস্য|আসল|secret|important|truth|must|wait/.test(lower)
+  ) {
+    const pickedChar: Character3dId =
+      sceneIndex % 2 === 1 ? 'advisor-3d' : 'mentor-3d';
+    return {
+      characterId: pickedChar,
+      emotion,
+      gesture,
+      framing: 'closeup',
+      side: 'center',
+    };
+  }
+  if (
     /ফোন|মোবাইল|অ্যাপ|সেটিং|কম্পিউটার|অনলাইন|ডিজিটাল|গ্যাজেট|phone|mobile|app|tech|gadget|setting|software|ai/.test(
       lower,
     )
@@ -297,17 +312,21 @@ function resolvePhoneticBiasForText(text: string): Character3dViseme | null {
   return null;
 }
 
+export interface SpeechPerformanceFrame {
+  viseme: Character3dViseme;
+  energyLevel: 0 | 1 | 2;
+}
+
 /**
- * Extracts 15fps (`bucketSec = 1/15`) acoustic viseme classifications from any voice file
- * via single-pass 8kHz mono PCM analysis (low/high band balance + zero-crossing rate),
- * optionally refined with spoken syllable phonetic hints (`subtitleHints`).
+ * Extracts 15fps (`bucketSec = 1/15`) acoustic viseme + vocal energy level (`0=pause, 1=normal, 2=peak`)
+ * from any voice file so body gestures, head nods, and mouth visemes react together to real speech cadence.
  */
-export async function extractSpeechVisemeTimeline(
+export async function extractSpeechPerformanceTimeline(
   audioPath: string,
   bucketSec = 1 / 15,
   ffmpegBin?: string,
   subtitleHints?: PhoneticSubtitleHint[],
-): Promise<Character3dViseme[]> {
+): Promise<SpeechPerformanceFrame[]> {
   try {
     const sampleRate = 8000;
     const { stdout } = await execFileAsync(
@@ -337,13 +356,11 @@ export async function extractSpeechVisemeTimeline(
         const s = stdout.readInt16LE(i * 2) / 32768;
         sumSq += s * s;
 
-        // 6-tap moving average (~<900Hz fundamental/F1 energy)
         const idx = (i - offset) % 6;
         ring[idx] = s;
         const low = (ring[0] + ring[1] + ring[2] + ring[3] + ring[4] + ring[5]) / 6;
         sumLowSq += low * low;
 
-        // First-order difference (>1.6kHz consonant/bright-vowel energy)
         const diff = s - prev;
         sumHighSq += diff * diff;
 
@@ -365,7 +382,7 @@ export async function extractSpeechVisemeTimeline(
     }
 
     if (globalMaxRms < 0.012) {
-      return features.map(() => 'sil');
+      return features.map(() => ({ viseme: 'sil', energyLevel: 0 }));
     }
 
     const silenceFloor = Math.max(0.012, globalMaxRms * 0.11);
@@ -377,40 +394,59 @@ export async function extractSpeechVisemeTimeline(
       activeVals.length > 0
         ? activeVals[Math.min(activeVals.length - 1, Math.floor(activeVals.length * 0.45))]
         : globalMaxRms * 0.35;
+    const peakThreshold =
+      activeVals.length > 0
+        ? activeVals[Math.min(activeVals.length - 1, Math.floor(activeVals.length * 0.72))]
+        : globalMaxRms * 0.62;
 
     let openStreak = 0;
     return features.map((f, idx) => {
       if (f.rms <= silenceFloor) {
         openStreak = 0;
-        return 'sil';
+        return { viseme: 'sil' as Character3dViseme, energyLevel: 0 as const };
       }
       openStreak += 1;
+      const energyLevel: 1 | 2 = f.rms >= peakThreshold ? 2 : 1;
 
       const t = idx * bucketSec;
       const hint = subtitleHints?.find((h) => t >= h.startSec && t < h.endSec);
       const phoneticBias = hint ? resolvePhoneticBiasForText(hint.text) : null;
 
-      // Natural consonant closure cadence every ~6 frames on sustained speech
+      let viseme: Character3dViseme;
       if (openStreak % 6 === 0 && f.rms < midThreshold * 1.3) {
-        return 'pp';
+        viseme = 'pp';
+      } else if (f.rms < midThreshold * 0.72) {
+        viseme = 'pp';
+      } else if (f.zcr > 0.33 || f.highRatio > 0.62) {
+        viseme = 'ee';
+      } else if (f.lowRatio > 0.76 && f.highRatio < 0.38) {
+        viseme = 'oo';
+      } else if (phoneticBias && openStreak % 3 === 1) {
+        viseme = phoneticBias;
+      } else {
+        viseme = openStreak % 5 === 4 ? 'ee' : 'aa';
       }
-      if (f.rms < midThreshold * 0.72) {
-        return 'pp';
-      }
-      if (f.zcr > 0.33 || f.highRatio > 0.62) {
-        return 'ee';
-      }
-      if (f.lowRatio > 0.76 && f.highRatio < 0.38) {
-        return 'oo';
-      }
-      if (phoneticBias && openStreak % 3 === 1) {
-        return phoneticBias;
-      }
-      return openStreak % 5 === 4 ? 'ee' : 'aa';
+
+      return { viseme, energyLevel };
     });
   } catch {
     return [];
   }
+}
+
+export async function extractSpeechVisemeTimeline(
+  audioPath: string,
+  bucketSec = 1 / 15,
+  ffmpegBin?: string,
+  subtitleHints?: PhoneticSubtitleHint[],
+): Promise<Character3dViseme[]> {
+  const perf = await extractSpeechPerformanceTimeline(
+    audioPath,
+    bucketSec,
+    ffmpegBin,
+    subtitleHints,
+  );
+  return perf.map((p) => p.viseme);
 }
 
 export interface Character3dTimelineWindow {
@@ -462,20 +498,23 @@ export async function buildCharacter3dConcatFile(params: {
       endSec: w.endSec,
       text: w.narration!.trim(),
     }));
-  const visemes = await extractSpeechVisemeTimeline(
+  const perfFrames = await extractSpeechPerformanceTimeline(
     params.audioPath,
     bucketSec,
     params.ffmpegBin,
     hints.length > 0 ? hints : undefined,
   );
   const totalFrames = Math.max(
-    visemes.length,
+    perfFrames.length,
     Math.ceil(Math.max(1, params.totalDurationSec) * fps),
   );
 
-  // Smooth ping-pong phase sequence held 2 frames per pose step (~0.53s full breathe/gesture loop)
-  const posePattern = [0, 0, 1, 1, 2, 2, 1, 1];
+  // Audio-energy-driven 6-keyframe gesture state machine (pause -> soft talk -> vocal peak)
+  const softGestureCycle = [1, 1, 2, 2, 5, 5];
+  const peakGestureCycle = [3, 3, 4, 4, 3, 5];
   const frameFiles: string[] = [];
+  let gestureHoldIdx = 0;
+  let silenceRun = 0;
 
   for (let i = 0; i < totalFrames; i += 1) {
     const t = i * bucketSec;
@@ -491,16 +530,34 @@ export async function buildCharacter3dConcatFile(params: {
       };
 
     const charDir = resolveCharacter3dSpriteDir(win.characterId || defaultCharacterId);
-    const viseme: Character3dViseme = visemes[i] || 'sil';
-    const phase = posePattern[i % posePattern.length];
+    const framePerf = perfFrames[i] || { viseme: 'sil' as Character3dViseme, energyLevel: 0 as const };
+    const viseme = framePerf.viseme;
+
+    let phase = 0;
+    if (framePerf.energyLevel === 0) {
+      silenceRun += 1;
+      // Only relax fully to calm rest p0 when pause exceeds ~0.2s so quick syllables don't jitter
+      phase = silenceRun >= 3 ? 0 : 5;
+    } else {
+      silenceRun = 0;
+      gestureHoldIdx += 1;
+      phase =
+        framePerf.energyLevel === 2
+          ? peakGestureCycle[gestureHoldIdx % peakGestureCycle.length]
+          : softGestureCycle[gestureHoldIdx % softGestureCycle.length];
+    }
+
     // Natural eye blink ~every 3.5 seconds during brief pauses or low movement
     const isBlink = i > 6 && i % 52 === 0 && (viseme === 'sil' || viseme === 'pp');
 
     const candidate = isBlink
       ? path.join(charDir, `${win.emotion}_blink.png`)
       : path.join(charDir, `${win.emotion}_p${phase}_${viseme}.png`);
-    const fallback = path.join(defaultSpriteDir, 'explaining_p0_sil.png');
-    frameFiles.push(existsSync(candidate) ? candidate : fallback);
+    const fallback = path.join(charDir, `${win.emotion}_p0_sil.png`);
+    const rootFallback = path.join(defaultSpriteDir, 'explaining_p0_sil.png');
+    frameFiles.push(
+      existsSync(candidate) ? candidate : existsSync(fallback) ? fallback : rootFallback,
+    );
   }
 
   if (frameFiles.length === 0) return null;

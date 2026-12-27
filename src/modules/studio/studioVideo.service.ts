@@ -32,6 +32,7 @@ import {
 } from '../content/character3d.service.js';
 import {
   cleanRecordedVoiceAudio,
+  generateNeutralStudioBackdropPng,
   getAudioDurationSec,
   HybridSceneClipSpec,
   LongVideoResolution,
@@ -42,6 +43,7 @@ import {
 } from '../content/ffmpeg.service.js';
 import {
   matchFinanceSceneForText,
+  matchFinanceSceneStrict,
   resolveFinanceSceneAssetPath,
 } from '../content/financeLibrary.js';
 import { generateImage } from '../content/imageGenerator.service.js';
@@ -820,15 +822,26 @@ export async function executeQueuedVideoStudioJob(params: {
         }
         clipSpecs.push({ kind: 'image', filePath: resolved, durationSec: dur });
       } else if (kind === '2d') {
-        const matched = matchFinanceSceneForText(
-          sc.narration || sc.visualPrompt || params.job.topic,
+        const strictMatched = matchFinanceSceneStrict(
+          `${params.job.topic} ${sc.narration || ''} ${sc.visualPrompt || ''}`,
           idx,
           usedIds,
         );
-        const sceneId = sc.sceneVisualId || matched.sceneVisualId;
-        const assetPath = resolveFinanceSceneAssetPath(sceneId) || resolveFinanceSceneAssetPath('fin-01');
+        const sceneId = sc.sceneVisualId || strictMatched.sceneVisualId;
+        const allowFinanceArt =
+          payload.visualMode !== '3d_presenter' || Boolean(sc.sceneVisualId) || strictMatched.matched;
+        const assetPath = allowFinanceArt ? resolveFinanceSceneAssetPath(sceneId) : undefined;
         if (assetPath) {
-          clipSpecs.push({ kind: 'image', filePath: assetPath, durationSec: dur });
+          clipSpecs.push({
+            kind: 'image',
+            filePath: assetPath,
+            durationSec: dur,
+            containCard: payload.visualMode === '3d_presenter',
+          });
+        } else if (payload.visualMode === '3d_presenter') {
+          const neutralPath = path.join(tempDir, `studio-3d-bg-${idx}.png`);
+          await generateNeutralStudioBackdropPng(neutralPath, idx);
+          clipSpecs.push({ kind: 'image', filePath: neutralPath, durationSec: dur });
         } else {
           const outImg = path.join(tempDir, `fallback-2d-${idx}.png`);
           const gen = await generateImage({
@@ -870,13 +883,16 @@ export async function executeQueuedVideoStudioJob(params: {
             );
             const emotion: Character3dEmotion = sc.emotion || dir.emotion;
             const framing: Character3dFraming =
-              sc.framing === 'stage' || sc.framing === 'pip' || sc.framing === 'cutaway'
+              sc.framing === 'stage' ||
+              sc.framing === 'closeup' ||
+              sc.framing === 'pip' ||
+              sc.framing === 'cutaway'
                 ? sc.framing
                 : dir.framing;
             const side: Character3dSide =
               sc.side === 'center' || sc.side === 'left' || sc.side === 'right'
                 ? sc.side
-                : framing === 'stage'
+                : framing === 'stage' || framing === 'closeup'
                   ? 'center'
                   : dir.side;
             return {
@@ -885,6 +901,7 @@ export async function executeQueuedVideoStudioJob(params: {
               framing,
               side,
               headline: sc.headline,
+              subtext: sc.visualPrompt,
               narration: sc.narration,
             };
           }),

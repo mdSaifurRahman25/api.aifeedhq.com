@@ -36,6 +36,7 @@ import {
   checkFfmpegAvailable,
   concatAudioClips,
   extractSpeechPoseLevels,
+  generateNeutralStudioBackdropPng,
   getAudioDurationSec,
   HybridSceneClipSpec,
   LongVideoResolution,
@@ -63,6 +64,7 @@ import {
 } from './ffmpeg.service.js';
 import {
   isBuiltInFinanceSceneId,
+  matchFinanceSceneStrict,
   ReelSceneVisualEffect,
   resolveFinanceSceneAssetPath,
   VALID_SCENE_EFFECTS,
@@ -1050,22 +1052,38 @@ export async function generateContentForPost(params: {
           framing: Character3dFraming;
           side: Character3dSide;
           headline: string;
+          subtext: string;
           narration: string;
         }> = [];
 
         for (let idx = 0; idx < scenesList.length; idx += 1) {
           const sc = scenesList[idx];
-          const visId =
+          const strictMatch = matchFinanceSceneStrict(
+            `${params.topic} ${sc.narration || ''} ${sc.headline || ''}`,
+            idx,
+            usedIds,
+          );
+          const candidateVisId =
             sc.sceneVisualId && isBuiltInFinanceSceneId(sc.sceneVisualId)
               ? sc.sceneVisualId
-              : `fin-${String((idx % 80) + 1).padStart(2, '0')}`;
-          usedIds.add(visId);
-          const assetPath =
-            resolveFinanceSceneAssetPath(visId) || resolveFinanceSceneAssetPath('fin-01');
-          if (assetPath) {
+              : strictMatch.sceneVisualId;
+          const financeAsset = strictMatch.matched
+            ? resolveFinanceSceneAssetPath(candidateVisId)
+            : undefined;
+
+          if (financeAsset) {
             clipSpecs.push({
               kind: 'image',
-              filePath: assetPath,
+              filePath: financeAsset,
+              durationSec: Math.max(3, Number(sc.durationSec) || 5),
+              containCard: true,
+            });
+          } else {
+            const neutralPath = path.join(tempDir, `studio-backdrop-${idx}.png`);
+            await generateNeutralStudioBackdropPng(neutralPath, idx);
+            clipSpecs.push({
+              kind: 'image',
+              filePath: neutralPath,
               durationSec: Math.max(3, Number(sc.durationSec) || 5),
             });
           }
@@ -1080,6 +1098,7 @@ export async function generateContentForPost(params: {
             framing: dir.framing,
             side: dir.side,
             headline: sc.headline,
+            subtext: sc.subtext || sc.metricValue || '',
             narration: sc.narration,
           });
         }

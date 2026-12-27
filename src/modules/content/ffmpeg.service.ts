@@ -3098,6 +3098,7 @@ export interface HybridSceneClipSpec {
   kind: 'image' | 'video';
   filePath: string;
   durationSec: number;
+  containCard?: boolean;
 }
 
 const XFADE_TRANSITIONS = ['fade', 'smoothleft', 'wipeleft', 'dissolve', 'fadeblack'] as const;
@@ -3110,8 +3111,65 @@ export interface Character3dRenderSpec {
     framing: Character3dFraming;
     side?: Character3dSide;
     headline?: string;
+    subtext?: string;
     narration?: string;
   }>;
+}
+
+/**
+ * Generates a clean, crisp dark studio backdrop PNG (no off-topic text/icons)
+ * when a 3D presenter Reel covers non-finance topics without AI images.
+ */
+export async function generateNeutralStudioBackdropPng(
+  filePath: string,
+  variantIndex = 0,
+): Promise<string> {
+  const w = 720;
+  const h = 1280;
+  const palettes: Array<[number, number, number, number, number, number]> = [
+    [15, 23, 42, 49, 46, 129],   // Deep Slate -> Royal Indigo
+    [6, 40, 38, 13, 100, 92],    // Deep Pine -> Teal
+    [30, 27, 75, 88, 28, 135],   // Midnight Indigo -> Violet
+    [36, 22, 14, 120, 53, 15],   // Warm Obsidian -> Amber
+  ];
+  const [r1, g1, b1, r2, g2, b2] = palettes[Math.abs(variantIndex) % palettes.length];
+  const sig = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(w, 0);
+  ihdr.writeUInt32BE(h, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  const rowBytes = w * 4 + 1;
+  const raw = Buffer.alloc(rowBytes * h);
+
+  for (let y = 0; y < h; y += 1) {
+    const ty = y / h;
+    const rowOff = y * rowBytes;
+    raw[rowOff] = 0;
+    const gridY = y % 72 === 0;
+    for (let x = 0; x < w; x += 1) {
+      const tx = x / w;
+      const radial = Math.max(0, 1 - Math.hypot(tx - 0.5, ty - 0.35) * 1.35);
+      const blend = ty * 0.45 + radial * 0.55;
+      const gridBoost = gridY || x % 72 === 0 ? 10 : 0;
+      const pOff = rowOff + 1 + x * 4;
+      raw[pOff] = Math.min(255, Math.round(r1 + (r2 - r1) * blend + gridBoost));
+      raw[pOff + 1] = Math.min(255, Math.round(g1 + (g2 - g1) * blend + gridBoost));
+      raw[pOff + 2] = Math.min(255, Math.round(b1 + (b2 - b1) * blend + gridBoost));
+      raw[pOff + 3] = 255;
+    }
+  }
+
+  const idat = zlib.deflateSync(raw, { level: 1 });
+  const pngBuf = Buffer.concat([
+    sig,
+    writePngChunk('IHDR', ihdr),
+    writePngChunk('IDAT', idat),
+    writePngChunk('IEND', Buffer.alloc(0)),
+  ]);
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  await fs.writeFile(filePath, pngBuf);
+  return filePath;
 }
 
 async function compositeCharacter3dAndAudioPass(params: {
@@ -3148,6 +3206,9 @@ async function compositeCharacter3dAndAudioPass(params: {
   const stageExprs = params.windows
     .filter((w) => w.framing === 'stage')
     .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
+  const closeupExprs = params.windows
+    .filter((w) => w.framing === 'closeup')
+    .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
   const pipLeftExprs = params.windows
     .filter((w) => w.framing === 'pip' && w.side === 'left')
     .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
@@ -3155,7 +3216,13 @@ async function compositeCharacter3dAndAudioPass(params: {
     .filter((w) => w.framing === 'pip' && w.side !== 'left')
     .map((w) => `between(t,${w.startSec.toFixed(3)},${w.endSec.toFixed(3)})`);
 
-  if (!concatRes || (stageExprs.length === 0 && pipLeftExprs.length === 0 && pipRightExprs.length === 0)) {
+  if (
+    !concatRes ||
+    (stageExprs.length === 0 &&
+      closeupExprs.length === 0 &&
+      pipLeftExprs.length === 0 &&
+      pipRightExprs.length === 0)
+  ) {
     if (params.assPath) {
       await runFfmpeg([
         '-y',
@@ -3208,37 +3275,47 @@ async function compositeCharacter3dAndAudioPass(params: {
     return params.outputPath;
   }
 
-  const stageW =
-    params.aspectRatio === '9:16'
-      ? Math.round(params.dims.width * 0.65)
-      : Math.round(params.dims.width * 0.34);
-  const pipW =
-    params.aspectRatio === '9:16'
-      ? Math.round(params.dims.width * 0.34)
-      : Math.round(params.dims.width * 0.22);
+  const isVert = params.aspectRatio === '9:16';
+  const stageW = isVert ? Math.round(params.dims.width * 0.56) : Math.round(params.dims.width * 0.34);
+  const closeupW = isVert ? Math.round(params.dims.width * 0.86) : Math.round(params.dims.width * 0.46);
+  const pipW = isVert ? Math.round(params.dims.width * 0.35) : Math.round(params.dims.width * 0.22);
 
-  const slots: Array<{ name: string; width: number; xy: string; enableExpr: string }> = [];
+  const slots: Array<{
+    name: string;
+    filter: string;
+    xy: string;
+    enableExpr: string;
+  }> = [];
   if (stageExprs.length > 0) {
     slots.push({
       name: 'stage',
-      width: stageW,
-      xy: params.aspectRatio === '9:16' ? 'x=(W-w)/2:y=H-h-180' : 'x=W-w-56:y=H-h-24',
+      filter: `scale=${stageW}:-1:flags=lanczos`,
+      xy: isVert ? 'x=(W-w)/2:y=H-h-335' : 'x=W-w-56:y=H-h-36',
       enableExpr: stageExprs.join('+'),
+    });
+  }
+  if (closeupExprs.length > 0) {
+    slots.push({
+      name: 'closeup',
+      // Crop upper 72% (chest-to-head intimate close-up) for dramatic punchlines
+      filter: `scale=${closeupW}:-1:flags=lanczos,crop=iw:trunc(ih*0.72):0:0`,
+      xy: isVert ? 'x=(W-w)/2:y=H-h-330' : 'x=W-w-44:y=H-h-20',
+      enableExpr: closeupExprs.join('+'),
     });
   }
   if (pipLeftExprs.length > 0) {
     slots.push({
       name: 'pipL',
-      width: pipW,
-      xy: params.aspectRatio === '9:16' ? 'x=28:y=H-h-330' : 'x=36:y=H-h-36',
+      filter: `scale=${pipW}:-1:flags=lanczos`,
+      xy: isVert ? 'x=28:y=H-h-345' : 'x=36:y=H-h-36',
       enableExpr: pipLeftExprs.join('+'),
     });
   }
   if (pipRightExprs.length > 0) {
     slots.push({
       name: 'pipR',
-      width: pipW,
-      xy: params.aspectRatio === '9:16' ? 'x=W-w-28:y=H-h-330' : 'x=W-w-36:y=H-h-36',
+      filter: `scale=${pipW}:-1:flags=lanczos`,
+      xy: isVert ? 'x=W-w-28:y=H-h-345' : 'x=W-w-36:y=H-h-36',
       enableExpr: pipRightExprs.join('+'),
     });
   }
@@ -3246,29 +3323,65 @@ async function compositeCharacter3dAndAudioPass(params: {
   const filterParts: string[] = [];
   if (slots.length === 1) {
     const s = slots[0];
-    filterParts.push(`[1:v]format=rgba,fps=${params.fps},scale=${s.width}:-1:flags=lanczos[c_${s.name}]`);
+    filterParts.push(`[1:v]format=rgba,fps=${params.fps},${s.filter}[c_${s.name}]`);
   } else {
     const splitNames = slots.map((s) => `[csrc_${s.name}]`).join('');
     filterParts.push(`[1:v]format=rgba,fps=${params.fps},split=${slots.length}${splitNames}`);
     for (const s of slots) {
-      filterParts.push(`[csrc_${s.name}]scale=${s.width}:-1:flags=lanczos[c_${s.name}]`);
+      filterParts.push(`[csrc_${s.name}]${s.filter}[c_${s.name}]`);
     }
   }
 
   let currentVideoPad = '[0:v]';
   for (let i = 0; i < slots.length; i += 1) {
     const s = slots[i];
-    const isLastSlot = i === slots.length - 1;
-    const outPad = isLastSlot && !params.assPath ? '[vout]' : `[v_slot_${i}]`;
+    const outPad = `[v_slot_${i}]`;
     filterParts.push(
       `${currentVideoPad}[c_${s.name}]overlay=${s.xy}:eof_action=pass:enable='${s.enableExpr}'${outPad}`,
     );
     currentVideoPad = outPad;
   }
 
+  // Dedicated Top & Bottom Dark Contrast Scrims + Animated Progress Bar (`[4:v]`)
+  const scrimTopH = isVert ? 245 : 120;
+  const scrimBotH = isVert ? 335 : 145;
+  const barH = isVert ? 10 : 6;
+  filterParts.push(
+    `${currentVideoPad}drawbox=x=0:y=0:w=${params.dims.width}:h=${scrimTopH}:color=#050816@0.54:t=fill,` +
+      `drawbox=x=0:y=${params.dims.height - scrimBotH}:w=${params.dims.width}:h=${scrimBotH}:color=#050816@0.78:t=fill[v_scrimmed]`,
+  );
+  const postBarPad = params.assPath ? '[v_barred]' : '[vout]';
+  filterParts.push(
+    `[v_scrimmed][4:v]overlay=x='-W+(W*min(1,t/${durStr}))':y=H-h:eof_action=pass${postBarPad}`,
+  );
+  currentVideoPad = postBarPad;
+
   if (params.assPath) {
     filterParts.push(`${currentVideoPad}${buildAssFilterExpr(params.assPath)}[vout]`);
   }
+
+  // Pure FFmpeg studio audio mix: warm ambient pad ducked cleanly under voice + micro scene-cut chimes
+  const cutTimes = params.windows
+    .slice(1, 14)
+    .map((w) => w.startSec)
+    .filter((t) => t > 0.25 && t < params.audioDuration - 0.25);
+  const chimeExpr =
+    cutTimes.length > 0
+      ? cutTimes
+          .map(
+            (tc) =>
+              `if(between(t,${tc.toFixed(2)},${(tc + 0.16).toFixed(2)}),0.12*sin(2*PI*660*(t-${tc.toFixed(2)}))*exp(-16*(t-${tc.toFixed(2)})),0)`,
+          )
+          .join('+')
+      : '0';
+  const ambientExpr = `0.038*(sin(2*PI*130.81*t)+0.65*sin(2*PI*196.00*t)+0.45*sin(2*PI*261.63*t))+(${chimeExpr})`;
+
+  filterParts.push(`[2:a]aresample=44100,asplit=2[voice_main][voice_sc]`);
+  filterParts.push(`[3:a]lowpass=f=850[bed_lp]`);
+  filterParts.push(
+    `[bed_lp][voice_sc]sidechaincompress=threshold=0.035:ratio=5:attack=40:release=320[bed_ducked]`,
+  );
+  filterParts.push(`[voice_main][bed_ducked]amix=inputs=2:duration=first:normalize=0[aout]`);
 
   await runFfmpeg([
     '-y',
@@ -3282,12 +3395,24 @@ async function compositeCharacter3dAndAudioPass(params: {
     concatRes.concatPath,
     '-i',
     params.audioPath,
+    '-f',
+    'lavfi',
+    '-t',
+    durStr,
+    '-i',
+    `aevalsrc='${ambientExpr}':d=${durStr}:s=44100`,
+    '-f',
+    'lavfi',
+    '-t',
+    durStr,
+    '-i',
+    `color=c=#4F39F6:s=${params.dims.width}x${barH}:r=${params.fps}`,
     '-filter_complex',
     filterParts.join(';'),
     '-map',
     '[vout]',
     '-map',
-    '2:a',
+    '[aout]',
     '-c:v',
     'libx264',
     '-preset',
@@ -3395,7 +3520,9 @@ export async function renderHybridTimelineVideo(params: {
         idx % 2 === 0
           ? `min(zoom+0.0012,1.16)`
           : `if(lte(zoom,1.0),1.16,max(1.001,zoom-0.0012))`;
-      const vf = `scale=${dims.width * 2}:${dims.height * 2}:force_original_aspect_ratio=increase,crop=${dims.width * 2}:${dims.height * 2},zoompan=z='${zoomExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${dims.width}x${dims.height}:fps=${fps},format=yuv420p`;
+      const vf = sc.containCard
+        ? `scale=${Math.round(dims.width * 0.88)}:${Math.round(dims.height * 0.56)}:force_original_aspect_ratio=decrease,pad=${dims.width}:${dims.height}:(ow-iw)/2:${params.aspectRatio === '9:16' ? '320' : '(oh-ih)/2'}:color=#0F172A,setsar=1,scale=${dims.width * 2}:${dims.height * 2},zoompan=z='min(zoom+0.0008,1.08)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${dims.width}x${dims.height}:fps=${fps},format=yuv420p`
+        : `scale=${dims.width * 2}:${dims.height * 2}:force_original_aspect_ratio=increase,crop=${dims.width * 2}:${dims.height * 2},zoompan=z='${zoomExpr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=${frames}:s=${dims.width}x${dims.height}:fps=${fps},format=yuv420p`;
       await runFfmpeg([
         '-y',
         '-i',
@@ -3451,19 +3578,54 @@ export async function renderHybridTimelineVideo(params: {
           });
 
     if (has3d && params.character3d) {
+      if (params.aspectRatio === '9:16') {
+        // Keep bottom ReelCaption inside the bottom 335px dark scrim safely below the character
+        assText = assText.replace(/(Style: ReelCaption,[^,]+,\d+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,[^,]+,2,68,68,)\d+/, '$1135');
+      }
+      const headStyle =
+        params.aspectRatio === '9:16'
+          ? `Style: SceneHeadline,${fonts.bengaliFont},58,&H00FFFFFF,&H000000FF,&H00312E81,&HD81E1B4B,-1,0,0,0,100,100,0,0,3,16,0,8,56,56,78,1`
+          : `Style: SceneHeadline,${fonts.bengaliFont},42,&H00FFFFFF,&H000000FF,&H00312E81,&HD81E1B4B,-1,0,0,0,100,100,0,0,3,12,0,8,48,48,36,1`;
+      const calloutStyle =
+        params.aspectRatio === '9:16'
+          ? `Style: SideCallout,${fonts.bengaliFont},46,&H001AE5FF,&H000000FF,&H000B1120,&HDC0B1120,-1,0,0,0,100,100,0,0,3,14,0,5,40,40,0,1`
+          : `Style: SideCallout,${fonts.bengaliFont},34,&H001AE5FF,&H000000FF,&H000B1120,&HDC0B1120,-1,0,0,0,100,100,0,0,3,10,0,5,32,32,0,1`;
+      assText = assText.replace(
+        '[Events]',
+        `${headStyle}\n${calloutStyle}\n\n[Events]`,
+      );
+
       const topX = Math.round(dims.width / 2);
-      const topY = params.aspectRatio === '9:16' ? 140 : 62;
-      const topFontSize = params.aspectRatio === '9:16' ? 44 : 34;
+      const topY = params.aspectRatio === '9:16' ? 78 : 38;
+      const calloutY = params.aspectRatio === '9:16' ? 1140 : 480;
       const titleLines: string[] = [];
+
       for (let i = 0; i < schedule.length; i += 1) {
-        const headline = (params.character3d.sceneStates[i]?.headline || '').trim();
-        if (!headline) continue;
-        const safeTitle = headline.replace(/[\r\n]+/g, ' ').replace(/[{}]/g, '').slice(0, 70);
+        const scState = params.character3d.sceneStates[i];
+        const headline = (scState?.headline || '').trim();
         const tStart = formatAssTimestamp(schedule[i].startSec);
         const tEnd = formatAssTimestamp(schedule[i].endSec);
-        titleLines.push(
-          `Dialogue: 2,${tStart},${tEnd},Default,,0,0,0,,{\\an8\\pos(${topX},${topY})\\fs${topFontSize}\\b1\\1c&HFFFFFF&\\3c&H312E81&\\bord4\\shad2\\fad(220,180)}${safeTitle}`,
-        );
+
+        if (headline) {
+          const wrapped = wrapHeadlineLines(headline, params.aspectRatio === '9:16' ? 22 : 34, 2)
+            .map((line) => formatAssLineWithLanguageFonts(line, fonts.bengaliFont, fonts.englishFont))
+            .join('\\N');
+          titleLines.push(
+            `Dialogue: 2,${tStart},${tEnd},SceneHeadline,,0,0,0,,{\\an8\\pos(${topX},${topY})\\fad(220,180)}${wrapped}`,
+          );
+        }
+
+        // Dynamic opposite-side floating callout card on PiP scenes for extra animation energy
+        const calloutText = (scState?.subtext || '').trim();
+        if (calloutText && scState?.framing === 'pip' && params.aspectRatio === '9:16') {
+          const callX = scState.side === 'left' ? 745 : 335;
+          const wrappedCall = wrapHeadlineLines(calloutText, 16, 3)
+            .map((line) => formatAssLineWithLanguageFonts(line, fonts.bengaliFont, fonts.englishFont))
+            .join('\\N');
+          titleLines.push(
+            `Dialogue: 2,${tStart},${tEnd},SideCallout,,0,0,0,,{\\an5\\pos(${callX},${calloutY})\\fad(280,200)}${wrappedCall}`,
+          );
+        }
       }
       if (titleLines.length > 0) {
         assText = `${assText.trimEnd()}\n${titleLines.join('\n')}\n`;
