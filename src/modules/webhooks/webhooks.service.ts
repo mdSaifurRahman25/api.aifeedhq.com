@@ -572,6 +572,9 @@ export async function processTikTokWebhook(payload: TikTokWebhookPayload): Promi
     eventType === 'post.publish.publicly_available'
   ) {
     post.status = 'Published';
+    if (!post.publishedAt) {
+      post.publishedAt = new Date();
+    }
     post.errorLogs = '';
     if (typeof parsedContent.post_id === 'string' && parsedContent.post_id.trim()) {
       post.fbPostId = parsedContent.post_id.trim();

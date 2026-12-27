@@ -1,3 +1,4 @@
+import { resolveZonedDateRange } from '../../core/timezone.js';
 import { InteractionLog } from './interactions.model.js';
 
 export interface ListInteractionLogsOptions {
@@ -5,6 +6,11 @@ export interface ListInteractionLogsOptions {
   channelId?: string;
   type?: 'all' | 'message' | 'comment';
   search?: string;
+  datePreset?: string;
+  date?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  timeZone?: string;
   page?: number;
   limit?: number;
 }
@@ -19,6 +25,20 @@ export async function listInteractionLogs(
   }
   if (options.channelId?.trim()) {
     baseFilter.channelId = options.channelId.trim();
+  }
+
+  const dateRange = resolveZonedDateRange({
+    preset: options.datePreset,
+    date: options.date,
+    dateFrom: options.dateFrom,
+    dateTo: options.dateTo,
+    timeZone: options.timeZone,
+  });
+  if (dateRange && (dateRange.start || dateRange.end)) {
+    const tsCond: Record<string, Date> = {};
+    if (dateRange.start) tsCond.$gte = dateRange.start;
+    if (dateRange.end) tsCond.$lt = dateRange.end;
+    baseFilter.timestamp = tsCond;
   }
 
   const queryFilter: Record<string, unknown> = { ...baseFilter };

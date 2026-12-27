@@ -34,6 +34,168 @@ export function extractRequestTimeZone(req: {
   return isValidIanaTimeZone(clean) ? clean : undefined;
 }
 
+export type DateFilterPreset =
+  | 'all'
+  | 'today'
+  | 'yesterday'
+  | 'tomorrow'
+  | 'last_7_days'
+  | 'next_7_days'
+  | 'this_month'
+  | 'custom';
+
+export interface ZonedDateRange {
+  start?: Date;
+  end?: Date;
+}
+
+export interface ZonedDayWindow {
+  dateKey: string;
+  label: string;
+  start: Date;
+  end: Date;
+}
+
+export function getZonedDateKey(date: Date, timeZone = 'UTC'): string {
+  const safeZone = normalizeTimeZone(timeZone, 'UTC');
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: safeZone,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const year = parts.find((p) => p.type === 'year')?.value || String(date.getUTCFullYear());
+  const month =
+    parts.find((p) => p.type === 'month')?.value ||
+    String(date.getUTCMonth() + 1).padStart(2, '0');
+  const day =
+    parts.find((p) => p.type === 'day')?.value ||
+    String(date.getUTCDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+export function addCalendarDaysToDateKey(dateKey: string, deltaDays: number): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateKey.trim());
+  if (!match) return dateKey;
+  const dt = new Date(
+    Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + deltaDays),
+  );
+  return `${dt.getUTCFullYear()}-${String(dt.getUTCMonth() + 1).padStart(2, '0')}-${String(
+    dt.getUTCDate(),
+  ).padStart(2, '0')}`;
+}
+
+function resolveDayStartInZone(dateKey: string, safeZone: string): Date {
+  return (
+    parseZonedDateTime(dateKey, '00:00', safeZone) ||
+    new Date(`${dateKey}T00:00:00.000Z`)
+  );
+}
+
+/**
+ * Resolves a calendar preset or custom `YYYY-MM-DD` bounds into `[start, end)` UTC instants
+ * aligned to the caller's IANA timezone.
+ */
+export function resolveZonedDateRange(params: {
+  preset?: string;
+  date?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  timeZone?: string;
+}): ZonedDateRange | null {
+  const safeZone = normalizeTimeZone(params.timeZone, 'UTC');
+  const preset = (params.preset || '').trim().toLowerCase();
+  const singleDate = params.date?.trim() || '';
+  const dateFrom = params.dateFrom?.trim() || '';
+  const dateTo = params.dateTo?.trim() || '';
+
+  const todayKey = getZonedDateKey(new Date(), safeZone);
+  const todayStart = resolveDayStartInZone(todayKey, safeZone);
+  const tomorrowKey = addCalendarDaysToDateKey(todayKey, 1);
+  const tomorrowStart = resolveDayStartInZone(tomorrowKey, safeZone);
+
+  if (preset === 'today') {
+    return { start: todayStart, end: tomorrowStart };
+  }
+  if (preset === 'yesterday') {
+    const yesterdayKey = addCalendarDaysToDateKey(todayKey, -1);
+    return { start: resolveDayStartInZone(yesterdayKey, safeZone), end: todayStart };
+  }
+  if (preset === 'tomorrow') {
+    const dayAfterKey = addCalendarDaysToDateKey(todayKey, 2);
+    return { start: tomorrowStart, end: resolveDayStartInZone(dayAfterKey, safeZone) };
+  }
+  if (preset === 'last_7_days') {
+    const sixDaysAgoKey = addCalendarDaysToDateKey(todayKey, -6);
+    return { start: resolveDayStartInZone(sixDaysAgoKey, safeZone), end: tomorrowStart };
+  }
+  if (preset === 'next_7_days') {
+    const sevenDaysAheadKey = addCalendarDaysToDateKey(todayKey, 7);
+    return { start: todayStart, end: resolveDayStartInZone(sevenDaysAheadKey, safeZone) };
+  }
+  if (preset === 'this_month') {
+    const monthStartKey = `${todayKey.slice(0, 7)}-01`;
+    const yr = Number(todayKey.slice(0, 4));
+    const mo = Number(todayKey.slice(5, 7));
+    const nextMonth = new Date(Date.UTC(yr, mo, 1));
+    const nextMonthKey = `${nextMonth.getUTCFullYear()}-${String(
+      nextMonth.getUTCMonth() + 1,
+    ).padStart(2, '0')}-01`;
+    return {
+      start: resolveDayStartInZone(monthStartKey, safeZone),
+      end: resolveDayStartInZone(nextMonthKey, safeZone),
+    };
+  }
+
+  if (singleDate && /^\d{4}-\d{2}-\d{2}$/.test(singleDate)) {
+    const start = parseZonedDateTime(singleDate, '00:00', safeZone);
+    const nextKey = addCalendarDaysToDateKey(singleDate, 1);
+    const end = parseZonedDateTime(nextKey, '00:00', safeZone);
+    if (start && end) return { start, end };
+  }
+
+  if (preset === 'custom' || dateFrom || dateTo) {
+    const start =
+      dateFrom && /^\d{4}-\d{2}-\d{2}$/.test(dateFrom)
+        ? parseZonedDateTime(dateFrom, '00:00', safeZone) || undefined
+        : undefined;
+    const end =
+      dateTo && /^\d{4}-\d{2}-\d{2}$/.test(dateTo)
+        ? parseZonedDateTime(addCalendarDaysToDateKey(dateTo, 1), '00:00', safeZone) || undefined
+        : undefined;
+    if (start || end) {
+      return { start, end };
+    }
+  }
+
+  return null;
+}
+
+export function buildLast7DayWindows(timeZone = 'UTC'): ZonedDayWindow[] {
+  const safeZone = normalizeTimeZone(timeZone, 'UTC');
+  const todayKey = getZonedDateKey(new Date(), safeZone);
+  const labelFmt = new Intl.DateTimeFormat('en-GB', {
+    timeZone: safeZone,
+    day: '2-digit',
+    month: 'short',
+  });
+  const windows: ZonedDayWindow[] = [];
+  for (let offset = -6; offset <= 0; offset += 1) {
+    const dateKey = addCalendarDaysToDateKey(todayKey, offset);
+    const nextKey = addCalendarDaysToDateKey(dateKey, 1);
+    const start = resolveDayStartInZone(dateKey, safeZone);
+    const end = resolveDayStartInZone(nextKey, safeZone);
+    const midDay = new Date(start.getTime() + 12 * 60 * 60 * 1000);
+    windows.push({
+      dateKey,
+      label: labelFmt.format(midDay),
+      start,
+      end,
+    });
+  }
+  return windows;
+}
+
 interface WallParts {
   year: number;
   month: number;

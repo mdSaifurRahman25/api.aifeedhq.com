@@ -17,8 +17,10 @@ import {
 } from '../../core/locks.js';
 import {
   annotateMetaTokenExpiryError,
+  buildLast7DayWindows,
   normalizeTimeZone,
   parseZonedDateTime,
+  resolveZonedDateRange,
 } from '../../core/timezone.js';
 import { ISocialChannel, SocialChannel } from '../channels/channels.model.js';
 import {
@@ -1036,6 +1038,9 @@ export async function executeClaimedPostJob(
     }
     job.fbPostId = published.remotePostId;
     job.status = published.finalStatus;
+    if (published.finalStatus === 'Published') {
+      job.publishedAt = new Date();
+    }
     job.errorLogs = '';
     job.workerLockOwner = '';
     job.workerLockUntil = null;
@@ -1195,6 +1200,7 @@ export async function processQueuedStoriesForWorkspace(
           story.mediaUrl || (story.mediaPath.startsWith('http') ? story.mediaPath : ''),
         );
         story.status = 'Published';
+        story.publishedAt = new Date();
         story.fbPostId = result.remotePostId;
         await story.save();
 
@@ -1399,6 +1405,7 @@ export async function syncWorkspacePosts(
             },
           );
 
+          const nowPublishedAt = published.finalStatus === 'Published' ? new Date() : undefined;
           await PostLog.findOneAndUpdate(
             { workspaceId, channelId, postId },
             {
@@ -1408,6 +1415,7 @@ export async function syncWorkspacePosts(
                 mediaUrl: generated.mediaUrl,
                 fbPostId: published.remotePostId,
                 status: published.finalStatus,
+                ...(nowPublishedAt ? { publishedAt: nowPublishedAt } : {}),
                 errorLogs: '',
                 usedTextModel: generated.usedTextModel || '',
                 usedImageModel: generated.usedImageModel || '',
@@ -1556,10 +1564,49 @@ function attachChannelNames<
   }));
 }
 
+const VALID_LOG_POST_TYPES = new Set<PostType>([
+  'Text',
+  'Image',
+  'Carousel',
+  'Reel',
+  'Story',
+  'Long_Video',
+]);
+
+const EFFECTIVE_PUBLISHED_AT_EXPR: Record<string, unknown> = {
+  $ifNull: [
+    '$publishedAt',
+    {
+      $cond: [
+        { $ne: ['$mediaPurgedAt', null] },
+        '$scheduledTime',
+        { $ifNull: ['$updatedAt', '$scheduledTime'] },
+      ],
+    },
+  ],
+};
+
+function buildPublishedDateExprCondition(range: { start?: Date; end?: Date }): Record<string, unknown> {
+  const parts: Array<Record<string, unknown>> = [];
+  if (range.start) {
+    parts.push({ $gte: [EFFECTIVE_PUBLISHED_AT_EXPR, range.start] });
+  }
+  if (range.end) {
+    parts.push({ $lt: [EFFECTIVE_PUBLISHED_AT_EXPR, range.end] });
+  }
+  return { $expr: parts.length === 1 ? parts[0] : { $and: parts } };
+}
+
 export interface ListPostLogsOptions {
   workspaceId?: string;
   channelId?: string;
   status?: string;
+  postType?: string;
+  datePreset?: string;
+  date?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  timeZone?: string;
   search?: string;
   sort?: 'latest' | 'upcoming';
   page?: number;
@@ -1589,22 +1636,68 @@ export async function listPostLogs(
     }
   }
 
-  const queryFilter: Record<string, unknown> = { ...baseFilter };
+  const cleanPostType = options.postType?.trim();
+  if (cleanPostType && cleanPostType !== 'ALL' && VALID_LOG_POST_TYPES.has(cleanPostType as PostType)) {
+    baseFilter.postType = cleanPostType;
+  }
+
+  const dateRange = resolveZonedDateRange({
+    preset: options.datePreset,
+    date: options.date,
+    dateFrom: options.dateFrom,
+    dateTo: options.dateTo,
+    timeZone: options.timeZone,
+  });
+
+  const scheduledDateCond: Record<string, Date> = {};
+  if (dateRange?.start) scheduledDateCond.$gte = dateRange.start;
+  if (dateRange?.end) scheduledDateCond.$lt = dateRange.end;
+
+  const hasDateRange = Boolean(dateRange && (dateRange.start || dateRange.end));
+  const facetFilter: Record<string, unknown> = { ...baseFilter };
+  if (hasDateRange && dateRange) {
+    facetFilter.$or = [
+      { status: { $ne: 'Published' }, scheduledTime: scheduledDateCond },
+      { status: 'Published', ...buildPublishedDateExprCondition(dateRange) },
+    ];
+  }
+
+  const andClauses: Array<Record<string, unknown>> = [baseFilter];
   const cleanStatus = options.status?.trim();
   if (cleanStatus && cleanStatus !== 'ALL') {
-    queryFilter.status = cleanStatus;
+    andClauses.push({ status: cleanStatus });
   }
+  if (hasDateRange && dateRange) {
+    if (cleanStatus === 'Published') {
+      andClauses.push(buildPublishedDateExprCondition(dateRange));
+    } else if (cleanStatus && cleanStatus !== 'ALL') {
+      andClauses.push({ scheduledTime: scheduledDateCond });
+    } else {
+      andClauses.push({
+        $or: [
+          { status: { $ne: 'Published' }, scheduledTime: scheduledDateCond },
+          { status: 'Published', ...buildPublishedDateExprCondition(dateRange) },
+        ],
+      });
+    }
+  }
+
   const cleanSearch = options.search?.trim();
   if (cleanSearch) {
     const escaped = cleanSearch.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    queryFilter.$or = [
-      { topic: { $regex: escaped, $options: 'i' } },
-      { postType: { $regex: escaped, $options: 'i' } },
-      { platform: { $regex: escaped, $options: 'i' } },
-      { postId: { $regex: escaped, $options: 'i' } },
-      { fbPostId: { $regex: escaped, $options: 'i' } },
-    ];
+    andClauses.push({
+      $or: [
+        { topic: { $regex: escaped, $options: 'i' } },
+        { postType: { $regex: escaped, $options: 'i' } },
+        { platform: { $regex: escaped, $options: 'i' } },
+        { postId: { $regex: escaped, $options: 'i' } },
+        { fbPostId: { $regex: escaped, $options: 'i' } },
+      ],
+    });
   }
+
+  const queryFilter: Record<string, unknown> =
+    andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
 
   const safePage = Math.max(1, Math.round(options.page || 1));
   const safeLimit = Math.min(100, Math.max(1, Math.round(options.limit || 20)));
@@ -1624,7 +1717,7 @@ export async function listPostLogs(
       .lean(),
     PostLog.countDocuments(queryFilter),
     PostLog.aggregate<{ _id: string; count: number }>([
-      { $match: baseFilter },
+      { $match: facetFilter },
       { $group: { _id: '$status', count: { $sum: 1 } } },
     ]),
   ]);
@@ -1758,10 +1851,15 @@ export async function getDashboardMetrics(params: {
   const earliestBound = new Date(
     Math.min(monthStart.getTime(), yesterdayStart.getTime()),
   );
+  const safeZone = normalizeTimeZone(params.timeZone, 'UTC');
+  const dayWindows = buildLast7DayWindows(safeZone);
+  const sevenDayStart = dayWindows[0].start;
+  const sevenDayEnd = dayWindows[dayWindows.length - 1].end;
 
   const [
     statusGroups,
     publishedFormatFacets,
+    sevenDayRows,
     interactionGroups,
     channels,
     workspacesCount,
@@ -1785,7 +1883,7 @@ export async function getDashboardMetrics(params: {
       },
       {
         $addFields: {
-          effectivePublishedAt: { $ifNull: ['$updatedAt', '$scheduledTime'] },
+          effectivePublishedAt: EFFECTIVE_PUBLISHED_AT_EXPR,
         },
       },
       {
@@ -1814,6 +1912,16 @@ export async function getDashboardMetrics(params: {
         },
       },
     ]),
+    PostLog.find({
+      ...postFilter,
+      $or: [
+        { scheduledTime: { $gte: sevenDayStart, $lt: sevenDayEnd } },
+        { status: 'Published', publishedAt: { $gte: sevenDayStart, $lt: sevenDayEnd } },
+        { status: 'Published', publishedAt: null, updatedAt: { $gte: sevenDayStart } },
+      ],
+    })
+      .select('status scheduledTime publishedAt mediaPurgedAt updatedAt')
+      .lean(),
     InteractionLog.aggregate<{ _id: string; count: number }>([
       { $match: interactionFilter },
       { $group: { _id: '$type', count: { $sum: 1 } } },
@@ -1834,6 +1942,43 @@ export async function getDashboardMetrics(params: {
       .limit(5)
       .lean(),
   ]);
+
+  const totalSets = dayWindows.map(() => new Set<string>());
+  const publishedSets = dayWindows.map(() => new Set<string>());
+  for (const row of sevenDayRows) {
+    const id = String(row._id);
+    const schedMs = row.scheduledTime ? new Date(row.scheduledTime).getTime() : NaN;
+    if (Number.isFinite(schedMs)) {
+      for (let i = 0; i < dayWindows.length; i += 1) {
+        if (schedMs >= dayWindows[i].start.getTime() && schedMs < dayWindows[i].end.getTime()) {
+          totalSets[i].add(id);
+          break;
+        }
+      }
+    }
+    if (row.status === 'Published') {
+      const effDate =
+        row.publishedAt ??
+        (row.mediaPurgedAt ? row.scheduledTime : row.updatedAt ?? row.scheduledTime);
+      const effMs = effDate ? new Date(effDate).getTime() : NaN;
+      if (Number.isFinite(effMs)) {
+        for (let i = 0; i < dayWindows.length; i += 1) {
+          if (effMs >= dayWindows[i].start.getTime() && effMs < dayWindows[i].end.getTime()) {
+            publishedSets[i].add(id);
+            totalSets[i].add(id);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  const last7DaysSeries = dayWindows.map((win, idx) => ({
+    dateKey: win.dateKey,
+    label: win.label,
+    total: totalSets[idx].size,
+    published: publishedSets[idx].size,
+  }));
 
   const facetRow = publishedFormatFacets[0];
   const publishedByFormat = {
@@ -1883,6 +2028,7 @@ export async function getDashboardMetrics(params: {
   return {
     counts,
     publishedByFormat,
+    last7DaysSeries,
     successRatePercent,
     interactions: {
       total: comments + messages,

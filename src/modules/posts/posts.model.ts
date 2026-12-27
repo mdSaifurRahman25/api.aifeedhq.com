@@ -45,6 +45,7 @@ export interface IPostLog extends Document {
   usedTtsVoice?: string;
   generationCostUsd: number;
   costIsEstimated: boolean;
+  publishedAt?: Date | null;
   mediaPurgedAt: Date | null;
   createdAt: Date;
   updatedAt: Date;
@@ -94,6 +95,7 @@ const postLogSchema = new Schema<IPostLog>(
     usedTtsVoice: { type: String, default: '' },
     generationCostUsd: { type: Number, default: 0 },
     costIsEstimated: { type: Boolean, default: true },
+    publishedAt: { type: Date, default: null, index: true },
     mediaPurgedAt: { type: Date, default: null },
   },
   {

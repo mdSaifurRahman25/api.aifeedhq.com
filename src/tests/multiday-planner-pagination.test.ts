@@ -527,3 +527,187 @@ test('30-day (180-post) zero-repeat AI schedule + DB topic history + 180-post bu
     else process.env.AI_TEXT_PROVIDER = prevAiProvider;
   }
 });
+
+test('Dashboard today/7-day metrics ignore purged media updatedAt & logs date/format dropdown filters work', async () => {
+  const user = await signUpTestUser('datefilter');
+  const meRes = await apiRequest<{
+    ok: boolean;
+    data: { tenants: Array<{ id: string }> };
+  }>('/api/v1/me', { cookie: user.cookie });
+  assert.equal(meRes.status, 200);
+  const tenantId = meRes.json.data.tenants[0].id;
+  createdTenantIds.push(tenantId);
+
+  const wsRes = await apiRequest<{ ok: boolean; data: { workspace: { id: string } } }>(
+    '/api/v1/workspaces',
+    {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        name: 'Filter Workspace',
+        aiBrainText: 'Tech productivity tips.',
+        aiBrainSource: 'in_app',
+      },
+    },
+  );
+  assert.equal(wsRes.status, 201);
+  const workspaceId = wsRes.json.data.workspace.id;
+
+  const chRes = await apiRequest<{ ok: boolean; data: { channel: { id: string } } }>(
+    '/api/v1/channels/connect/facebook',
+    {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        externalAccountId: `fb-filter-${runTag}`,
+        displayName: 'Filter Page',
+        accessToken: 'mock-fb-token',
+      },
+    },
+  );
+  assert.equal(chRes.status, 201);
+  const channelId = chRes.json.data.channel.id;
+
+  const now = new Date();
+  const todayNoon = new Date(
+    Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 12, 0, 0),
+  );
+  const yesterdayNoon = new Date(todayNoon.getTime() - 24 * 60 * 60 * 1000);
+  const tomorrowNoon = new Date(todayNoon.getTime() + 24 * 60 * 60 * 1000);
+
+  // 1) Legacy Reel published yesterday, whose media was purged today (simulating updatedAt bumped to today)
+  await PostLog.create({
+    tenantId,
+    userId: user.id,
+    workspaceId,
+    channelId,
+    platform: 'facebook',
+    fbPageId: `fb-filter-${runTag}`,
+    postId: `PURGED-OLD-${runTag}`,
+    postType: 'Reel',
+    topic: 'Yesterday Purged Reel Topic',
+    scheduledTime: yesterdayNoon,
+    mediaPurgedAt: todayNoon,
+    status: 'Published',
+  });
+
+  // 2) Actually published Text post today
+  await PostLog.create({
+    tenantId,
+    userId: user.id,
+    workspaceId,
+    channelId,
+    platform: 'facebook',
+    fbPageId: `fb-filter-${runTag}`,
+    postId: `PUB-TODAY-${runTag}`,
+    postType: 'Text',
+    topic: 'Today Text Published Topic',
+    scheduledTime: todayNoon,
+    publishedAt: todayNoon,
+    status: 'Published',
+  });
+
+  // 3) Queued Image post for tomorrow
+  await PostLog.create({
+    tenantId,
+    userId: user.id,
+    workspaceId,
+    channelId,
+    platform: 'facebook',
+    fbPageId: `fb-filter-${runTag}`,
+    postId: `QUEUED-TOMORROW-${runTag}`,
+    postType: 'Image',
+    topic: 'Tomorrow Queued Image Topic',
+    scheduledTime: tomorrowNoon,
+    status: 'QUEUED',
+  });
+
+  const metricsRes = await apiRequest<{
+    ok: boolean;
+    data: {
+      publishedByFormat: {
+        today: { total: number; Reel: number; Text: number };
+        yesterday: { total: number; Reel: number };
+      };
+      last7DaysSeries: Array<{ dateKey: string; total: number; published: number }>;
+    };
+  }>(`/api/v1/posts/metrics?workspaceId=${workspaceId}`, {
+    cookie: user.cookie,
+    tenantId,
+  });
+  assert.equal(metricsRes.status, 200, metricsRes.rawText);
+  assert.equal(metricsRes.json.data.publishedByFormat.today.Reel, 0);
+  assert.equal(metricsRes.json.data.publishedByFormat.today.Text, 1);
+  assert.equal(metricsRes.json.data.publishedByFormat.yesterday.Reel, 1);
+  assert.equal(metricsRes.json.data.last7DaysSeries.length, 7);
+  const todayPoint = metricsRes.json.data.last7DaysSeries[6];
+  const yesterdayPoint = metricsRes.json.data.last7DaysSeries[5];
+  assert.equal(todayPoint.published, 1);
+  assert.equal(yesterdayPoint.published, 1);
+
+  const todayLogs = await apiRequest<{
+    ok: boolean;
+    data: { logs: Array<{ topic: string; postType: string }> };
+  }>(`/api/v1/logs/posts?workspaceId=${workspaceId}&datePreset=today&postType=Text`, {
+    cookie: user.cookie,
+    tenantId,
+  });
+  assert.equal(todayLogs.status, 200);
+  assert.equal(todayLogs.json.data.logs.length, 1);
+  assert.equal(todayLogs.json.data.logs[0].topic, 'Today Text Published Topic');
+
+  const tomorrowLogs = await apiRequest<{
+    ok: boolean;
+    data: { logs: Array<{ topic: string }> };
+  }>(`/api/v1/logs/posts?workspaceId=${workspaceId}&datePreset=tomorrow`, {
+    cookie: user.cookie,
+    tenantId,
+  });
+  assert.equal(tomorrowLogs.status, 200);
+  assert.equal(tomorrowLogs.json.data.logs.length, 1);
+  assert.equal(tomorrowLogs.json.data.logs[0].topic, 'Tomorrow Queued Image Topic');
+
+  await InteractionLog.create([
+    {
+      tenantId,
+      userId: user.id,
+      workspaceId,
+      channelId,
+      platform: 'facebook',
+      type: 'comment',
+      senderId: 's1',
+      senderName: 'Today Commenter',
+      userText: 'Today msg',
+      aiReplyText: 'Reply today',
+      timestamp: todayNoon,
+    },
+    {
+      tenantId,
+      userId: user.id,
+      workspaceId,
+      channelId,
+      platform: 'facebook',
+      type: 'message',
+      senderId: 's2',
+      senderName: 'Yesterday Sender',
+      userText: 'Yesterday msg',
+      aiReplyText: 'Reply yesterday',
+      timestamp: yesterdayNoon,
+    },
+  ]);
+
+  const inboxToday = await apiRequest<{
+    ok: boolean;
+    data: { logs: Array<{ senderName: string }>; counts: { all: number; comment: number; message: number } };
+  }>(`/api/v1/logs/interactions?workspaceId=${workspaceId}&datePreset=today`, {
+    cookie: user.cookie,
+    tenantId,
+  });
+  assert.equal(inboxToday.status, 200);
+  assert.equal(inboxToday.json.data.logs.length, 1);
+  assert.equal(inboxToday.json.data.logs[0].senderName, 'Today Commenter');
+  assert.equal(inboxToday.json.data.counts.all, 1);
+});

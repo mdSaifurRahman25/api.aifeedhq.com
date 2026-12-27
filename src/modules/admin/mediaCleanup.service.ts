@@ -491,6 +491,7 @@ export async function runMediaRetentionCleanup(options: {
             mediaPurgedAt: now,
           },
         },
+        { timestamps: false },
       );
     }
 

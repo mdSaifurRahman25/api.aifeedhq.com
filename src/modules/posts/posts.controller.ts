@@ -546,6 +546,15 @@ export async function getPostLogsHandler(req: Request, res: Response): Promise<v
       typeof req.query.channelId === 'string' ? req.query.channelId : undefined;
     const status =
       typeof req.query.status === 'string' ? req.query.status : undefined;
+    const postType =
+      typeof req.query.postType === 'string' ? req.query.postType : undefined;
+    const datePreset =
+      typeof req.query.datePreset === 'string' ? req.query.datePreset : undefined;
+    const date = typeof req.query.date === 'string' ? req.query.date : undefined;
+    const dateFrom =
+      typeof req.query.dateFrom === 'string' ? req.query.dateFrom : undefined;
+    const dateTo =
+      typeof req.query.dateTo === 'string' ? req.query.dateTo : undefined;
     const search =
       typeof req.query.search === 'string' ? req.query.search : undefined;
     const sort = req.query.sort === 'upcoming' ? 'upcoming' : 'latest';
@@ -555,6 +564,12 @@ export async function getPostLogsHandler(req: Request, res: Response): Promise<v
       workspaceId,
       channelId,
       status,
+      postType,
+      datePreset,
+      date,
+      dateFrom,
+      dateTo,
+      timeZone: extractRequestTimeZone(req),
       search,
       sort,
       page,
