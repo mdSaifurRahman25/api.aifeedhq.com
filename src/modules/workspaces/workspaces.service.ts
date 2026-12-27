@@ -238,7 +238,7 @@ export async function resolveWorkspaceBrainContent(
   if (useInApp) {
     if (!inAppText) {
       throw new AppError(
-        'AI Brain is empty. Open Channels & Settings and write your brand instructions in the AI Brain box.',
+        'AI Brain is empty. Open Settings → AI Brain and add your brand instructions first.',
         400,
         'VALIDATION_ERROR',
       );
@@ -421,6 +421,9 @@ export async function createWorkspace(
     autoPostEnabled: fields.autoPostEnabled ?? false,
     autoCommentReplyEnabled: fields.autoCommentReplyEnabled ?? false,
     autoInboxReplyEnabled: fields.autoInboxReplyEnabled ?? false,
+    voiceMode: fields.voiceMode ?? 'platform_default',
+    selectedPlatformVoiceId: fields.selectedPlatformVoiceId ?? '',
+    selectedPlatformVoiceName: fields.selectedPlatformVoiceName ?? '',
   });
   await syncLegacyFacebookChannelFromWorkspace(created);
   return created;

@@ -632,7 +632,7 @@ export async function handleMetaOAuthCallback(params: {
 
   const frontendBase = getAllowedOrigins()[0] || 'http://localhost:3000';
   return {
-    redirectUrl: `${frontendBase}/settings?oauth=${params.platform}&connected=${connectedCount}`,
+    redirectUrl: `${frontendBase}/settings/channels?oauth=${params.platform}&connected=${connectedCount}`,
     connectedCount,
   };
 }
@@ -859,7 +859,7 @@ export async function handleExternalSocialOAuthCallback(params: {
       refreshToken: tokenJson.refresh_token,
     });
 
-    return { redirectUrl: `${frontendBase}/settings?oauth=linkedin&connected=1` };
+    return { redirectUrl: `${frontendBase}/settings/channels?oauth=linkedin&connected=1` };
   }
 
   if (params.platform === 'pinterest') {
@@ -914,7 +914,7 @@ export async function handleExternalSocialOAuthCallback(params: {
       refreshToken: tokenJson.refresh_token,
     });
 
-    return { redirectUrl: `${frontendBase}/dashboard?oauth=pinterest&connected=1` };
+    return { redirectUrl: `${frontendBase}/settings/channels?oauth=pinterest&connected=1` };
   }
 
   if (params.platform === 'tiktok') {
@@ -964,7 +964,7 @@ export async function handleExternalSocialOAuthCallback(params: {
       refreshToken: tokenJson.refresh_token,
     });
 
-    return { redirectUrl: `${frontendBase}/dashboard?oauth=tiktok&connected=1` };
+    return { redirectUrl: `${frontendBase}/settings/channels?oauth=tiktok&connected=1` };
   }
 
   // X (Twitter) OAuth 2.0 PKCE exchange
@@ -1017,7 +1017,7 @@ export async function handleExternalSocialOAuthCallback(params: {
     refreshToken: tokenJson.refresh_token,
   });
 
-  return { redirectUrl: `${frontendBase}/dashboard?oauth=x&connected=1` };
+  return { redirectUrl: `${frontendBase}/settings/channels?oauth=x&connected=1` };
 }
 
 /**

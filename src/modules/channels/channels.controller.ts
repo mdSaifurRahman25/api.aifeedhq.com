@@ -145,7 +145,7 @@ export async function oauthCallbackHandler(req: Request, res: Response): Promise
   } catch (err) {
     const frontendBase = getAllowedOrigins()[0] || 'http://localhost:3000';
     const msg = err instanceof Error ? err.message : 'OAuth failed';
-    res.redirect(`${frontendBase}/dashboard?oauth_error=${encodeURIComponent(msg)}`);
+    res.redirect(`${frontendBase}/settings/channels?oauth_error=${encodeURIComponent(msg)}`);
   }
 }
 

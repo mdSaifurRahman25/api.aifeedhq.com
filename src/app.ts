@@ -49,6 +49,8 @@ export function createApp(): Express {
     }),
   );
 
+  // Mount explicit custom auth endpoints before Better Auth catch-all so legacy /api/auth/* paths resolve cleanly.
+  app.use('/api', authRouter);
   // Mount Better Auth handler before express.json() so it can consume raw request streams.
   app.all('/api/auth/*splat', toNodeHandler(auth));
 
