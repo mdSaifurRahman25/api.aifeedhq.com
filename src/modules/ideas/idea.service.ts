@@ -12,6 +12,7 @@ import { saveUploadedStudioMedia } from '../content/content.service.js';
 import {
   ChatMessage,
   runTextCompletion,
+  sanitizeSocialPlainText,
 } from '../content/textGenerator.service.js';
 import { assertContentPolicyAllowed } from '../moderation/contentPolicy.service.js';
 import { PostType } from '../posts/posts.model.js';
@@ -463,16 +464,32 @@ export async function sendIdeaChatTurn(params: {
   const completion = await runTextCompletion(chatMessages, { timeoutMs: 45_000 });
   const parsed = safeParseJson<StrategistLlmJson>(completion.content);
 
-  const assistantReply = parsed?.reply?.trim() || completion.content.trim();
+function sanitizeChatReplyPreserveBold(raw: string): string {
+  if (!raw) return '';
+  return raw
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n/g, '\n')
+    .replace(/^[ \t]*#{1,6}[ \t]+(.+)$/gm, '**$1**')
+    .replace(/^[ \t]*\*[ \t]+/gm, '• ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+  const rawReply = parsed?.reply?.trim() || completion.content.trim();
+  const assistantReply = sanitizeChatReplyPreserveBold(rawReply);
   const critiquePoints = Array.isArray(parsed?.critiquePoints)
-    ? parsed!.critiquePoints.map((c) => String(c).trim()).filter(Boolean).slice(0, 4)
+    ? parsed!.critiquePoints
+        .map((c) => sanitizeSocialPlainText(String(c || '')))
+        .filter(Boolean)
+        .slice(0, 4)
     : [];
   const suggestedAngles: IIdeaSuggestedAngle[] = Array.isArray(parsed?.suggestedAngles)
     ? parsed!.suggestedAngles
         .map((a) => ({
-          title: String(a.title || '').trim(),
+          title: sanitizeSocialPlainText(String(a.title || '')),
           format: normalizeFormat(a.format),
-          hook: String(a.hook || '').trim(),
+          hook: sanitizeSocialPlainText(String(a.hook || '')),
         }))
         .filter((a) => a.title)
         .slice(0, 3)
@@ -502,15 +519,18 @@ export async function sendIdeaChatTurn(params: {
   if (parsed?.summaryDraft) {
     const sd = parsed.summaryDraft;
     session.latestSummaryDraft = {
-      title: String(sd.title || session.title || effectiveMessage).trim().slice(0, 160),
-      topic: String(sd.topic || effectiveMessage).trim().slice(0, 300),
-      hook: String(sd.hook || '').trim(),
+      title: sanitizeSocialPlainText(String(sd.title || session.title || effectiveMessage)).slice(0, 160),
+      topic: sanitizeSocialPlainText(String(sd.topic || effectiveMessage)).slice(0, 300),
+      hook: sanitizeSocialPlainText(String(sd.hook || '')),
       keyPoints: Array.isArray(sd.keyPoints)
-        ? sd.keyPoints.map((k) => String(k).trim()).filter(Boolean).slice(0, 8)
+        ? sd.keyPoints
+            .map((k) => sanitizeSocialPlainText(String(k || '')))
+            .filter(Boolean)
+            .slice(0, 8)
         : [],
-      targetAngle: String(sd.targetAngle || '').trim(),
+      targetAngle: sanitizeSocialPlainText(String(sd.targetAngle || '')),
       recommendedFormat: normalizeFormat(sd.recommendedFormat),
-      notes: String(sd.notes || '').trim(),
+      notes: sanitizeSocialPlainText(String(sd.notes || '')),
       researchSources: mergedSources,
     };
     if (session.latestSummaryDraft.title) {
