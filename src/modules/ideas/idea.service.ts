@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { consumeRateLimit } from '../../config/redis.js';
+import { claimDistributedKeyOnce, consumeRateLimit } from '../../config/redis.js';
 import { AppError } from '../../core/errors.js';
 import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
 import { Subscription } from '../billing/billing.model.js';
@@ -725,6 +725,21 @@ export async function finalizeAndSaveIdeaBrief(params: {
 
   assertContentPolicyAllowed({ topic, title, caption: `${hook}\n${keyPoints.join('\n')}` });
 
+  // Dedupe rapid double-save from the same session + title + topic
+  if (session) {
+    const existingRecent = await IdeaBrief.findOne({
+      tenantId: params.tenantId,
+      workspaceId: workspace._id.toString(),
+      sessionId: session._id.toString(),
+      title,
+      topic,
+      createdAt: { $gte: new Date(Date.now() - 10 * 60 * 1000) },
+    });
+    if (existingRecent) {
+      return existingRecent;
+    }
+  }
+
   const brief = await IdeaBrief.create({
     tenantId: params.tenantId,
     userId: params.userId,
@@ -856,6 +871,7 @@ export async function launchIdeaBriefToQueue(params: {
   scheduledTime?: Date;
   slideCount?: number;
   visualMode?: VideoVisualMode;
+  idempotencyKey?: string;
 }): Promise<{
   brief: IIdeaBrief;
   postType: PostType;
@@ -865,6 +881,16 @@ export async function launchIdeaBriefToQueue(params: {
 }> {
   if (!Array.isArray(params.channelIds) || params.channelIds.length === 0) {
     throw new AppError('Select at least one connected social channel to queue.', 400, 'VALIDATION_ERROR');
+  }
+
+  if (params.idempotencyKey?.trim()) {
+    const claimed = await claimDistributedKeyOnce(
+      `ideas:launch:${params.tenantId}:${params.idempotencyKey.trim()}`,
+      300,
+    );
+    if (!claimed) {
+      throw new AppError('This Idea Brief launch is already queued.', 409, 'CONFLICT');
+    }
   }
 
   const brief = await getIdeaBriefById({ tenantId: params.tenantId, briefId: params.briefId });

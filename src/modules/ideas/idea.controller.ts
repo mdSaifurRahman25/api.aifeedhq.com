@@ -200,6 +200,7 @@ export async function launchIdeaBriefHandler(req: Request, res: Response): Promi
       scheduledTime?: string;
       slideCount?: number;
       visualMode?: VideoVisualMode;
+      idempotencyKey?: string;
     };
     const result = await launchIdeaBriefToQueue({
       tenantId: req.tenant!.id,
@@ -211,6 +212,7 @@ export async function launchIdeaBriefHandler(req: Request, res: Response): Promi
       scheduledTime: body.scheduledTime ? new Date(body.scheduledTime) : undefined,
       slideCount: body.slideCount,
       visualMode: body.visualMode,
+      idempotencyKey: body.idempotencyKey,
     });
     sendApiSuccess(req, res, result, 201);
   } catch (err) {

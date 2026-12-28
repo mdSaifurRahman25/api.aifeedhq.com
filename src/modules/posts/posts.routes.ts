@@ -3,6 +3,7 @@ import { rateLimitByTenant } from '../../middleware/rateLimit.js';
 import { requireAuth } from '../../middleware/requireAuth.js';
 import { requireTenantContext } from '../../middleware/requireTenant.js';
 import {
+  bulkDeletePostsHandler,
   cancelQueuedPostHandler,
   generateMotionScriptsHandler,
   generatePostPreviewHandler,
@@ -78,6 +79,7 @@ postsRouter.post(
   rateLimitByTenant({ keyPrefix: 'posts-sync', limit: 20, windowSeconds: 60 }),
   syncPostsHandler,
 );
+postsRouter.post('/bulk-delete', bulkDeletePostsHandler);
 postsRouter.post('/:postLogId/retry-comments', retryFollowUpCommentsHandler);
 postsRouter.patch('/:postLogId', updateQueuedPostHandler);
 postsRouter.delete('/:postLogId', cancelQueuedPostHandler);

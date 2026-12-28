@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import mongoose from 'mongoose';
+import { claimDistributedKeyOnce } from '../../config/redis.js';
 import {
   assertChannelSupportsPostType,
   getSocialChannelAdapter,
@@ -245,9 +246,25 @@ export async function scheduleBulkInAppPosts(params: {
   workspaceId: string;
   channelIds: string[];
   items: BulkScheduleItemInput[];
+  idempotencyKey?: string;
 }): Promise<IPostLog[]> {
   if (!mongoose.Types.ObjectId.isValid(params.workspaceId)) {
     throw new AppError('Invalid workspaceId', 400, 'VALIDATION_ERROR');
+  }
+
+  const cleanIdemKey = params.idempotencyKey?.trim();
+  if (cleanIdemKey) {
+    const claimed = await claimDistributedKeyOnce(
+      `posts:idem:${params.tenantId}:${cleanIdemKey}`,
+      600,
+    );
+    if (!claimed) {
+      throw new AppError(
+        'This post batch was already submitted. Duplicate request skipped.',
+        409,
+        'CONFLICT',
+      );
+    }
   }
 
   const uniqueChannelIds = Array.from(
@@ -330,6 +347,31 @@ export async function scheduleBulkInAppPosts(params: {
     return { mediaPath: safeMediaPath, mediaUrl: safeMediaUrl, mediaUrls: safeMediaUrls };
   };
 
+  // Duplicate Slot Guard: prevent double-queuing identical (channelId, postType, topic, scheduledTime ±60s)
+  const timesMs = params.items.map((it) => (it.scheduledTime || new Date()).getTime());
+  const minWindow = new Date(Math.min(...timesMs) - 60_000);
+  const maxWindow = new Date(Math.max(...timesMs) + 60_000);
+  const existingNearDocs = await PostLog.find({
+    tenantId: params.tenantId,
+    channelId: { $in: uniqueChannelIds },
+    status: { $in: ['QUEUED', 'Scheduled', 'Processing', 'Published'] },
+    scheduledTime: { $gte: minWindow, $lte: maxWindow },
+  })
+    .select('channelId postType topic scheduledTime')
+    .lean();
+
+  const seenSlots: Array<{
+    channelId: string;
+    postType: PostType;
+    topicNorm: string;
+    timeMs: number;
+  }> = existingNearDocs.map((d) => ({
+    channelId: String(d.channelId || ''),
+    postType: d.postType,
+    topicNorm: String(d.topic || '').trim().toLowerCase(),
+    timeMs: new Date(d.scheduledTime).getTime(),
+  }));
+
   const docsToInsert: Array<Record<string, unknown>> = [];
   for (const item of params.items) {
     const safeMedia = await validatePostMediaInput(item);
@@ -342,13 +384,34 @@ export async function scheduleBulkInAppPosts(params: {
       item.followUpCommentCount,
       followUpComments.length,
     );
+    const itemTime = item.scheduledTime || new Date();
+    const itemTimeMs = itemTime.getTime();
+    const topicNorm = item.topic.trim().toLowerCase();
+
     for (const channel of orderedChannels) {
+      const channelIdStr = channel._id.toString();
+      const isDuplicateSlot = seenSlots.some(
+        (s) =>
+          s.channelId === channelIdStr &&
+          s.postType === item.postType &&
+          s.topicNorm === topicNorm &&
+          Math.abs(s.timeMs - itemTimeMs) <= 60_000,
+      );
+      if (isDuplicateSlot) continue;
+
+      seenSlots.push({
+        channelId: channelIdStr,
+        postType: item.postType,
+        topicNorm,
+        timeMs: itemTimeMs,
+      });
+
       const postId = `APP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
       docsToInsert.push({
         tenantId: params.tenantId,
         userId: params.userId,
         workspaceId: params.workspaceId,
-        channelId: channel._id.toString(),
+        channelId: channelIdStr,
         platform: channel.platform,
         fbPageId: channel.externalAccountId,
         postId,
@@ -362,13 +425,21 @@ export async function scheduleBulkInAppPosts(params: {
         studioPayload: item.studioPayload || null,
         followUpCommentCount,
         followUpComments: followUpComments.map((c) => ({ ...c })),
-        scheduledTime: item.scheduledTime || new Date(),
+        scheduledTime: itemTime,
         status: 'QUEUED',
         workerLockOwner: '',
         workerLockUntil: null,
         attemptCount: 0,
       });
     }
+  }
+
+  if (docsToInsert.length === 0) {
+    throw new AppError(
+      'These exact posts are already queued or scheduled for those time slots.',
+      409,
+      'CONFLICT',
+    );
   }
 
   const createdJobs = (await PostLog.insertMany(docsToInsert, { ordered: true })) as unknown as IPostLog[];
@@ -991,13 +1062,35 @@ export async function updateQueuedInAppPost(params: {
   return job;
 }
 
+async function refundQueuedStudioCreditsIfApplicable(
+  tenantId: string,
+  job: Pick<IPostLog, 'status' | 'userId' | 'studioPayload' | 'postType'>,
+): Promise<number> {
+  if (job.status !== 'QUEUED' || !job.studioPayload || typeof job.studioPayload !== 'object') {
+    return 0;
+  }
+  const payload = job.studioPayload as { creditDebitKey?: unknown; creditsCharged?: unknown };
+  const debitKey = typeof payload.creditDebitKey === 'string' ? payload.creditDebitKey.trim() : '';
+  const charged = Number(payload.creditsCharged) || 0;
+  if (!debitKey || charged <= 0) return 0;
+
+  const refunded = await refundTenantCredits({
+    tenantId,
+    userId: job.userId || '',
+    originalIdempotencyKey: debitKey,
+    reason: `Refunded ${charged} credit(s) after cancelling queued ${job.postType} post before rendering.`,
+  }).catch(() => false);
+  return refunded ? charged : 0;
+}
+
 /**
- * Cancels/removes a `QUEUED` or `Failed` post job scoped to the active tenant.
+ * Cancels/removes a `QUEUED` or `Failed` post job scoped to the active tenant,
+ * refunding unused credits when cancelling an unrendered QUEUED studio video job.
  */
 export async function cancelQueuedInAppPost(params: {
   tenantId: string;
   postLogId: string;
-}): Promise<void> {
+}): Promise<{ refundedCredits: number }> {
   if (!mongoose.Types.ObjectId.isValid(params.postLogId)) {
     throw new AppError('Invalid postLogId', 400, 'VALIDATION_ERROR');
   }
@@ -1014,7 +1107,57 @@ export async function cancelQueuedInAppPost(params: {
     );
   }
 
+  const refundedCredits = await refundQueuedStudioCreditsIfApplicable(params.tenantId, job);
   await PostLog.deleteOne({ _id: job._id, tenantId: params.tenantId });
+  return { refundedCredits };
+}
+
+/**
+ * Bulk deletes `QUEUED` and/or `Failed` post logs for a tenant, auto-refunding any
+ * unrendered `QUEUED` studio video jobs.
+ */
+export async function bulkDeleteQueuedOrFailedPosts(params: {
+  tenantId: string;
+  postLogIds?: string[];
+  workspaceId?: string;
+  statusFilter?: 'QUEUED' | 'Failed' | 'ALL_REMOVABLE';
+}): Promise<{ deletedCount: number; refundedCredits: number }> {
+  const filter: Record<string, unknown> = { tenantId: params.tenantId };
+  const validIds = Array.isArray(params.postLogIds)
+    ? params.postLogIds
+        .filter((id): id is string => typeof id === 'string')
+        .map((id) => id.trim())
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    : [];
+
+  if (validIds.length > 0) {
+    filter._id = { $in: validIds.slice(0, 200) };
+    filter.status = { $in: ['QUEUED', 'Failed'] };
+  } else {
+    if (params.workspaceId?.trim()) {
+      filter.workspaceId = params.workspaceId.trim();
+    }
+    if (params.statusFilter === 'QUEUED') filter.status = 'QUEUED';
+    else if (params.statusFilter === 'Failed') filter.status = 'Failed';
+    else filter.status = { $in: ['QUEUED', 'Failed'] };
+  }
+
+  const targets = await PostLog.find(filter).limit(200);
+  if (targets.length === 0) {
+    return { deletedCount: 0, refundedCredits: 0 };
+  }
+
+  let refundedCredits = 0;
+  for (const job of targets) {
+    refundedCredits += await refundQueuedStudioCreditsIfApplicable(params.tenantId, job);
+  }
+
+  const targetIds = targets.map((t) => t._id);
+  const res = await PostLog.deleteMany({ _id: { $in: targetIds }, tenantId: params.tenantId });
+  return {
+    deletedCount: res.deletedCount || 0,
+    refundedCredits,
+  };
 }
 
 /**

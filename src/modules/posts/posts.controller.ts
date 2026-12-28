@@ -3,6 +3,7 @@ import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors
 import { extractRequestTimeZone } from '../../core/timezone.js';
 import { PostType } from './posts.model.js';
 import {
+  bulkDeleteQueuedOrFailedPosts,
   cancelQueuedInAppPost,
   executeInstantPostJobs,
   generateInAppPostPreview,
@@ -73,6 +74,7 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
       followUpComments?: Array<string | { text?: string }>;
       scheduledTime?: string;
       publishNow?: boolean;
+      idempotencyKey?: string;
     };
 
     const channelIds = Array.isArray(body.channelIds)
@@ -102,6 +104,7 @@ export async function schedulePostHandler(req: Request, res: Response): Promise<
       userId: req.auth!.user.id,
       workspaceId: body.workspaceId,
       channelIds,
+      idempotencyKey: body.idempotencyKey,
       items: [
         {
           postType,
@@ -140,6 +143,7 @@ export async function scheduleBulkPostsHandler(
       workspaceId?: string;
       channelId?: string;
       channelIds?: string[];
+      idempotencyKey?: string;
       items?: Array<{
         postType?: PostType;
         topic?: string;
@@ -185,6 +189,7 @@ export async function scheduleBulkPostsHandler(
       userId: req.auth!.user.id,
       workspaceId: body.workspaceId,
       channelIds,
+      idempotencyKey: body.idempotencyKey,
       items: normalizedItems,
     });
 
@@ -522,13 +527,32 @@ export async function updateQueuedPostHandler(req: Request, res: Response): Prom
 export async function cancelQueuedPostHandler(req: Request, res: Response): Promise<void> {
   try {
     const postLogId = String(req.params.postLogId || '');
-    await cancelQueuedInAppPost({
+    const result = await cancelQueuedInAppPost({
       tenantId: req.tenant!.id,
       postLogId,
     });
-    sendApiSuccess(req, res, { deleted: true, id: postLogId });
+    sendApiSuccess(req, res, { deleted: true, id: postLogId, ...result });
   } catch (err) {
     sendControllerError(res, err, 'Failed to cancel post');
+  }
+}
+
+export async function bulkDeletePostsHandler(req: Request, res: Response): Promise<void> {
+  try {
+    const body = (req.body || {}) as {
+      postLogIds?: string[];
+      workspaceId?: string;
+      statusFilter?: 'QUEUED' | 'Failed' | 'ALL_REMOVABLE';
+    };
+    const result = await bulkDeleteQueuedOrFailedPosts({
+      tenantId: req.tenant!.id,
+      postLogIds: body.postLogIds,
+      workspaceId: body.workspaceId,
+      statusFilter: body.statusFilter,
+    });
+    sendApiSuccess(req, res, result);
+  } catch (err) {
+    sendControllerError(res, err, 'Failed to delete selected posts');
   }
 }
 
