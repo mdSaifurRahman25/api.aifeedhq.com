@@ -15,7 +15,11 @@ import {
   parseSourceImagesForOpenRouter,
   requestOpenRouterImage,
 } from './openrouterImage.service.js';
-import { AiConfigError } from './textGenerator.service.js';
+import {
+  AiConfigError,
+  extractEnglishVisualKeywords,
+  hasUsableEnglishVisualPrompt,
+} from './textGenerator.service.js';
 
 export type ImageProvider = 'runware' | 'openrouter' | 'gemini';
 export type ImageAspectRatio = '1:1' | '4:5' | '2:3' | '9:16' | '16:9';
@@ -24,6 +28,7 @@ export type ImageOutputFormat = 'PNG' | 'JPG' | 'WEBP';
 export interface PromptSanitizeOptions {
   isProprietary?: boolean;
   allowText?: boolean;
+  fallbackTopic?: string;
 }
 
 export interface GeneratedImageResult {
@@ -147,10 +152,15 @@ export function sanitizeImagePromptForDiffusion(
     .replace(/\s+/g, ' ')
     .trim();
 
-  const base =
-    cleaned.length >= 10
-      ? cleaned
-      : 'Dramatic high-contrast editorial visual scene, vivid saturated colors, expressive lighting, crisp 85mm depth of field';
+  const fallbackSubject = extractEnglishVisualKeywords(options?.fallbackTopic);
+  const resolvedFallbackSubject =
+    fallbackSubject.length >= 4
+      ? fallbackSubject
+      : 'modern business technology and digital workflow innovation';
+
+  const base = hasUsableEnglishVisualPrompt(cleaned)
+    ? cleaned
+    : `Clean modern 3D visual metaphor and sleek technology workspace objects representing ${resolvedFallbackSubject}, glowing digital interface elements, dramatic studio lighting, rich contrast, no random people portraits`;
 
   if (options?.allowText) {
     return base;
@@ -189,6 +199,7 @@ async function callSingleRunwareModel(params: {
   height: number;
   outputFormat?: ImageOutputFormat;
   allowText?: boolean;
+  fallbackTopic?: string;
   referenceImages?: string[];
 }): Promise<{ buffer: Buffer; costUsd: number; costIsEstimated: boolean }> {
   const defaults = MODEL_DEFAULTS_BY_ID.get(params.model);
@@ -198,6 +209,7 @@ async function callSingleRunwareModel(params: {
   const safePrompt = sanitizeImagePromptForDiffusion(params.prompt, {
     isProprietary: proprietary,
     allowText: params.allowText,
+    fallbackTopic: params.fallbackTopic,
   });
   const refs = (params.referenceImages || []).filter((r) => Boolean(r?.trim())).slice(0, 3);
   const taskPayload: Record<string, unknown> = {
@@ -291,7 +303,7 @@ async function generateWithRunware(
   prompt: string,
   aspectRatio: ImageAspectRatio,
   outputFormat: ImageOutputFormat = 'PNG',
-  options?: { allowText?: boolean; referenceImages?: string[] },
+  options?: { allowText?: boolean; fallbackTopic?: string; referenceImages?: string[] },
 ): Promise<{
   buffer: Buffer;
   model: string;
@@ -323,6 +335,7 @@ async function generateWithRunware(
         height,
         outputFormat,
         allowText: options?.allowText,
+        fallbackTopic: options?.fallbackTopic,
         referenceImages: options?.referenceImages,
       });
       return {
@@ -349,7 +362,7 @@ async function generateWithRunware(
 async function generateWithOpenRouterFallback(
   prompt: string,
   aspectRatio: ImageAspectRatio,
-  options?: { allowText?: boolean; referenceImages?: string[] },
+  options?: { allowText?: boolean; fallbackTopic?: string; referenceImages?: string[] },
 ): Promise<{
   buffer: Buffer;
   model: string;
@@ -369,6 +382,7 @@ async function generateWithOpenRouterFallback(
   const safePrompt = sanitizeImagePromptForDiffusion(prompt, {
     isProprietary: true,
     allowText: options?.allowText,
+    fallbackTopic: options?.fallbackTopic,
   });
   const sourceImages =
     options?.referenceImages && options.referenceImages.length > 0
@@ -459,6 +473,7 @@ export async function generateImage(params: {
   outputFilePath?: string;
   outputFormat?: ImageOutputFormat;
   allowText?: boolean;
+  fallbackTopic?: string;
   referenceImages?: string[];
 }): Promise<GeneratedImageResult> {
   const hasRunware = Boolean(process.env.RUNWARE_API_KEY?.trim());
@@ -490,6 +505,7 @@ export async function generateImage(params: {
     try {
       const res = await generateWithRunware(params.prompt, aspectRatio, requestedFormat, {
         allowText: params.allowText,
+        fallbackTopic: params.fallbackTopic,
         referenceImages: params.referenceImages,
       });
       activeProvider = 'runware';
@@ -509,6 +525,7 @@ export async function generateImage(params: {
     try {
       const res = await generateWithOpenRouterFallback(params.prompt, aspectRatio, {
         allowText: params.allowText,
+        fallbackTopic: params.fallbackTopic,
         referenceImages: params.referenceImages,
       });
       activeProvider = 'openrouter';
@@ -529,7 +546,12 @@ export async function generateImage(params: {
       activeProvider = 'gemini';
       actualFormat = 'PNG';
       usedModel = process.env.GEMINI_IMAGE_MODEL || 'imagen-3.0-generate-002';
-      imageBuffer = await generateWithGeminiImagen(params.prompt, aspectRatio);
+      const sanitizedGeminiPrompt = sanitizeImagePromptForDiffusion(params.prompt, {
+        isProprietary: true,
+        allowText: params.allowText,
+        fallbackTopic: params.fallbackTopic,
+      });
+      imageBuffer = await generateWithGeminiImagen(sanitizedGeminiPrompt, aspectRatio);
       costUsd = 0.03;
       costIsEstimated = true;
     } catch (gemErr) {

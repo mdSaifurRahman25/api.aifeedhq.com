@@ -312,13 +312,39 @@ export function sanitizeSocialPlainText(raw: string): string {
     .trim();
 }
 
-function buildSafeVisualFallbackPrompt(topic: string): string {
-  const asciiOnly = topic
-    .replace(/[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g, ' ')
+const NON_LATIN_SCRIPT_RE = /[\u0980-\u09FF\u0900-\u097F\u0600-\u06FF\u4E00-\u9FFF]+/g;
+
+/**
+ * Extracts readable ASCII/English visual terms from mixed-language text
+ * (stripping Bengali/Hindi/Arabic/CJK scripts and art-direction suffixes).
+ */
+export function extractEnglishVisualKeywords(raw?: string): string {
+  return (raw || '')
+    .replace(NON_LATIN_SCRIPT_RE, ' ')
+    .replace(/\b(?:Art direction|Color mood)\s*:[\s\S]*/gi, ' ')
+    .replace(/[^a-zA-Z0-9\s,&'/-]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const subject = asciiOnly.length >= 4 ? asciiOnly : 'modern business and finance growth';
-  return `Clean modern editorial photography and subtle 3D visual metaphor representing ${subject}, crisp studio lighting, high contrast, strictly no text, no words, no letters, no numbers, no charts, no watermark`;
+}
+
+/**
+ * Returns true only when `raw` contains an actual descriptive English visual prompt
+ * (at least 16 English chars and 3 real words), preventing Bengali scene text from collapsing
+ * into generic diffusion fallbacks.
+ */
+export function hasUsableEnglishVisualPrompt(raw?: string): boolean {
+  const english = extractEnglishVisualKeywords(raw);
+  const words = english.split(/\s+/).filter((w) => /[a-zA-Z]{2,}/.test(w));
+  return english.length >= 16 && words.length >= 3;
+}
+
+function buildSafeVisualFallbackPrompt(topic: string): string {
+  const asciiSubject = extractEnglishVisualKeywords(topic);
+  const subject =
+    asciiSubject.length >= 4
+      ? asciiSubject
+      : 'modern business technology and digital productivity';
+  return `Clean modern 3D isometric visual metaphor and sleek workspace objects representing ${subject}, crisp studio lighting, high contrast, strictly no text, no words, no letters, no numbers, no charts, no watermark, no random people portraits`;
 }
 
 function recoverPostPlanFromRaw(
@@ -439,7 +465,7 @@ export function enhanceVisualPromptWithArtDirection(params: {
   const styleDir =
     params.visualStyle && SOCIAL_STYLE_DIRECTIONS[params.visualStyle.trim()]
       ? SOCIAL_STYLE_DIRECTIONS[params.visualStyle.trim()]
-      : 'eye-catching high-contrast visual composition with expressive emotion, dramatic directional lighting, crisp focus, and rich saturated color';
+      : 'eye-catching high-contrast visual composition with dramatic directional lighting, crisp focus, and rich saturated color';
   parts.push(`Art direction: ${styleDir}`);
 
   const moodKey = (params.colorMood || '').trim().toLowerCase();
@@ -472,6 +498,28 @@ export function enhanceVisualPromptWithArtDirection(params: {
   return parts.filter(Boolean).join('. ');
 }
 
+function buildVisualDirectionSystemPrompt(
+  baseBrainPrompt: string,
+  globalImageBrain: string,
+): string {
+  if (!globalImageBrain.trim()) {
+    return baseBrainPrompt;
+  }
+  return [
+    baseBrainPrompt,
+    '',
+    '---',
+    'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (HIGH-IMPACT TOPIC-FIRST DIRECTION):',
+    '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
+    '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions.',
+    '- STORYTELLING & EMOTION RULE: Never generate boring empty wooden desks or generic calm flat-lays unless specifically asked. Feature a strong unmistakable hero subject with expressive action, dramatic directional lighting, and high visual contrast.',
+    '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain (explicit user/client instructions always take priority). Otherwise depict relevant objects/environments, male professionals, neutral hands, or powerful symbolic visuals.',
+    '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy-bank icons/illustrations. For saving money or education funds, depict clear glass coin jars, gold coins, safe boxes, books, graduation caps, or banking visuals instead.',
+    '- AUDIENCE FIT RULE: Whenever the scene includes people, currency, clothing, or everyday settings, naturally adapt them to the Client Workspace AI Brain target audience (unless client rules state otherwise).',
+    globalImageBrain,
+  ].join('\n');
+}
+
 /**
  * Generates structured Facebook post content (caption, image prompt, and/or video scenes)
  * strictly governed by the live Workspace AI Brain.
@@ -496,19 +544,7 @@ export async function generatePostPlan(params: {
     ? selectRotatedGlobalImageBrainSlice(rawGlobalImageBrain, params.postType)
     : '';
   const systemPrompt = globalImageBrain
-    ? [
-        baseBrainPrompt,
-        '',
-        '---',
-        'GLOBAL DEFAULT IMAGE & VISUAL BRAIN (HIGH-IMPACT TOPIC-FIRST DIRECTION):',
-        '- Apply these defaults when generating `imagePrompt` (Image / Story) or `scenes[].visualPrompt` (Carousel / Reel / Long_Video).',
-        '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority. NEVER override any client-specific colors, style, subjects, framing, or visual instructions.',
-        '- STORYTELLING & EMOTION RULE: Never generate boring empty wooden desks or generic calm flat-lays unless specifically asked. Feature a strong unmistakable hero subject with expressive emotion, action, dramatic directional lighting, and high visual contrast.',
-        '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested in the Post_Topic, Additional Instructions, or Client Workspace AI Brain (explicit user/client instructions always take priority). Otherwise depict men, fathers, male professionals, neutral hands, or powerful symbolic visuals.',
-        '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy-bank icons/illustrations. For saving money or education funds, depict clear glass coin jars, gold coins, safe boxes, books, graduation caps, or banking visuals instead.',
-        '- AUDIENCE FIT RULE: Whenever the scene includes people, currency, clothing, or everyday settings, naturally adapt them to the Client Workspace AI Brain target audience (unless client rules state otherwise).',
-        globalImageBrain,
-      ].join('\n')
+    ? buildVisualDirectionSystemPrompt(baseBrainPrompt, globalImageBrain)
     : rawGlobalTextBrain
       ? [
           baseBrainPrompt,
@@ -667,7 +703,9 @@ export async function generatePostPlan(params: {
   const enhancedImagePrompt =
     typeof parsed.imagePrompt === 'string' && parsed.imagePrompt.trim()
       ? enhanceVisualPromptWithArtDirection({
-          basePrompt: parsed.imagePrompt.trim(),
+          basePrompt: hasUsableEnglishVisualPrompt(parsed.imagePrompt)
+            ? parsed.imagePrompt.trim()
+            : buildSafeVisualFallbackPrompt(params.topic),
           visualStyle: params.visualStyle,
           colorMood: params.colorMood,
           headlineMode: params.headlineMode,
@@ -682,7 +720,8 @@ export async function generatePostPlan(params: {
         ...scene,
         visualPrompt: enhanceVisualPromptWithArtDirection({
           basePrompt:
-            typeof scene.visualPrompt === 'string' && scene.visualPrompt.trim()
+            typeof scene.visualPrompt === 'string' &&
+            hasUsableEnglishVisualPrompt(scene.visualPrompt)
               ? scene.visualPrompt.trim()
               : buildSafeVisualFallbackPrompt(params.topic),
           visualStyle: params.visualStyle,
@@ -714,48 +753,46 @@ export async function generatePostPlan(params: {
 }
 
 /**
- * Expands a Long_Video voiceover into a visual storyboard of `targetCount` distinct English image prompts
- * matching each spoken beat so visual pacing hits the user's configured images-per-minute target.
+ * Generates `targetCount` distinct, topic-grounded English image prompts matching each spoken beat
+ * for vertical (`Reel` 9:16) or widescreen (`Long_Video` 16:9) scenes.
  */
-export async function generateLongVideoVisualPrompts(params: {
+export async function generateVideoSceneVisualPrompts(params: {
+  postType: 'Reel' | 'Long_Video';
   brainContent: string;
   topic: string;
   beats: string[];
   existingPrompts?: string[];
 }): Promise<string[]> {
   const targetCount = Math.max(1, params.beats.length);
-  const existing = (params.existingPrompts || []).filter((p) => Boolean(p?.trim()));
+  const existing = (params.existingPrompts || [])
+    .map((p) => (typeof p === 'string' ? p.trim() : ''))
+    .filter((p) => hasUsableEnglishVisualPrompt(p));
   if (existing.length >= targetCount) {
     return existing.slice(0, targetCount);
   }
 
-  const baseBrain = buildSystemPrompt(params.brainContent);
-  const rawGlobalImageBrain = await getActiveGlobalImageBrain();
+  const baseBrain = params.brainContent.trim() || `Topic context: ${params.topic}`;
+  const rawGlobalImageBrain = await getActiveGlobalImageBrain().catch(() => '');
   const globalImageBrain = selectRotatedGlobalImageBrainSlice(
     rawGlobalImageBrain,
-    'Long_Video',
+    params.postType,
   );
-  const systemPrompt = [
-    baseBrain,
-    '',
-    '---',
-    'GLOBAL DEFAULT IMAGE & VISUAL BRAIN:',
-    '- STRICT PRIORITY RULE: The Client Workspace AI Brain above ALWAYS takes priority.',
-    '- NO UNSOLICITED WOMEN RULE: Do NOT depict women or girls randomly unless explicitly requested.',
-    '- STRICTLY NO PIG OR PIGGY-BANK RULE: NEVER depict pigs, hogs, piglets, swine, or pig-shaped piggy banks.',
-    '- AUDIENCE FIT RULE: Naturally adapt people, clothing, currency, and everyday settings to the client target audience.',
-    globalImageBrain,
-  ].join('\n');
+  const systemPrompt = buildVisualDirectionSystemPrompt(baseBrain, globalImageBrain);
 
   const numberedBeats = params.beats
     .map((beat, idx) => `${idx + 1}. ${beat.slice(0, 220)}`)
     .join('\n');
 
+  const framingLabel =
+    params.postType === 'Long_Video' ? '16:9 widescreen' : '9:16 vertical mobile';
+
   const userPrompt = [
     `Topic: ${params.topic}`,
-    `Create EXACTLY ${targetCount} distinct, non-repeating 16:9 widescreen English "visualPrompts" corresponding 1-for-1 to the ${targetCount} spoken beats below.`,
+    `Create EXACTLY ${targetCount} distinct, non-repeating ${framingLabel} English "visualPrompts" corresponding 1-for-1 to the ${targetCount} spoken beats below.`,
     'Rules:',
-    '- Each prompt must be vivid descriptive English with strong hero focus, varied settings/angles (no repetitive scenes), dramatic lighting, and crisp depth of field.',
+    '- Each prompt MUST be pure vivid descriptive ENGLISH (never Bengali or non-Latin words) directly depicting the concrete subject, technology, tools, workspace, or action of the Topic and beat.',
+    '- Feature unmistakable topic-relevant objects/environments (or relevant professionals only when natural to the beat—NEVER unrelated fashion portraits or unsolicited women).',
+    '- Vary camera angles and environments across beats (wide tech/workspace shot, close-up software/device interaction, collaborative meeting, symbolic 3D visual) with dramatic lighting and crisp depth of field.',
     '- Strictly NO embedded text, words, letters, numbers, watermarks, or pig/piggy-bank visuals.',
     '',
     numberedBeats,
@@ -776,7 +813,7 @@ export async function generateLongVideoVisualPrompts(params: {
     const rawList = Array.isArray(parsed.visualPrompts) ? parsed.visualPrompts : [];
     const cleaned = rawList
       .map((item) => (typeof item === 'string' ? item.trim() : ''))
-      .filter(Boolean)
+      .filter((prompt) => hasUsableEnglishVisualPrompt(prompt))
       .map((prompt) => enhanceVisualPromptWithArtDirection({ basePrompt: prompt }));
 
     if (cleaned.length >= targetCount) {
@@ -792,7 +829,7 @@ export async function generateLongVideoVisualPrompts(params: {
     return Array.from({ length: targetCount }, (_, i) => pool[i % pool.length]);
   } catch (err) {
     console.warn(
-      '[textGen:longVideoVisuals] Falling back to cycled visual prompts:',
+      '[textGen:videoSceneVisuals] Falling back to cycled visual prompts:',
       err instanceof Error ? err.message : err,
     );
     const pool =
@@ -801,6 +838,22 @@ export async function generateLongVideoVisualPrompts(params: {
         : [enhanceVisualPromptWithArtDirection({ basePrompt: buildSafeVisualFallbackPrompt(params.topic) })];
     return Array.from({ length: targetCount }, (_, i) => pool[i % pool.length]);
   }
+}
+
+/**
+ * Expands a Long_Video voiceover into a visual storyboard of `targetCount` distinct English image prompts
+ * matching each spoken beat so visual pacing hits the user's configured images-per-minute target.
+ */
+export async function generateLongVideoVisualPrompts(params: {
+  brainContent: string;
+  topic: string;
+  beats: string[];
+  existingPrompts?: string[];
+}): Promise<string[]> {
+  return generateVideoSceneVisualPrompts({
+    postType: 'Long_Video',
+    ...params,
+  });
 }
 
 /**
@@ -919,6 +972,7 @@ export interface MotionGraphicScenePlanItem {
   badge: string;
   headline: string;
   subtext: string;
+  visualPrompt?: string;
   metricValue?: string;
   narration: string;
   durationSec: number;
@@ -938,6 +992,7 @@ function normalizeMotionGraphicScenes(
         badge?: string;
         headline?: string;
         subtext?: string;
+        visualPrompt?: string;
         metricValue?: string;
         narration?: string;
         durationSec?: number;
@@ -955,6 +1010,9 @@ function normalizeMotionGraphicScenes(
         typeof sc.headline === 'string' && sc.headline.trim() ? sc.headline : topic,
       );
       const subtext = sanitizeSocialPlainText(typeof sc.subtext === 'string' ? sc.subtext : '');
+      const rawVisualPrompt = sanitizeSocialPlainText(
+        typeof sc.visualPrompt === 'string' ? sc.visualPrompt : '',
+      );
       const narration = sanitizeSocialPlainText(typeof sc.narration === 'string' ? sc.narration : '');
       const autoMatch = matchFinanceSceneForText(
         `${narration} ${headline} ${subtext}`,
@@ -977,6 +1035,9 @@ function normalizeMotionGraphicScenes(
         badge: sanitizeSocialPlainText(typeof sc.badge === 'string' && sc.badge.trim() ? sc.badge : `STEP 0${idx + 1}`),
         headline,
         subtext,
+        ...(hasUsableEnglishVisualPrompt(rawVisualPrompt)
+          ? { visualPrompt: rawVisualPrompt }
+          : {}),
         metricValue:
           typeof sc.metricValue === 'string' && sc.metricValue.trim()
             ? sanitizeSocialPlainText(sc.metricValue)
@@ -1013,7 +1074,7 @@ function normalizeMotionGraphicScenes(
 
 /**
  * Generates a spoken voiceover script + structured Kinetic Motion Graphics scenes
- * (badge, big stat/metric, punchy headline, takeaway subtext, and auto-matched 2D finance visuals).
+ * (badge, big stat/metric, punchy headline, takeaway subtext, English visualPrompt, and auto-matched 2D visuals).
  */
 export async function generateMotionGraphicsScript(params: {
   brainContent: string;
@@ -1021,13 +1082,16 @@ export async function generateMotionGraphicsScript(params: {
   instructions?: string;
   sceneCount?: number;
 }): Promise<ReelMotionScriptDraft> {
-  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const baseBrainPrompt = buildSystemPrompt(params.brainContent);
+  const rawGlobalImageBrain = await getActiveGlobalImageBrain().catch(() => '');
+  const globalImageBrain = selectRotatedGlobalImageBrainSlice(rawGlobalImageBrain, 'Reel');
+  const systemPrompt = buildVisualDirectionSystemPrompt(baseBrainPrompt, globalImageBrain);
   const count =
     typeof params.sceneCount === 'number' && params.sceneCount > 0
       ? Math.min(20, Math.max(2, Math.round(params.sceneCount)))
       : 8;
   const userPrompt = [
-    `Task: Design a ${count}-card rapid-paced animated Motion Graphics explainer Reel (~5 seconds per card): spoken voiceover script, clean social caption, and ordered scenes paired with animated Central Library finance illustrations.`,
+    `Task: Design a ${count}-card rapid-paced animated Motion Graphics explainer Reel (~5 seconds per card): spoken voiceover script, clean social caption, and ordered scenes paired with animated Central Library illustrations and AI scene visual prompts.`,
     `Post_Topic: ${params.topic.trim()}`,
     `Target Scene Count: ${count}`,
     params.instructions?.trim()
@@ -1040,6 +1104,7 @@ export async function generateMotionGraphicsScript(params: {
     '  * `metricValue`: optional short eye-catching number/stat/figure (e.g. "50%", "৳৫,০০০", "3x", or "" when not applicable)',
     '  * `headline`: punchy 3-6 word animated card title (same language as voiceover, no hashtags/emojis)',
     '  * `subtext`: crisp 4-10 word takeaway line below the headline',
+    '  * `visualPrompt`: vivid 15-30 word pure ENGLISH AI image scene prompt illustrating the exact Topic & what `narration` says (concrete devices/workspace/tools/objects/action, strictly English only, NO Bengali/non-Latin words, NO baked text inside image, NO unsolicited women)',
     '  * `narration`: the exact short spoken sentence (~5s) heard while this card animates on screen',
     '  * `sceneVisualId`: pick the best matching ID (`fin-01`..`fin-80`) from the Global 2D Scene Library below matching what `narration` says',
     '  * `visualEffect`: one of `none`, `rain`, `money_rise`, `sparkle`, `alert_pulse` fitting the emotion/meaning of `narration`',
@@ -1048,7 +1113,7 @@ export async function generateMotionGraphicsScript(params: {
     buildFinanceScenePromptCatalog(),
     '',
     'Return ONLY valid JSON:',
-    '{"caption": "...", "voiceoverScript": "...", "scenes": [{"badge": "...", "metricValue": "50%", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5, "sceneVisualId": "fin-02", "visualEffect": "money_rise"}]}',
+    '{"caption": "...", "voiceoverScript": "...", "scenes": [{"badge": "...", "metricValue": "50%", "headline": "...", "subtext": "...", "visualPrompt": "Sleek modern entrepreneur workspace laptop glowing with AI workflow automation interface diagrams, dramatic studio lighting, 9:16 vertical composition, no text", "narration": "...", "durationSec": 5, "sceneVisualId": "fin-02", "visualEffect": "money_rise"}]}',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1065,6 +1130,7 @@ export async function generateMotionGraphicsScript(params: {
       badge?: string;
       headline?: string;
       subtext?: string;
+      visualPrompt?: string;
       metricValue?: string;
       narration?: string;
       durationSec?: number;
@@ -1098,7 +1164,10 @@ export async function syncMotionGraphicsFromVoice(params: {
   sceneCount?: number;
   instructions?: string;
 }): Promise<MotionGraphicScenePlanItem[]> {
-  const systemPrompt = buildSystemPrompt(params.brainContent);
+  const baseBrainPrompt = buildSystemPrompt(params.brainContent);
+  const rawGlobalImageBrain = await getActiveGlobalImageBrain().catch(() => '');
+  const globalImageBrain = selectRotatedGlobalImageBrainSlice(rawGlobalImageBrain, 'Reel');
+  const systemPrompt = buildVisualDirectionSystemPrompt(baseBrainPrompt, globalImageBrain);
   const wordCount = params.voiceoverScript.trim().split(/\s+/).filter(Boolean).length;
   const autoCount = Math.min(20, Math.max(4, Math.round(wordCount / 11)));
   const count =
@@ -1110,12 +1179,13 @@ export async function syncMotionGraphicsFromVoice(params: {
     `Target Scene Count: ${count}`,
     params.instructions?.trim() ? `Additional Direction: ${params.instructions.trim()}` : '',
     `Voiceover_Script:\n${params.voiceoverScript.trim()}`,
-    `Split the exact Voiceover_Script in order across ${count} crisp kinetic motion scenes (~5s spoken per scene) (\`badge\`, \`metricValue\`, \`headline\`, \`subtext\`, \`narration\`, \`durationSec\`, \`sceneVisualId\`, \`visualEffect\`).`,
+    `Split the exact Voiceover_Script in order across ${count} crisp kinetic motion scenes (~5s spoken per scene) (\`badge\`, \`metricValue\`, \`headline\`, \`subtext\`, \`visualPrompt\`, \`narration\`, \`durationSec\`, \`sceneVisualId\`, \`visualEffect\`).`,
+    '- Keep `visualPrompt` purely in vivid descriptive ENGLISH (15-30 words depicting concrete Topic objects/workspace/action matching `narration`, NO Bengali letters, NO baked text, NO unsolicited women).',
     'Match each scene `sceneVisualId` (`fin-01`..`fin-80`) & `visualEffect` (`none`|`rain`|`money_rise`|`sparkle`|`alert_pulse`) to what the spoken `narration` says:',
     buildFinanceScenePromptCatalog(),
     '',
     'Return ONLY valid JSON:',
-    '{"scenes": [{"badge": "...", "metricValue": "", "headline": "...", "subtext": "...", "narration": "...", "durationSec": 5, "sceneVisualId": "fin-02", "visualEffect": "money_rise"}]}',
+    '{"scenes": [{"badge": "...", "metricValue": "", "headline": "...", "subtext": "...", "visualPrompt": "...", "narration": "...", "durationSec": 5, "sceneVisualId": "fin-02", "visualEffect": "money_rise"}]}',
   ]
     .filter(Boolean)
     .join('\n');
@@ -1130,6 +1200,7 @@ export async function syncMotionGraphicsFromVoice(params: {
       badge?: string;
       headline?: string;
       subtext?: string;
+      visualPrompt?: string;
       metricValue?: string;
       narration?: string;
       durationSec?: number;

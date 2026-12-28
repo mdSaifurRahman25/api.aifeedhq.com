@@ -48,8 +48,11 @@ import {
 } from '../content/financeLibrary.js';
 import { generateImage } from '../content/imageGenerator.service.js';
 import {
+  enhanceVisualPromptWithArtDirection,
   generateMotionGraphicsScript,
   generatePostPlan,
+  generateVideoSceneVisualPrompts,
+  hasUsableEnglishVisualPrompt,
 } from '../content/textGenerator.service.js';
 import {
   getAvailableTtsProvider,
@@ -269,6 +272,35 @@ export async function planStudioVideoScript(params: {
       ],
     }).catch(() => undefined);
 
+    const needsAiVisualPrompts =
+      params.visualMode === 'ai_images' || params.visualMode === 'hybrid';
+    const missingPromptIndices: number[] = [];
+    if (needsAiVisualPrompts) {
+      motion.motionScenes.forEach((sc, idx) => {
+        if (!hasUsableEnglishVisualPrompt(sc.visualPrompt)) {
+          missingPromptIndices.push(idx);
+        }
+      });
+    }
+
+    const repairedPromptsByIdx = new Map<number, string>();
+    if (missingPromptIndices.length > 0) {
+      const generatedPrompts = await generateVideoSceneVisualPrompts({
+        postType: 'Reel',
+        brainContent: brain.content,
+        topic: cleanTopic,
+        beats: missingPromptIndices.map((idx) => {
+          const sc = motion.motionScenes[idx];
+          return `${sc.headline || ''}: ${sc.narration || sc.subtext || cleanTopic}`;
+        }),
+      });
+      missingPromptIndices.forEach((sceneIdx, pos) => {
+        if (generatedPrompts[pos]) {
+          repairedPromptsByIdx.set(sceneIdx, generatedPrompts[pos]);
+        }
+      });
+    }
+
     return {
       caption: motion.caption,
       voiceoverScript: motion.voiceoverScript,
@@ -278,9 +310,12 @@ export async function planStudioVideoScript(params: {
           idx,
           motion.motionScenes.length,
         );
+        const resolvedVisualPrompt = hasUsableEnglishVisualPrompt(sc.visualPrompt)
+          ? sc.visualPrompt!
+          : repairedPromptsByIdx.get(idx) || sc.subtext || sc.headline;
         return {
           headline: sc.headline,
-          visualPrompt: sc.subtext || sc.headline,
+          visualPrompt: resolvedVisualPrompt,
           narration: sc.narration,
           durationSec: sc.durationSec || 5,
           mediaKind:
@@ -786,14 +821,51 @@ export async function executeQueuedVideoStudioJob(params: {
     let usedImgModel = '';
     const usedIds = new Set<string>();
 
+    // Pre-repair any ai_image scene whose visualPrompt lacks usable English description
+    // (e.g. Bengali tagline passed in queued payloads or edited by user) so diffusion never collapses to generic portraits.
+    const resolveSceneMediaKind = (sc: StudioVideoSceneInput) =>
+      sc.mediaKind ||
+      (payload.visualMode === '2d_animation' || payload.visualMode === '3d_presenter'
+        ? '2d'
+        : 'ai_image');
+
+    const aiRepairIndices: number[] = [];
+    payload.scenes.forEach((sc, idx) => {
+      if (resolveSceneMediaKind(sc) === 'ai_image' && !hasUsableEnglishVisualPrompt(sc.visualPrompt)) {
+        aiRepairIndices.push(idx);
+      }
+    });
+    const repairedScenePrompts = new Map<number, string>();
+    if (aiRepairIndices.length > 0) {
+      const generated = await generateVideoSceneVisualPrompts({
+        postType: isLong ? 'Long_Video' : 'Reel',
+        brainContent: params.brainContent?.trim() || params.job.topic,
+        topic: params.job.topic,
+        beats: aiRepairIndices.map((idx) => {
+          const sc = payload.scenes[idx];
+          return `${sc.headline || ''} — ${sc.narration || sc.visualPrompt || params.job.topic}`;
+        }),
+      });
+      aiRepairIndices.forEach((sceneIdx, pos) => {
+        if (generated[pos]) {
+          repairedScenePrompts.set(sceneIdx, generated[pos]);
+        }
+      });
+    }
+
+    const resolveAiImagePrompt = (sc: StudioVideoSceneInput, idx: number): string => {
+      const candidate = hasUsableEnglishVisualPrompt(sc.visualPrompt)
+        ? sc.visualPrompt!.trim()
+        : repairedScenePrompts.get(idx) || sc.visualPrompt || `${params.job.topic} scene ${idx + 1}`;
+      return /\bArt direction:/i.test(candidate)
+        ? candidate
+        : enhanceVisualPromptWithArtDirection({ basePrompt: candidate });
+    };
+
     for (let idx = 0; idx < payload.scenes.length; idx += 1) {
       const sc = payload.scenes[idx];
       const dur = Math.max(2, Number(sc.durationSec) || voiceDuration / Math.max(1, payload.scenes.length));
-      const kind =
-        sc.mediaKind ||
-        (payload.visualMode === '2d_animation' || payload.visualMode === '3d_presenter'
-          ? '2d'
-          : 'ai_image');
+      const kind = resolveSceneMediaKind(sc);
 
       if (kind === 'custom_clip' && (sc.customClipPath || sc.customClipUrl)) {
         const resolved = await resolveLocalFileForHybridAsset({
@@ -845,9 +917,10 @@ export async function executeQueuedVideoStudioJob(params: {
         } else {
           const outImg = path.join(tempDir, `fallback-2d-${idx}.png`);
           const gen = await generateImage({
-            prompt: sc.visualPrompt || params.job.topic,
+            prompt: resolveAiImagePrompt(sc, idx),
             aspectRatio,
             outputFilePath: outImg,
+            fallbackTopic: params.job.topic,
           });
           totalImgCostUsd += gen.costUsd ?? 0;
           usedImgModel = usedImgModel || gen.model || '';
@@ -856,9 +929,10 @@ export async function executeQueuedVideoStudioJob(params: {
       } else {
         const outImg = path.join(tempDir, `ai-scene-${idx}.png`);
         const gen = await generateImage({
-          prompt: sc.visualPrompt || `${params.job.topic} scene ${idx + 1}`,
+          prompt: resolveAiImagePrompt(sc, idx),
           aspectRatio,
           outputFilePath: outImg,
+          fallbackTopic: params.job.topic,
         });
         totalImgCostUsd += gen.costUsd ?? 0;
         usedImgModel = usedImgModel || gen.model || '';
