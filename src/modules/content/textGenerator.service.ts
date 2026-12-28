@@ -101,7 +101,7 @@ export function getAvailableTextProvider(): TextProvider | null {
   return null;
 }
 
-interface ChatMessage {
+export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
 }
@@ -196,7 +196,7 @@ async function callGemini(
   return text;
 }
 
-async function runTextCompletion(
+export async function runTextCompletion(
   messages: ChatMessage[],
   options?: { timeoutMs?: number },
 ): Promise<{ content: string; provider: TextProvider; model: string }> {

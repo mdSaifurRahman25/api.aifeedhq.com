@@ -13,6 +13,7 @@ import { billingRouter } from './modules/billing/billing.routes.js';
 import { channelsRouter } from './modules/channels/channels.routes.js';
 import { contentRouter } from './modules/content/content.routes.js';
 import { googleRouter } from './modules/google/google.routes.js';
+import { ideasRouter } from './modules/ideas/idea.routes.js';
 import { interactionLogsRouter } from './modules/interactions/interactions.routes.js';
 import { postLogsRouter, postsRouter } from './modules/posts/posts.routes.js';
 import { profileRouter } from './modules/profile/profile.routes.js';
@@ -102,6 +103,7 @@ export function createApp(): Express {
     }),
   );
   app.use('/api/v1/studio', express.json({ limit: '28mb' }));
+  app.use('/api/v1/ideas', express.json({ limit: '24mb' }));
   app.use(
     express.json({
       verify: (req, _res, buf) => {
@@ -149,6 +151,7 @@ export function createApp(): Express {
   app.use('/api/v1/telegram', telegramRouter);
   app.use('/api/v1/vault', vaultRouter);
   app.use('/api/v1/studio', studioRouter);
+  app.use('/api/v1/ideas', ideasRouter);
   app.use('/api/v1/admin', adminRouter);
 
   // Backward-compatible /api/* mounts (tenant-isolated with legacy JSON payloads)
