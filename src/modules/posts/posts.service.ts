@@ -696,9 +696,7 @@ export async function syncReelVoicePreviewInApp(params: {
   }
   const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
   const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
-  const isPaidVoice =
-    effectiveProvider === 'zeotool' ||
-    effectiveProvider === 'elevenlabs';
+  const isPaidVoice = effectiveProvider === 'zeotool';
 
   let voiceDebitKey = '';
   if (isPaidVoice && params.voiceoverScript?.trim()) {
@@ -821,9 +819,7 @@ export async function renderMotionReelStudioVideoInApp(params: {
 
   const voiceOverride = await resolveWorkspaceVoiceOverride(workspace, 'Reel');
   const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
-  const isPaidVoice =
-    effectiveProvider === 'zeotool' ||
-    effectiveProvider === 'elevenlabs';
+  const isPaidVoice = effectiveProvider === 'zeotool';
   const settings = await getEffectiveAiPlatformSettings();
   const cp = settings.creditPricing;
   const renderCredits = Math.max(
@@ -1359,7 +1355,7 @@ export async function executeClaimedPostJob(
               : job.postType === 'Reel'
                 ? Math.max(1, cp.reel2dBase)
                 : job.postType === 'Carousel'
-                  ? Math.max(1, cp.imageGenerate * 2)
+                  ? 2
                   : Math.max(1, cp.imageGenerate);
           workerDebitKey = `worker-ai:${jobId}`;
           await debitTenantCredits({

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { consumeRateLimit } from '../../config/redis.js';
 import { AppError } from '../../core/errors.js';
 import {
   isObjectStorageConfigured,
@@ -15,6 +16,7 @@ import {
 } from '../../core/urlSecurity.js';
 import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
 import { getEffectiveAiPlatformSettings } from '../admin/platformSettings.service.js';
+import { Subscription } from '../billing/billing.model.js';
 import {
   debitTenantCredits,
   getTenantCreditWallet,
@@ -181,6 +183,26 @@ export async function processRecordedStudioVoice(params: {
   const ws = await resolveTenantWorkspace(params.tenantId, params.workspaceId);
   if (!ws) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
+  }
+
+  // Fair-use daily transcription guard prevents repeated unqueued STT loops
+  const sub = await Subscription.findOne({ tenantId: params.tenantId }).lean();
+  const planCode = sub && sub.status === 'active' ? sub.planCode : 'free';
+  const dailySttLimit =
+    planCode === 'free' ? 6 : planCode === 'starter' ? 15 : 40;
+  const dateKey = new Date().toISOString().slice(0, 10);
+  const sttRl = await consumeRateLimit(
+    `studio:voice-stt:${params.tenantId}:${dateKey}`,
+    dailySttLimit,
+    86_400,
+  );
+  if (!sttRl.allowed) {
+    throw new AppError(
+      `Daily voice cleanup & transcription limit reached (${dailySttLimit}/day). Switch to AI Voice or retry tomorrow.`,
+      429,
+      'RATE_LIMITED',
+      { retryAfterSeconds: sttRl.retryAfterSeconds },
+    );
   }
 
   const decoded = decodeAudioDataUrl(params.audioDataUrl);
@@ -508,22 +530,24 @@ export async function estimateStudioVideoCredits(params: {
   const voiceOverride = await resolveWorkspaceVoiceOverride(ws, params.postType);
   const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
   const isPaidVoice =
-    params.voiceSource === 'ai' &&
-    (effectiveProvider === 'zeotool' ||
-      effectiveProvider === 'elevenlabs');
+    params.voiceSource === 'ai' && effectiveProvider === 'zeotool';
 
   const cp = settings.creditPricing;
   const aiImageScenes = params.scenes.filter((s) => s.mediaKind === 'ai_image').length;
+  const isRecordedVoice = params.voiceSource === 'recorded';
+  const words = (params.voiceoverScript || '').trim().split(/\s+/).filter(Boolean).length;
+  const mins = Math.max(1, Math.ceil(words / 145));
 
   let baseCredits = params.postType === 'Long_Video' ? cp.longVideoBase : cp.reel2dBase;
   if (isPaidVoice) {
     if (params.postType === 'Long_Video') {
-      const words = (params.voiceoverScript || '').trim().split(/\s+/).filter(Boolean).length;
-      const mins = Math.max(1, Math.ceil(words / 145));
       baseCredits += mins * cp.longVideoPaidVoicePerMin;
     } else {
       baseCredits += cp.reelPaidVoiceExtra;
     }
+  } else if (isRecordedVoice) {
+    // Recorded mic audio goes through FFmpeg denoising & AI auto-sync
+    baseCredits += params.postType === 'Long_Video' ? Math.max(1, Math.ceil(mins / 3)) : 1;
   }
   const imageCredits = aiImageScenes * cp.imageGenerate;
   const totalCredits = Math.max(1, baseCredits + imageCredits);

@@ -27,7 +27,7 @@ import {
 const execFileAsync = promisify(execFile);
 const DEFAULT_ZEOTOOL_BASE_URL = 'https://zeotool.com/api/public/v1';
 
-export type TtsProvider = 'elevenlabs' | 'kokoro' | 'zeotool' | 'edge-tts';
+export type TtsProvider = 'kokoro' | 'zeotool' | 'edge-tts';
 
 export interface TtsResult {
   filePath: string;
@@ -40,8 +40,6 @@ export interface TtsOverrideConfig {
   ttsProvider?: TtsProvider;
   ttsEdgeVoice?: string;
   ttsKokoroVoice?: string;
-  ttsElevenLabsVoiceId?: string;
-  ttsElevenLabsModelId?: string;
   ttsZeoToolVoiceId?: string;
   ttsZeoToolModelId?: string;
 }
@@ -83,7 +81,6 @@ export interface ZeoToolClonedVoiceItem {
 
 export function getAvailableTtsProvider(): TtsProvider {
   if (process.env.ZEOTOOL_API_KEY?.trim()) return 'zeotool';
-  if (process.env.ELEVENLABS_API_KEY?.trim()) return 'elevenlabs';
   return 'edge-tts';
 }
 
@@ -215,57 +212,6 @@ async function synthesizeWithKokoro(params: {
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
   }
-}
-
-async function synthesizeWithElevenLabs(params: {
-  text: string;
-  outputPath: string;
-  voiceId: string;
-  modelId: string;
-}): Promise<void> {
-  const apiKey = process.env.ELEVENLABS_API_KEY!.trim();
-  const voiceId =
-    params.voiceId.trim() || process.env.ELEVENLABS_VOICE_ID || '21m00Tcm4TlvDq8ikWAM';
-  const modelId =
-    params.modelId.trim() || process.env.ELEVENLABS_MODEL_ID || 'eleven_v3';
-
-  const chunks = splitTextIntoSpeechChunks(params.text, 1800);
-  const synthesizeChunk = async (chunkText: string): Promise<Buffer> => {
-    const res = await fetch(
-      `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`,
-      {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'xi-api-key': apiKey,
-        },
-        body: JSON.stringify({
-          text: chunkText,
-          model_id: modelId,
-          output_format: 'mp3_44100_128',
-        }),
-        signal: AbortSignal.timeout(90_000),
-      },
-    );
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`ElevenLabs TTS error (${res.status}): ${errText.slice(0, 300)}`);
-    }
-
-    return Buffer.from(await res.arrayBuffer());
-  };
-
-  if (chunks.length === 1) {
-    await fs.writeFile(params.outputPath, await synthesizeChunk(chunks[0]));
-    return;
-  }
-
-  await synthesizeChunkedMp3({
-    chunks,
-    outputPath: params.outputPath,
-    synthesizeChunk,
-  });
 }
 
 function getZeoToolBaseUrl(): string {
@@ -736,10 +682,6 @@ export async function synthesizeSpeech(
     ttsEdgeVoice: overrideConfig?.ttsEdgeVoice || storedConfig.ttsEdgeVoice,
     ttsKokoroVoice:
       overrideConfig?.ttsKokoroVoice ?? storedConfig.ttsKokoroVoice,
-    ttsElevenLabsVoiceId:
-      overrideConfig?.ttsElevenLabsVoiceId ?? storedConfig.ttsElevenLabsVoiceId,
-    ttsElevenLabsModelId:
-      overrideConfig?.ttsElevenLabsModelId || storedConfig.ttsElevenLabsModelId,
     ttsZeoToolVoiceId:
       overrideConfig?.ttsZeoToolVoiceId ?? storedConfig.ttsZeoToolVoiceId,
     ttsZeoToolModelId:
@@ -804,30 +746,6 @@ export async function synthesizeSpeech(
     );
   }
 
-  if (effective.ttsProvider === 'elevenlabs') {
-    if (process.env.ELEVENLABS_API_KEY?.trim()) {
-      const voiceId =
-        effective.ttsElevenLabsVoiceId ||
-        process.env.ELEVENLABS_VOICE_ID ||
-        '21m00Tcm4TlvDq8ikWAM';
-      await synthesizeWithElevenLabs({
-        text: cleanText,
-        outputPath,
-        voiceId,
-        modelId: effective.ttsElevenLabsModelId,
-      });
-      return {
-        filePath: outputPath,
-        provider: 'elevenlabs',
-        voice: voiceId,
-        usedFallback: false,
-      };
-    }
-    console.warn(
-      '[tts] ElevenLabs is selected, but ELEVENLABS_API_KEY is not configured; falling back to Bangladeshi Edge-TTS.',
-    );
-  }
-
   const edgeVoice = resolveEdgeVoiceForText(cleanText, effective.ttsEdgeVoice);
   await synthesizeWithEdgeTts(cleanText, outputPath, edgeVoice);
 
@@ -841,62 +759,11 @@ export async function synthesizeSpeech(
 
 function selectCloningProvider(
   preferredProvider: TtsProvider,
-): 'zeotool' | 'elevenlabs' | null {
+): 'zeotool' | null {
   const hasZeo = Boolean(process.env.ZEOTOOL_API_KEY?.trim());
-  const hasEl = Boolean(process.env.ELEVENLABS_API_KEY?.trim());
   if (preferredProvider === 'zeotool' && hasZeo) return 'zeotool';
-  if (preferredProvider === 'elevenlabs' && hasEl) return 'elevenlabs';
   if (hasZeo) return 'zeotool';
-  if (hasEl) return 'elevenlabs';
   return null;
-}
-
-async function cloneOnElevenLabs(params: {
-  title: string;
-  audioBuffer: Buffer;
-  fileName: string;
-  mimeType: string;
-}): Promise<string> {
-  const apiKey = process.env.ELEVENLABS_API_KEY!.trim();
-  const form = new FormData();
-  form.append('name', params.title.slice(0, 80));
-  form.append('description', 'AIFeedHQ Brand Voice');
-  form.append(
-    'files',
-    new Blob([new Uint8Array(params.audioBuffer)], { type: params.mimeType }),
-    params.fileName,
-  );
-
-  const res = await fetch('https://api.elevenlabs.io/v1/voices/add', {
-    method: 'POST',
-    headers: {
-      'xi-api-key': apiKey,
-      Accept: 'application/json',
-    },
-    body: form,
-    signal: AbortSignal.timeout(60_000),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    console.warn(`[tts:clone] ElevenLabs clone failed (${res.status}): ${errText.slice(0, 300)}`);
-    throw new AppError(
-      'Voice training could not be completed right now. Please try again shortly.',
-      502,
-      'UPSTREAM_PROVIDER_ERROR',
-    );
-  }
-
-  const data = (await res.json()) as { voice_id?: string };
-  const voiceId = (data.voice_id || '').trim();
-  if (!voiceId) {
-    throw new AppError(
-      'Voice training did not return a valid voice profile.',
-      502,
-      'UPSTREAM_PROVIDER_ERROR',
-    );
-  }
-  return voiceId;
 }
 
 function isWavBuffer(buf: Buffer): boolean {
@@ -1372,8 +1239,8 @@ export async function cloneVoiceFromAudioBuffer(params: {
   audioBuffer: Buffer;
   fileName: string;
   mimeType: string;
-  targetProvider?: 'zeotool' | 'elevenlabs';
-}): Promise<{ provider: 'zeotool' | 'elevenlabs'; voiceId: string }> {
+  targetProvider?: 'zeotool';
+}): Promise<{ provider: 'zeotool'; voiceId: string }> {
   const active = await getActiveTtsConfig();
   const provider =
     params.targetProvider || selectCloningProvider(active.ttsProvider);
@@ -1386,13 +1253,8 @@ export async function cloneVoiceFromAudioBuffer(params: {
     );
   }
 
-  if (provider === 'zeotool') {
-    const voiceId = await cloneOnZeoTool(params);
-    return { provider: 'zeotool', voiceId };
-  }
-
-  const voiceId = await cloneOnElevenLabs(params);
-  return { provider: 'elevenlabs', voiceId };
+  const voiceId = await cloneOnZeoTool(params);
+  return { provider: 'zeotool', voiceId };
 }
 
 async function loadSampleAudioBuffer(
@@ -1449,7 +1311,7 @@ export function clearWorkspaceVoiceSyncCooldown(workspaceId: string): void {
 
 async function syncWorkspaceVoiceToProvider(
   workspace: IWorkspaceConfig,
-  provider: 'zeotool' | 'elevenlabs',
+  provider: 'zeotool',
 ): Promise<string | null> {
   if (!workspace.voiceSampleUrl?.trim() && !workspace.voiceSampleContentType?.trim()) {
     return null;
@@ -1487,9 +1349,8 @@ async function syncWorkspaceVoiceToProvider(
       mimeType,
       targetProvider: provider,
     });
-    const field = provider === 'zeotool' ? 'voiceZeoToolId' : 'voiceElevenLabsId';
     await WorkspaceConfig.findByIdAndUpdate(workspace._id, {
-      $set: { [field]: cloned.voiceId, voiceStatus: 'ready', voiceError: '' },
+      $set: { voiceZeoToolId: cloned.voiceId, voiceStatus: 'ready', voiceError: '' },
     });
     failedVoiceSyncCooldowns.delete(cooldownKey);
     return cloned.voiceId;
@@ -1538,9 +1399,6 @@ function resolveEffectiveEngineForActiveConfig(active: {
 }): TtsProvider {
   if (active.ttsProvider === 'zeotool' && process.env.ZEOTOOL_API_KEY?.trim()) {
     return 'zeotool';
-  }
-  if (active.ttsProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY?.trim()) {
-    return 'elevenlabs';
   }
   if (active.ttsProvider === 'kokoro' && resolveKokoroModelFiles().ready) {
     return 'kokoro';
@@ -1608,11 +1466,9 @@ export async function listCustomerPlatformVoices(params?: {
   const defaultVoiceId =
     effectiveEngine === 'zeotool'
       ? active.ttsZeoToolVoiceId?.trim() || process.env.ZEOTOOL_VOICE_ID?.trim() || '21m00Tcm4TlvDq8ikWAM'
-      : effectiveEngine === 'elevenlabs'
-        ? active.ttsElevenLabsVoiceId?.trim() || process.env.ELEVENLABS_VOICE_ID?.trim() || '21m00Tcm4TlvDq8ikWAM'
-        : effectiveEngine === 'kokoro'
-          ? active.ttsKokoroVoice?.trim() || process.env.KOKORO_VOICE?.trim() || 'af_heart'
-          : active.ttsEdgeVoice?.trim() || 'bn-BD-PradeepNeural';
+      : effectiveEngine === 'kokoro'
+        ? active.ttsKokoroVoice?.trim() || process.env.KOKORO_VOICE?.trim() || 'af_heart'
+        : active.ttsEdgeVoice?.trim() || 'bn-BD-PradeepNeural';
 
   const cacheKey = `${effectiveEngine}:${defaultVoiceId}:${supportsCustomCloning ? '1' : '0'}`;
   const cached = customerVoiceCatalogCache.get(cacheKey);
@@ -1644,42 +1500,6 @@ export async function listCustomerPlatformVoices(params?: {
         }));
       } catch (err) {
         console.warn('[tts:catalog] ZeoTool preset fetch failed:', err instanceof Error ? err.message : err);
-      }
-    } else if (effectiveEngine === 'elevenlabs') {
-      try {
-        const res = await fetch('https://api.elevenlabs.io/v1/voices', {
-          headers: {
-            'xi-api-key': process.env.ELEVENLABS_API_KEY!.trim(),
-            Accept: 'application/json',
-          },
-          signal: AbortSignal.timeout(20_000),
-        });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            voices?: Array<{
-              voice_id?: string;
-              name?: string;
-              category?: string;
-              labels?: Record<string, string>;
-            }>;
-          };
-          rawVoices = (Array.isArray(data.voices) ? data.voices : [])
-            .slice(0, 60)
-            .map((v) => ({
-              id: v.voice_id || '',
-              name: v.name || 'AIFeedHQ Host',
-              gender: v.labels?.gender || 'Balanced',
-              locale: v.labels?.language || v.labels?.accent || 'Multilingual',
-              description:
-                [v.labels?.gender, v.labels?.age, v.labels?.accent, v.labels?.description]
-                  .filter(Boolean)
-                  .join(' · ') ||
-                v.category ||
-                'Studio neural presenter voice',
-            }));
-        }
-      } catch (err) {
-        console.warn('[tts:catalog] ElevenLabs voice list failed:', err instanceof Error ? err.message : err);
       }
     } else if (effectiveEngine === 'kokoro') {
       rawVoices = [...KOKORO_VOICE_CATALOG];
@@ -1724,8 +1544,7 @@ export function resolveEffectiveWorkspaceVoiceMode(
 ): WorkspaceVoiceMode {
   if (!workspace) return 'platform_default';
   const hasCustomVoice = Boolean(
-    workspace.voiceElevenLabsId?.trim() ||
-      workspace.voiceZeoToolId?.trim() ||
+    workspace.voiceZeoToolId?.trim() ||
       workspace.voiceSampleUrl?.trim(),
   );
   if (
@@ -1763,9 +1582,6 @@ function buildCatalogPresetOverride(
   }
   if (activeProvider === 'zeotool') {
     return { ttsProvider: 'zeotool', ttsZeoToolVoiceId: cleanId };
-  }
-  if (activeProvider === 'elevenlabs') {
-    return { ttsProvider: 'elevenlabs', ttsElevenLabsVoiceId: cleanId };
   }
   return undefined;
 }
@@ -1806,32 +1622,14 @@ async function resolveClonedWorkspaceVoiceOverride(
     }
   }
 
-  if (activeProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY?.trim()) {
-    const voiceId =
-      workspace.voiceElevenLabsId?.trim() ||
-      (await syncWorkspaceVoiceToProvider(workspace, 'elevenlabs'));
-    if (voiceId) {
-      return {
-        ttsProvider: 'elevenlabs',
-        ttsElevenLabsVoiceId: voiceId,
-      };
-    }
-  }
-
-  // Only honor legacy cross-vendor workspace clones when Super Admin is on free Edge-TTS/Kokoro;
-  // when Super Admin explicitly selects ZeoTool / ElevenLabs, never hijack it
+  // Only honor legacy ZeoTool workspace clones when Super Admin is on free Edge-TTS/Kokoro;
+  // when Super Admin explicitly selects ZeoTool, never hijack it
   // with a different vendor's stored workspace voice ID.
   if (activeProvider === 'edge-tts' || activeProvider === 'kokoro') {
     if (workspace.voiceZeoToolId?.trim() && process.env.ZEOTOOL_API_KEY?.trim()) {
       return {
         ttsProvider: 'zeotool',
         ttsZeoToolVoiceId: workspace.voiceZeoToolId.trim(),
-      };
-    }
-    if (workspace.voiceElevenLabsId?.trim() && process.env.ELEVENLABS_API_KEY?.trim()) {
-      return {
-        ttsProvider: 'elevenlabs',
-        ttsElevenLabsVoiceId: workspace.voiceElevenLabsId.trim(),
       };
     }
   }

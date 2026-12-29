@@ -3,6 +3,7 @@ import { AppError, sendApiSuccess, sendControllerError } from '../../core/errors
 import { ImageAspectRatio } from '../content/imageGenerator.service.js';
 import { PostType } from '../posts/posts.model.js';
 import {
+  CarouselGenerationMode,
   generateStudioCarouselWithCredits,
   generateStudioImageWithCredits,
   generateStudioTextDraft,
@@ -30,10 +31,12 @@ export async function studioEstimateHandler(req: Request, res: Response): Promis
       ? req.query.postType
       : 'Image') as PostType;
     const slideCount = Number(req.query.slideCount) || 5;
+    const mode = req.query.mode === 'ai_artwork' ? 'ai_artwork' : 'smart_design';
     const estimate = await getStudioCreditEstimate({
       tenantId: req.tenant!.id,
       postType,
       slideCount,
+      mode,
     });
     sendApiSuccess(req, res, estimate);
   } catch (err) {
@@ -120,6 +123,9 @@ export async function studioGenerateCarouselHandler(req: Request, res: Response)
       topic?: string;
       slideCount?: number;
       aspectRatio?: ImageAspectRatio;
+      mode?: CarouselGenerationMode;
+      templateId?: HyperFramesTemplateId;
+      backdropTheme?: ReelMotionBackdropTheme;
       headlineMode?: 'clean' | 'ai_text';
       visualStyle?: string;
       colorMood?: string;
@@ -137,6 +143,9 @@ export async function studioGenerateCarouselHandler(req: Request, res: Response)
       topic: body.topic,
       slideCount: body.slideCount,
       aspectRatio: body.aspectRatio,
+      mode: body.mode,
+      templateId: body.templateId,
+      backdropTheme: body.backdropTheme,
       headlineMode: body.headlineMode,
       visualStyle: body.visualStyle,
       colorMood: body.colorMood,
@@ -160,9 +169,13 @@ export async function studioRegenerateCarouselSlideHandler(
       topic?: string;
       slideIndex?: number;
       aspectRatio?: ImageAspectRatio;
+      mode?: CarouselGenerationMode;
+      templateId?: HyperFramesTemplateId;
+      backdropTheme?: ReelMotionBackdropTheme;
       headlineMode?: 'clean' | 'ai_text';
       visualPrompt?: string;
       headline?: string;
+      bodyText?: string;
       consistencyNote?: string;
       visualStyle?: string;
       colorMood?: string;
@@ -180,9 +193,13 @@ export async function studioRegenerateCarouselSlideHandler(
       topic: body.topic,
       slideIndex: Math.max(0, Math.round(Number(body.slideIndex) || 0)),
       aspectRatio: body.aspectRatio,
+      mode: body.mode,
+      templateId: body.templateId,
+      backdropTheme: body.backdropTheme,
       headlineMode: body.headlineMode,
       visualPrompt: body.visualPrompt,
       headline: body.headline,
+      bodyText: body.bodyText,
       consistencyNote: body.consistencyNote,
       visualStyle: body.visualStyle,
       colorMood: body.colorMood,

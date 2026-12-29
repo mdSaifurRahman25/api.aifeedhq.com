@@ -292,12 +292,6 @@ export async function testTtsVoiceHandler(
       ...(typeof body.ttsKokoroVoice === 'string' && body.ttsKokoroVoice.trim()
         ? { ttsKokoroVoice: body.ttsKokoroVoice }
         : {}),
-      ...(typeof body.ttsElevenLabsVoiceId === 'string'
-        ? { ttsElevenLabsVoiceId: body.ttsElevenLabsVoiceId }
-        : {}),
-      ...(body.ttsElevenLabsModelId
-        ? { ttsElevenLabsModelId: body.ttsElevenLabsModelId }
-        : {}),
       ...(typeof body.ttsZeoToolVoiceId === 'string'
         ? { ttsZeoToolVoiceId: body.ttsZeoToolVoiceId }
         : {}),

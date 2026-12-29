@@ -147,9 +147,20 @@ async function callOpenAiCompatible(
 async function callGemini(
   messages: ChatMessage[],
   timeoutMs = 45_000,
-): Promise<string> {
-  const apiKey = process.env.GEMINI_API_KEY!;
-  const model = process.env.GEMINI_TEXT_MODEL || 'gemini-3.0-flash';
+): Promise<{ content: string; model: string }> {
+  const apiKey = process.env.GEMINI_API_KEY!.trim();
+  const configured = process.env.GEMINI_TEXT_MODEL?.trim();
+  const candidates = Array.from(
+    new Set(
+      [
+        configured,
+        'gemini-2.5-flash-lite',
+        'gemini-2.5-flash',
+        'gemini-3.0-flash',
+      ].filter((m): m is string => Boolean(m)),
+    ),
+  );
+
   const systemText = messages
     .filter((m) => m.role === 'system')
     .map((m) => m.content)
@@ -162,102 +173,135 @@ async function callGemini(
       parts: [{ text: m.content }],
     }));
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-    model,
-  )}:generateContent?key=${encodeURIComponent(apiKey)}`;
+  let lastErr: unknown;
+  for (const model of candidates) {
+    try {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        model,
+      )}:generateContent?key=${encodeURIComponent(apiKey)}`;
 
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
-      contents,
-      generationConfig: { temperature: 0.7 },
-    }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...(systemText ? { systemInstruction: { parts: [{ text: systemText }] } } : {}),
+          contents,
+          generationConfig: { temperature: 0.7 },
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
 
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 300)}`);
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`Gemini API error (${res.status}): ${errText.slice(0, 300)}`);
+      }
+
+      const data = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = data.candidates?.[0]?.content?.parts
+        ?.map((p) => p.text || '')
+        .join('')
+        .trim();
+
+      if (!text) {
+        throw new Error('Gemini API returned an empty response');
+      }
+      return { content: text, model };
+    } catch (err) {
+      lastErr = err;
+    }
   }
 
-  const data = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-  };
-  const text = data.candidates?.[0]?.content?.parts
-    ?.map((p) => p.text || '')
-    .join('')
-    .trim();
+  throw lastErr instanceof Error ? lastErr : new Error('Gemini models unavailable');
+}
 
-  if (!text) {
-    throw new Error('Gemini API returned an empty response');
+function resolveTextProviderOrder(): TextProvider[] {
+  const available: TextProvider[] = [];
+  if (process.env.OPENROUTER_API_KEY?.trim()) available.push('openrouter');
+  if (process.env.GEMINI_API_KEY?.trim()) available.push('gemini');
+  if (process.env.DEEPSEEK_API_KEY?.trim()) available.push('deepseek');
+
+  const preferred = process.env.AI_TEXT_PROVIDER?.trim().toLowerCase() as TextProvider | undefined;
+  if (preferred && available.includes(preferred)) {
+    return [preferred, ...available.filter((p) => p !== preferred)];
   }
-  return text;
+  // Default order: OpenRouter (affordable multi-model pool) -> Direct Gemini -> Direct DeepSeek
+  return available;
 }
 
 export async function runTextCompletion(
   messages: ChatMessage[],
   options?: { timeoutMs?: number },
 ): Promise<{ content: string; provider: TextProvider; model: string }> {
-  const provider = getAvailableTextProvider();
+  const providerOrder = resolveTextProviderOrder();
   const timeoutMs = options?.timeoutMs ?? 45_000;
-  if (!provider) {
+  if (providerOrder.length === 0) {
     throw new AiConfigError(
       'No AI text API key is configured. Set OPENROUTER_API_KEY, GEMINI_API_KEY, or DEEPSEEK_API_KEY in backend/.env.',
       400,
     );
   }
 
-  if (provider === 'openrouter') {
-    const activeModels = await getActiveTextModels();
-    const candidates = activeModels
-      .map((m) => m.id)
-      .filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+  let lastErr: unknown;
 
-    let lastErr: unknown;
-    for (const model of candidates) {
-      try {
+  for (const provider of providerOrder) {
+    try {
+      if (provider === 'openrouter') {
+        const activeModels = await getActiveTextModels();
+        const candidates = activeModels
+          .map((m) => m.id)
+          .filter((m, idx, arr) => Boolean(m) && arr.indexOf(m) === idx);
+
+        for (const model of candidates) {
+          try {
+            const content = await callOpenAiCompatible(
+              'https://openrouter.ai/api/v1/chat/completions',
+              process.env.OPENROUTER_API_KEY!.trim(),
+              model,
+              messages,
+              { 'X-Title': 'AIFeedHQ' },
+              timeoutMs,
+            );
+            return { content, provider, model };
+          } catch (err) {
+            lastErr = err;
+            const msg = err instanceof Error ? err.message : String(err);
+            // If OpenRouter auth/billing fails (401/402/403), immediately fail over to next provider (Direct Gemini).
+            if (
+              msg.includes('LLM API error (401)') ||
+              msg.includes('LLM API error (402)') ||
+              msg.includes('LLM API error (403)')
+            ) {
+              break;
+            }
+          }
+        }
+      } else if (provider === 'gemini') {
+        const gem = await callGemini(messages, timeoutMs);
+        return { content: gem.content, provider: 'gemini', model: gem.model };
+      } else if (provider === 'deepseek') {
+        const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
         const content = await callOpenAiCompatible(
-          'https://openrouter.ai/api/v1/chat/completions',
-          process.env.OPENROUTER_API_KEY!,
+          'https://api.deepseek.com/chat/completions',
+          process.env.DEEPSEEK_API_KEY!.trim(),
           model,
           messages,
-          { 'X-Title': 'AIFeedHQ' },
+          {},
           timeoutMs,
         );
-        return { content, provider, model };
-      } catch (err) {
-        lastErr = err;
-        const msg = err instanceof Error ? err.message : String(err);
-        // Stop immediately on auth errors (401/403); fall back to next model on 404/429/5xx.
-        if (
-          msg.includes('LLM API error (401)') ||
-          msg.includes('LLM API error (403)')
-        ) {
-          throw err;
-        }
+        return { content, provider: 'deepseek', model };
       }
+    } catch (err) {
+      lastErr = err;
+      console.warn(
+        `[llm:${provider}] Provider failed, attempting next configured fallback:`,
+        err instanceof Error ? err.message : String(err),
+      );
     }
-    throw lastErr instanceof Error ? lastErr : new Error('OpenRouter models unavailable');
   }
 
-  if (provider === 'deepseek') {
-    const model = process.env.DEEPSEEK_MODEL || 'deepseek-chat';
-    const content = await callOpenAiCompatible(
-      'https://api.deepseek.com/chat/completions',
-      process.env.DEEPSEEK_API_KEY!,
-      model,
-      messages,
-      {},
-      timeoutMs,
-    );
-    return { content, provider, model };
-  }
-
-  const geminiModel = process.env.GEMINI_TEXT_MODEL || 'gemini-3.0-flash';
-  const content = await callGemini(messages, timeoutMs);
-  return { content, provider, model: geminiModel };
+  throw lastErr instanceof Error ? lastErr : new Error('All configured LLM providers unavailable');
 }
 
 function countSpokenWords(text?: string): number {

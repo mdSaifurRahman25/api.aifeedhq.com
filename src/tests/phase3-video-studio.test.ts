@@ -460,8 +460,8 @@ test('Phase 3: Voice record + Gemini STT, ephemeral B-roll upload, and non-block
       },
     });
     assert.equal(queueRes.status, 201, queueRes.rawText);
-    assert.equal(queueRes.json.data.creditsCharged, 1);
-    assert.equal(queueRes.json.data.wallet.totalBalance, 19);
+    assert.equal(queueRes.json.data.creditsCharged, 2);
+    assert.equal(queueRes.json.data.wallet.totalBalance, 18);
 
     // 4. Worker executes hybrid background render & publishes
     const drained = await drainDuePostJobs(`p3-worker-${runTag}`, 5, new Date(), { tenantId });

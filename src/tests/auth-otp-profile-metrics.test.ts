@@ -995,7 +995,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             estimatedCostPerReelUsd: number;
           }>;
           ttsPresets: Array<{ id: string; provider: string }>;
-          ttsElevenLabsModelId: string;
+          ttsZeoToolModelId: string;
           ttsKokoroVoice: string;
         };
       };
@@ -1013,7 +1013,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         'google:4@3',
       ],
     );
-    assert.equal(getDefaults.json.data.settings.ttsPresets.length, 6);
+    assert.equal(getDefaults.json.data.settings.ttsPresets.length, 5);
     assert.ok(
       getDefaults.json.data.settings.ttsPresets.some(
         (p) => p.provider === 'kokoro',
@@ -1021,7 +1021,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     );
     assert.ok(
       !getDefaults.json.data.settings.ttsPresets.some(
-        (p) => p.provider === 'fish-audio',
+        (p) => p.provider === 'fish-audio' || p.provider === 'elevenlabs',
       ),
     );
     assert.ok(
@@ -1034,8 +1034,8 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       process.env.KOKORO_VOICE?.trim() || 'af_heart',
     );
     assert.equal(
-      getDefaults.json.data.settings.ttsElevenLabsModelId,
-      process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_v3',
+      getDefaults.json.data.settings.ttsZeoToolModelId,
+      process.env.ZEOTOOL_TTS_MODEL?.trim() || 'eleven_v4',
     );
     const seedreamPreset = getDefaults.json.data.settings.imagePresets.find(
       (p) => p.id === 'bytedance:seedream@5.5',
@@ -1132,8 +1132,8 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         ttsProvider: 'kokoro',
         ttsEdgeVoice: 'bn-BD-NabanitaNeural',
         ttsKokoroVoice: 'af_heart',
-        ttsElevenLabsVoiceId: 'bd-custom-voice-123',
-        ttsElevenLabsModelId: 'eleven_v3',
+        ttsZeoToolVoiceId: 'bd-custom-voice-123',
+        ttsZeoToolModelId: 'eleven_v4',
       },
     });
     assert.equal(putRes.status, 200, putRes.rawText);
@@ -1144,23 +1144,35 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(activeTts.ttsProvider, 'kokoro');
     assert.equal(activeTts.ttsEdgeVoice, 'bn-BD-NabanitaNeural');
     assert.equal(activeTts.ttsKokoroVoice, 'af_heart');
-    assert.equal(activeTts.ttsElevenLabsVoiceId, 'bd-custom-voice-123');
-    assert.equal(activeTts.ttsElevenLabsModelId, 'eleven_v3');
+    assert.equal(activeTts.ttsZeoToolVoiceId, 'bd-custom-voice-123');
+    assert.equal(activeTts.ttsZeoToolModelId, 'eleven_v4');
 
-    // Verify Kokoro-82M English TTS + Bengali Edge-TTS safety fallback + ElevenLabs REST calls via mocked fetch
+    // Verify Kokoro-82M English TTS + Bengali Edge-TTS safety fallback + ZeoTool REST calls via mocked fetch
     const prevFetch = globalThis.fetch;
-    const prevElKey = process.env.ELEVENLABS_API_KEY;
+    const prevZeoKey = process.env.ZEOTOOL_API_KEY;
     const ttsTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-tts-test-'));
     try {
-      process.env.ELEVENLABS_API_KEY = 'el-mock-key';
-      let capturedElModel = '';
+      process.env.ZEOTOOL_API_KEY = 'zt-mock-key';
+      let capturedZtModel = '';
 
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const urlStr = typeof input === 'string' ? input : input.toString();
-        if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
-          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model_id?: string };
-          capturedElModel = parsedBody.model_id || '';
-          return new Response(Buffer.from('mock-el-mp3'), {
+        if (urlStr.endsWith('/text-to-speech')) {
+          const parsedBody = JSON.parse(String(init?.body || '{}')) as { model?: string; model_id?: string };
+          capturedZtModel = parsedBody.model || parsedBody.model_id || '';
+          return new Response(
+            JSON.stringify({
+              success: true,
+              data: { audio_url: 'https://zeotool.com/mock-audio.mp3' },
+            }),
+            {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            },
+          );
+        }
+        if (urlStr.endsWith('/mock-audio.mp3')) {
+          return new Response(Buffer.from('mock-zt-mp3'), {
             status: 200,
             headers: { 'Content-Type': 'audio/mpeg' },
           });
@@ -1182,18 +1194,18 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       assert.equal(kokoroEnRes.json.data.usedFallback, false);
       assert.ok(kokoroEnRes.json.data.audioDataUrl.startsWith('data:audio/mpeg;base64,'));
 
-      const elRes = await synthesizeSpeech(
+      const ztRes = await synthesizeSpeech(
         'স্বাগতম স্মার্ট ফাইন্যান্সে',
-        path.join(ttsTmpDir, 'el.mp3'),
-        { ttsProvider: 'elevenlabs' },
+        path.join(ttsTmpDir, 'zt.mp3'),
+        { ttsProvider: 'zeotool' },
       );
-      assert.equal(elRes.provider, 'elevenlabs');
-      assert.equal(elRes.voice, 'bd-custom-voice-123');
-      assert.equal(capturedElModel, 'eleven_v3');
+      assert.equal(ztRes.provider, 'zeotool');
+      assert.equal(ztRes.voice, 'bd-custom-voice-123');
+      assert.equal(capturedZtModel, 'eleven_v4');
     } finally {
       globalThis.fetch = prevFetch;
-      if (prevElKey === undefined) delete process.env.ELEVENLABS_API_KEY;
-      else process.env.ELEVENLABS_API_KEY = prevElKey;
+      if (prevZeoKey === undefined) delete process.env.ZEOTOOL_API_KEY;
+      else process.env.ZEOTOOL_API_KEY = prevZeoKey;
       await fs.rm(ttsTmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
 
@@ -1675,51 +1687,72 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
   assert.equal(listARes.json.data.channels.length, 0);
   assert.equal(listBRes.json.data.channels.some((c) => c.id === channelId), true);
 
-  // Verify white-label Brand Voice upload (cloned onto active ElevenLabs backend) & Kokoro-82M local TTS
+  // Verify white-label Brand Voice upload (cloned onto active ZeoTool backend) & Kokoro-82M local TTS
   const prevFetch = globalThis.fetch;
   const prevZeoKey = process.env.ZEOTOOL_API_KEY;
-  const prevElKey = process.env.ELEVENLABS_API_KEY;
   let uploadedFilePath = '';
   const previousPlatformSettingsForVoice = await PlatformSettings.findOne({ key: 'ai_models' }).lean();
 
   try {
-    delete process.env.ZEOTOOL_API_KEY;
-    process.env.ELEVENLABS_API_KEY = 'el-mock-key';
+    process.env.ZEOTOOL_API_KEY = 'zt-mock-key';
     await PlatformSettings.findOneAndUpdate(
       { key: 'ai_models' },
-      { $set: { ttsProvider: 'elevenlabs' } },
+      { $set: { ttsProvider: 'zeotool' } },
       { upsert: true },
     );
     invalidateAiPlatformSettingsCache();
 
-    let elCloneCalled = false;
+    let ztCloneCalled = false;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === 'string' ? input : input.toString();
-      if (urlStr === 'https://api.elevenlabs.io/v1/voices/add') {
-        elCloneCalled = true;
-        assert.ok(init?.body instanceof FormData, 'ElevenLabs clone must send FormData');
-        return new Response(JSON.stringify({ voice_id: 'el-ws-clone-202' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
+      if (urlStr.endsWith('/voice-clones')) {
+        ztCloneCalled = true;
+        const parsed = JSON.parse(String(init?.body || '{}')) as { voice_name?: string; audio_base64?: string };
+        assert.ok(parsed.audio_base64, 'ZeoTool clone must send audio_base64');
+        return new Response(
+          JSON.stringify({ success: true, data: { voice_id: 'zt-ws-clone-202' } }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
       }
-      if (urlStr === 'https://api.elevenlabs.io/v1/voices') {
+      if (urlStr.includes('/voices')) {
         return new Response(
           JSON.stringify({
-            voices: [
-              {
-                voice_id: 'el-bangla-preset-01',
-                name: 'Dhaka Studio Male',
-                category: 'premade',
-                labels: { gender: 'male', accent: 'Bangladeshi', language: 'bn' },
-              },
-            ],
+            success: true,
+            data: {
+              total: 1,
+              count: 1,
+              voices: [
+                {
+                  voice_id: 'zt-bangla-preset-01',
+                  name: 'Dhaka Studio Male',
+                  gender: 'male',
+                  age: 'young',
+                  accent: 'Bangladeshi',
+                  languages: ['bn'],
+                },
+              ],
+            },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
+      if (urlStr.endsWith('/text-to-speech')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: { audio_url: 'https://zeotool.com/mock-preview.mp3' },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
+      }
+      if (urlStr.endsWith('/mock-preview.mp3')) {
         return new Response(Buffer.from('ID3mock-preview-mp3'), {
           status: 200,
           headers: { 'Content-Type': 'audio/mpeg' },
@@ -1728,7 +1761,23 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
       return prevFetch(input, init);
     }) as typeof fetch;
 
-    const dummyMp3Base64 = Buffer.alloc(2048, 0xaa).toString('base64');
+    const { execFileSync } = await import('node:child_process');
+    const { resolveFfmpegBinary } = await import('../modules/content/ffmpeg.service.js');
+    const sampleTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-sample-src-'));
+    const sampleMp3Path = path.join(sampleTmpDir, 'founder-15s.mp3');
+    execFileSync(resolveFfmpegBinary(), [
+      '-y',
+      '-f',
+      'lavfi',
+      '-i',
+      'sine=frequency=220:duration=15.5',
+      '-b:a',
+      '32k',
+      sampleMp3Path,
+    ]);
+    const dummyMp3Base64 = (await fs.readFile(sampleMp3Path)).toString('base64');
+    await fs.rm(sampleTmpDir, { recursive: true, force: true }).catch(() => undefined);
+
     const uploadVoiceRes = await apiRequest<{
       ok: boolean;
       data: {
@@ -1738,7 +1787,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
           voiceStatus: string;
           voiceSampleUrl: string;
           voiceMode: string;
-          voiceElevenLabsId?: string;
+          voiceZeoToolId?: string;
         };
       };
     }>(`/api/v1/workspaces/${encodeURIComponent(wsAId)}/voice`, {
@@ -1753,7 +1802,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
       },
     });
     assert.equal(uploadVoiceRes.status, 200, uploadVoiceRes.rawText);
-    assert.equal(elCloneCalled, true);
+    assert.equal(ztCloneCalled, true);
 
     const wsVoiceView = uploadVoiceRes.json.data.workspace;
     assert.equal(wsVoiceView.hasCustomVoice, true);
@@ -1781,7 +1830,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(Buffer.from(await sampleRangeRes.arrayBuffer()).byteLength, 16);
 
     // White-label privacy assertion: third-party vendor IDs & names must NEVER appear in API JSON
-    assert.equal(wsVoiceView.voiceElevenLabsId, undefined);
+    assert.equal(wsVoiceView.voiceZeoToolId, undefined);
     assert.equal(/zeotool|elevenlabs|kokoro/i.test(uploadVoiceRes.rawText), false);
 
     // Track local uploaded sample file for cleanup
@@ -1798,13 +1847,13 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Image'), undefined);
     assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Text'), undefined);
 
-    const elOverride = await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Reel');
-    assert.deepEqual(elOverride, {
-      ttsProvider: 'elevenlabs',
-      ttsElevenLabsVoiceId: 'el-ws-clone-202',
+    const ztOverride = await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Reel');
+    assert.deepEqual(ztOverride, {
+      ttsProvider: 'zeotool',
+      ttsZeoToolVoiceId: 'zt-ws-clone-202',
     });
 
-    // When Super Admin switches to free Kokoro-82M, legacy ElevenLabs clone remains honored for Reels,
+    // When Super Admin switches to free Kokoro-82M, legacy ZeoTool clone remains honored for Reels,
     // while switching catalog to Kokoro skips external APIs and synthesizes English locally at $0 cost
     await PlatformSettings.findOneAndUpdate(
       { key: 'ai_models' },
@@ -1813,14 +1862,14 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     );
     invalidateAiPlatformSettingsCache();
     assert.deepEqual(await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Reel'), {
-      ttsProvider: 'elevenlabs',
-      ttsElevenLabsVoiceId: 'el-ws-clone-202',
+      ttsProvider: 'zeotool',
+      ttsZeoToolVoiceId: 'zt-ws-clone-202',
     });
 
-    // Restore ElevenLabs before catalog assertions below
+    // Restore ZeoTool before catalog assertions below
     await PlatformSettings.findOneAndUpdate(
       { key: 'ai_models' },
-      { $set: { ttsProvider: 'elevenlabs' } },
+      { $set: { ttsProvider: 'zeotool' } },
       { upsert: true },
     );
     invalidateAiPlatformSettingsCache();
@@ -1837,7 +1886,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(catalogRes.status, 200, catalogRes.rawText);
     assert.equal(catalogRes.json.data.supportsCustomCloning, true);
     assert.equal(/fish|elevenlabs|zeotool/i.test(catalogRes.rawText), false);
-    assert.ok(catalogRes.json.data.voices.some((v) => v.id === 'el-bangla-preset-01'));
+    assert.ok(catalogRes.json.data.voices.some((v) => v.id === 'zt-bangla-preset-01'));
 
     const presetSwitchRes = await apiRequest<{
       ok: boolean;
@@ -1848,7 +1897,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
       tenantId,
       body: {
         voiceMode: 'catalog_preset',
-        selectedPlatformVoiceId: 'el-bangla-preset-01',
+        selectedPlatformVoiceId: 'zt-bangla-preset-01',
         selectedPlatformVoiceName: 'Dhaka Studio Male',
       },
     });
@@ -1858,8 +1907,8 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
 
     const wsDocPreset = await WorkspaceConfig.findById(wsAId);
     assert.deepEqual(await resolveWorkspaceVoiceOverride(wsDocPreset, 'Reel'), {
-      ttsProvider: 'elevenlabs',
-      ttsElevenLabsVoiceId: 'el-bangla-preset-01',
+      ttsProvider: 'zeotool',
+      ttsZeoToolVoiceId: 'zt-bangla-preset-01',
     });
 
     const previewRes = await apiRequest<{
@@ -1871,7 +1920,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
       tenantId,
       body: {
         voiceMode: 'catalog_preset',
-        selectedPlatformVoiceId: 'el-bangla-preset-01',
+        selectedPlatformVoiceId: 'zt-bangla-preset-01',
         text: 'টেস্ট ভয়েস প্রিভিউ',
       },
     });
@@ -1917,8 +1966,6 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     globalThis.fetch = prevFetch;
     if (prevZeoKey === undefined) delete process.env.ZEOTOOL_API_KEY;
     else process.env.ZEOTOOL_API_KEY = prevZeoKey;
-    if (prevElKey === undefined) delete process.env.ELEVENLABS_API_KEY;
-    else process.env.ELEVENLABS_API_KEY = prevElKey;
     await restorePlatformSettingsSnapshot(previousPlatformSettingsForVoice);
     if (uploadedFilePath) {
       await fs.rm(uploadedFilePath, { force: true }).catch(() => {});
@@ -2171,22 +2218,41 @@ test('Dual-mode In-App AI Brain, Google URL ID extraction, AI Topic Suggestions,
           headers: { 'Content-Type': 'application/json' },
         });
       }
-      if (urlStr === 'https://api.elevenlabs.io/v1/voices') {
+      if (urlStr.includes('/voices')) {
         return new Response(
           JSON.stringify({
-            voices: [
-              {
-                voice_id: 'el-bangla-preset-01',
-                name: 'Dhaka Studio Male',
-                category: 'premade',
-                labels: { gender: 'male', accent: 'Bangladeshi', language: 'bn' },
-              },
-            ],
+            success: true,
+            data: {
+              total: 1,
+              count: 1,
+              voices: [
+                {
+                  voice_id: 'zt-bangla-preset-01',
+                  name: 'Dhaka Studio Male',
+                  gender: 'male',
+                  age: 'young',
+                  accent: 'Bangladeshi',
+                  languages: ['bn'],
+                },
+              ],
+            },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
+      if (urlStr.endsWith('/text-to-speech')) {
+        return new Response(
+          JSON.stringify({
+            success: true,
+            data: { audio_url: 'https://zeotool.com/mock-preview.mp3' },
+          }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        );
+      }
+      if (urlStr.endsWith('/mock-preview.mp3')) {
         return new Response(Buffer.from('ID3mock-preview-mp3'), {
           status: 200,
           headers: { 'Content-Type': 'audio/mpeg' },

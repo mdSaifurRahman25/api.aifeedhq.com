@@ -238,6 +238,23 @@ export async function sendIdeaChatTurn(params: {
   let sttProvider = '';
 
   if (params.audioBase64?.trim()) {
+    const sub = await Subscription.findOne({ tenantId: params.tenantId }).lean();
+    const isPaid = Boolean(sub && sub.status === 'active' && sub.planCode !== 'free');
+    const sttLimit = isPaid ? 50 : 10;
+    const dateKey = new Date().toISOString().slice(0, 10);
+    const sttRl = await consumeRateLimit(
+      `ideas:voice-stt:${params.tenantId}:${dateKey}`,
+      sttLimit,
+      86_400,
+    );
+    if (!sttRl.allowed) {
+      throw new AppError(
+        `Daily voice idea transcription limit reached (${sttLimit}/day). Type your message or retry tomorrow.`,
+        429,
+        'RATE_LIMITED',
+        { retryAfterSeconds: sttRl.retryAfterSeconds },
+      );
+    }
     const decoded = decodeBase64Audio(params.audioBase64);
     if (!decoded.buffer.length || decoded.buffer.length > 18 * 1024 * 1024) {
       throw new AppError('Voice audio must be between 1 byte and 18 MB.', 400, 'VALIDATION_ERROR');

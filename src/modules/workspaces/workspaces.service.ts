@@ -633,8 +633,7 @@ async function runWorkspaceVoiceCloneAndPersist(params: {
           ? params.voiceSampleContentType || 'audio/mpeg'
           : '',
         voiceMode: 'cloned_brand',
-        voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
-        voiceZeoToolId: cloned.provider === 'zeotool' ? cloned.voiceId : '',
+        voiceZeoToolId: cloned.voiceId,
         ...(params.voiceSampleData ? { voiceSampleData: params.voiceSampleData } : {}),
       },
       ...(!params.voiceSampleData ? { $unset: { voiceSampleData: 1 } } : {}),
@@ -667,7 +666,6 @@ async function runWorkspaceVoiceCloneAndPersist(params: {
           voiceSampleUrl: '',
           voiceSampleContentType: '',
           voiceMode: 'platform_default',
-          voiceElevenLabsId: '',
           voiceZeoToolId: '',
         },
         $unset: {
@@ -765,7 +763,6 @@ export async function uploadWorkspaceBrandVoice(
         voiceSampleUrl: storedUrl,
         voiceSampleContentType: persistedSampleContentType,
         voiceMode: 'platform_default',
-        voiceElevenLabsId: '',
         voiceZeoToolId: '',
         ...(persistedSampleData ? { voiceSampleData: persistedSampleData } : {}),
       },
@@ -883,7 +880,6 @@ export async function clearWorkspaceBrandVoice(
         voiceSampleUrl: '',
         voiceSampleContentType: '',
         voiceMode: 'platform_default',
-        voiceElevenLabsId: '',
         voiceZeoToolId: '',
       },
       $unset: {
@@ -935,10 +931,7 @@ export async function previewWorkspaceVoice(
       ? body.voiceMode
       : undefined;
 
-  const hasCustomVoice = Boolean(
-    workspace.voiceZeoToolId?.trim() ||
-      workspace.voiceElevenLabsId?.trim(),
-  );
+  const hasCustomVoice = Boolean(workspace.voiceZeoToolId?.trim());
   if (requestedMode === 'cloned_brand' && !hasCustomVoice) {
     throw new AppError(
       'Upload or record a 15–60 second voice sample and complete training first.',

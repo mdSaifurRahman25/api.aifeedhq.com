@@ -86,7 +86,7 @@ export async function generateContentHandler(req: Request, res: Response): Promi
           : postType === 'Reel'
             ? Math.max(1, cp.reel2dBase)
             : postType === 'Carousel'
-              ? Math.max(1, cp.imageGenerate * 2)
+              ? 2
               : Math.max(1, cp.imageGenerate);
       debitKey = `content-gen:${req.tenant!.id}:${Date.now()}`;
       try {

@@ -15,7 +15,7 @@ export interface ITextModelConfig {
   enabled: boolean;
 }
 
-export type TtsProviderSetting = 'edge-tts' | 'kokoro' | 'elevenlabs' | 'zeotool';
+export type TtsProviderSetting = 'edge-tts' | 'kokoro' | 'zeotool';
 export type OpenRouterImageQualitySetting = 'auto' | 'low' | 'medium' | 'high';
 
 export interface ICreditPricingConfig {
@@ -40,8 +40,6 @@ export interface IPlatformSettings extends Document {
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
   ttsKokoroVoice: string;
-  ttsElevenLabsVoiceId: string;
-  ttsElevenLabsModelId: string;
   ttsZeoToolVoiceId: string;
   ttsZeoToolModelId: string;
   publishedVideoRetentionHours: number;
@@ -107,13 +105,11 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     englishOverlayFont: { type: String, default: '', trim: true },
     ttsProvider: {
       type: String,
-      enum: ['edge-tts', 'kokoro', 'elevenlabs', 'zeotool'],
+      enum: ['edge-tts', 'kokoro', 'zeotool'],
       default: 'edge-tts',
     },
     ttsEdgeVoice: { type: String, default: 'bn-BD-PradeepNeural', trim: true },
     ttsKokoroVoice: { type: String, default: 'af_heart', trim: true },
-    ttsElevenLabsVoiceId: { type: String, default: '', trim: true },
-    ttsElevenLabsModelId: { type: String, default: 'eleven_v3', trim: true },
     ttsZeoToolVoiceId: { type: String, default: '', trim: true },
     ttsZeoToolModelId: { type: String, default: 'eleven_v4', trim: true },
     publishedVideoRetentionHours: { type: Number, default: 24, min: 1, max: 8760 },

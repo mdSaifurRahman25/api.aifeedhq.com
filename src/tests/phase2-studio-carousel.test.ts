@@ -255,7 +255,7 @@ test('Phase 2: Studio Image & Carousel credit debit/refund, policy & multi-platf
       );
     }
 
-    if (url.includes('mock-cdn.local/')) {
+    if (url.includes('cdn.example.com/')) {
       return new Response(Buffer.from(TINY_PNG_BASE64, 'base64'), {
         status: 200,
         headers: { 'Content-Type': 'image/png' },
@@ -314,10 +314,11 @@ test('Phase 2: Studio Image & Carousel credit debit/refund, policy & multi-platf
     assert.equal(imgRes.json.data.creditsCharged, 1);
     assert.equal(imgRes.json.data.wallet.totalBalance, 9);
 
-    // 4. Studio Carousel Generate (3 slides) -> Debits 3 credits (6 remaining)
-    const carRes = await apiRequest<{
+    // 4a. Studio Smart Design Carousel (3 slides) -> Debits 1 credit (8 remaining)
+    const carSmart3 = await apiRequest<{
       ok: boolean;
       data: {
+        mode: string;
         slides: Array<{ index: number; imageDataUrl: string; headline: string }>;
         creditsCharged: number;
         wallet: { totalBalance: number };
@@ -330,14 +331,71 @@ test('Phase 2: Studio Image & Carousel credit debit/refund, policy & multi-platf
         workspaceId,
         topic: '3 steps to start an emergency fund',
         slideCount: 3,
+        mode: 'smart_design',
+        aspectRatio: '4:5',
+        headlineMode: 'clean',
+      },
+    });
+    assert.equal(carSmart3.status, 200, carSmart3.rawText);
+    assert.equal(carSmart3.json.data.mode, 'smart_design');
+    assert.equal(carSmart3.json.data.slides.length, 3);
+    assert.equal(carSmart3.json.data.creditsCharged, 1);
+    assert.equal(carSmart3.json.data.wallet.totalBalance, 8);
+
+    // 4b. Studio Smart Design Carousel (5 slides) -> Debits 2 credits (6 remaining)
+    const carSmart5 = await apiRequest<{
+      ok: boolean;
+      data: {
+        mode: string;
+        slides: Array<{ index: number; imageDataUrl: string; headline: string }>;
+        creditsCharged: number;
+        wallet: { totalBalance: number };
+      };
+    }>('/api/v1/studio/carousel/generate', {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        topic: '5 salary rules for Dhaka earners',
+        slideCount: 5,
+        mode: 'smart_design',
+        aspectRatio: '4:5',
+        headlineMode: 'clean',
+      },
+    });
+    assert.equal(carSmart5.status, 200, carSmart5.rawText);
+    assert.equal(carSmart5.json.data.slides.length, 5);
+    assert.equal(carSmart5.json.data.creditsCharged, 2);
+    assert.equal(carSmart5.json.data.wallet.totalBalance, 6);
+
+    // 4c. Studio AI Artwork Carousel (3 slides) -> Debits 3 credits (3 remaining)
+    const carRes = await apiRequest<{
+      ok: boolean;
+      data: {
+        mode: string;
+        slides: Array<{ index: number; imageDataUrl: string; headline: string }>;
+        creditsCharged: number;
+        wallet: { totalBalance: number };
+      };
+    }>('/api/v1/studio/carousel/generate', {
+      method: 'POST',
+      cookie: user.cookie,
+      tenantId,
+      body: {
+        workspaceId,
+        topic: '3 steps to start an emergency fund',
+        slideCount: 3,
+        mode: 'ai_artwork',
         aspectRatio: '4:5',
         headlineMode: 'clean',
       },
     });
     assert.equal(carRes.status, 200, carRes.rawText);
+    assert.equal(carRes.json.data.mode, 'ai_artwork');
     assert.equal(carRes.json.data.slides.length, 3);
     assert.equal(carRes.json.data.creditsCharged, 3);
-    assert.equal(carRes.json.data.wallet.totalBalance, 6);
+    assert.equal(carRes.json.data.wallet.totalBalance, 3);
 
     // 5. Connect Facebook & X channels, verify Carousel scheduling + Pinterest rejection
     const fbCh = await apiRequest<{ ok: boolean; data: { channel: { id: string } } }>(
@@ -387,8 +445,8 @@ test('Phase 2: Studio Image & Carousel credit debit/refund, policy & multi-platf
         postType: 'Carousel',
         topic: 'Test Carousel',
         mediaUrls: [
-          'https://mock-cdn.local/s1.png',
-          'https://mock-cdn.local/s2.png',
+          'https://cdn.example.com/s1.png',
+          'https://cdn.example.com/s2.png',
         ],
       },
     });
@@ -407,13 +465,13 @@ test('Phase 2: Studio Image & Carousel credit debit/refund, policy & multi-platf
           postType: 'Carousel',
           topic: '5-Slide Emergency Fund Guide',
           caption: 'Swipe through all 5 saving tips.',
-          mediaUrl: 'https://mock-cdn.local/s1.png',
+          mediaUrl: 'https://cdn.example.com/s1.png',
           mediaUrls: [
-            'https://mock-cdn.local/s1.png',
-            'https://mock-cdn.local/s2.png',
-            'https://mock-cdn.local/s3.png',
-            'https://mock-cdn.local/s4.png',
-            'https://mock-cdn.local/s5.png',
+            'https://cdn.example.com/s1.png',
+            'https://cdn.example.com/s2.png',
+            'https://cdn.example.com/s3.png',
+            'https://cdn.example.com/s4.png',
+            'https://cdn.example.com/s5.png',
           ],
           scheduledTime: new Date(Date.now() - 5000).toISOString(),
         },

@@ -60,12 +60,9 @@ export interface AiPlatformSettingsView {
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
   ttsKokoroVoice: string;
-  ttsElevenLabsVoiceId: string;
-  ttsElevenLabsModelId: string;
   ttsZeoToolVoiceId: string;
   ttsZeoToolModelId: string;
   kokoroAvailable: boolean;
-  elevenLabsApiKeyConfigured: boolean;
   zeoToolApiKeyConfigured: boolean;
   ttsPresets: TtsVoicePreset[];
   publishedVideoRetentionHours: number;
@@ -170,14 +167,6 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     gender: 'Custom',
     locale: 'bn / 70+',
     notes: 'Low-cost ElevenLabs V4/V3 voices & client Bengali voice clones via ZEOTOOL_API_KEY.',
-  },
-  {
-    id: 'elevenlabs-custom',
-    provider: 'elevenlabs',
-    label: 'ElevenLabs Direct (Voice Clone · Pro)',
-    gender: 'Custom',
-    locale: 'bn / 70+',
-    notes: 'Flagship ElevenLabs neural & voice cloning engine (ELEVENLABS_API_KEY).',
   },
 ];
 
@@ -427,12 +416,9 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     ttsProvider: 'edge-tts',
     ttsEdgeVoice: resolveDefaultEdgeVoice(),
     ttsKokoroVoice: process.env.KOKORO_VOICE?.trim() || 'af_heart',
-    ttsElevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID?.trim() || '',
-    ttsElevenLabsModelId: process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_v3',
     ttsZeoToolVoiceId: process.env.ZEOTOOL_VOICE_ID?.trim() || '',
     ttsZeoToolModelId: process.env.ZEOTOOL_TTS_MODEL?.trim() || 'eleven_v4',
     kokoroAvailable: isKokoroModelFilesPresent(),
-    elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
     zeoToolApiKeyConfigured: Boolean(process.env.ZEOTOOL_API_KEY?.trim()),
     ttsPresets: [...TTS_VOICE_PRESETS],
     publishedVideoRetentionHours: resolveDefaultPublishedVideoRetentionHours(),
@@ -527,24 +513,17 @@ export async function getEffectiveAiPlatformSettings(options?: {
           ? doc.englishOverlayFont.trim()
           : process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
       ttsProvider:
-        doc.ttsProvider === 'elevenlabs' ||
         doc.ttsProvider === 'kokoro' ||
         doc.ttsProvider === 'zeotool'
           ? doc.ttsProvider
-          : 'edge-tts',
+          : (doc.ttsProvider as string) === 'elevenlabs' && process.env.ZEOTOOL_API_KEY?.trim()
+            ? 'zeotool'
+            : 'edge-tts',
       ttsEdgeVoice: doc.ttsEdgeVoice?.trim() || resolveDefaultEdgeVoice(),
       ttsKokoroVoice:
         typeof doc.ttsKokoroVoice === 'string' && doc.ttsKokoroVoice.trim()
           ? doc.ttsKokoroVoice.trim()
           : process.env.KOKORO_VOICE?.trim() || 'af_heart',
-      ttsElevenLabsVoiceId:
-        typeof doc.ttsElevenLabsVoiceId === 'string'
-          ? doc.ttsElevenLabsVoiceId.trim()
-          : process.env.ELEVENLABS_VOICE_ID?.trim() || '',
-      ttsElevenLabsModelId:
-        doc.ttsElevenLabsModelId?.trim() ||
-        process.env.ELEVENLABS_MODEL_ID?.trim() ||
-        'eleven_v3',
       ttsZeoToolVoiceId:
         typeof doc.ttsZeoToolVoiceId === 'string'
           ? doc.ttsZeoToolVoiceId.trim()
@@ -554,7 +533,6 @@ export async function getEffectiveAiPlatformSettings(options?: {
         process.env.ZEOTOOL_TTS_MODEL?.trim() ||
         'eleven_v4',
       kokoroAvailable: isKokoroModelFilesPresent(),
-      elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
       zeoToolApiKeyConfigured: Boolean(process.env.ZEOTOOL_API_KEY?.trim()),
       ttsPresets: [...TTS_VOICE_PRESETS],
       publishedVideoRetentionHours:
@@ -696,8 +674,6 @@ export async function getActiveTtsConfig(): Promise<{
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
   ttsKokoroVoice: string;
-  ttsElevenLabsVoiceId: string;
-  ttsElevenLabsModelId: string;
   ttsZeoToolVoiceId: string;
   ttsZeoToolModelId: string;
 }> {
@@ -706,8 +682,6 @@ export async function getActiveTtsConfig(): Promise<{
     ttsProvider: settings.ttsProvider,
     ttsEdgeVoice: settings.ttsEdgeVoice || 'bn-BD-PradeepNeural',
     ttsKokoroVoice: settings.ttsKokoroVoice || 'af_heart',
-    ttsElevenLabsVoiceId: settings.ttsElevenLabsVoiceId || '',
-    ttsElevenLabsModelId: settings.ttsElevenLabsModelId || 'eleven_v3',
     ttsZeoToolVoiceId: settings.ttsZeoToolVoiceId || '',
     ttsZeoToolModelId: settings.ttsZeoToolModelId || 'eleven_v4',
   };
@@ -764,8 +738,6 @@ export interface UpdateAiSettingsInput {
   ttsProvider?: TtsProviderSetting;
   ttsEdgeVoice?: string;
   ttsKokoroVoice?: string;
-  ttsElevenLabsVoiceId?: string;
-  ttsElevenLabsModelId?: string;
   ttsZeoToolVoiceId?: string;
   ttsZeoToolModelId?: string;
   publishedVideoRetentionHours?: number;
@@ -921,11 +893,10 @@ export async function updateAiPlatformSettings(params: {
     if (
       params.input.ttsProvider !== 'edge-tts' &&
       params.input.ttsProvider !== 'kokoro' &&
-      params.input.ttsProvider !== 'elevenlabs' &&
       params.input.ttsProvider !== 'zeotool'
     ) {
       throw new AppError(
-        'Invalid ttsProvider; expected edge-tts, kokoro, elevenlabs, or zeotool.',
+        'Invalid ttsProvider; expected edge-tts, kokoro, or zeotool.',
         400,
         'VALIDATION_ERROR',
       );
@@ -941,14 +912,6 @@ export async function updateAiPlatformSettings(params: {
     typeof params.input.ttsKokoroVoice === 'string'
       ? params.input.ttsKokoroVoice.trim().slice(0, 60) || 'af_heart'
       : current.ttsKokoroVoice;
-  const ttsElevenLabsVoiceId =
-    typeof params.input.ttsElevenLabsVoiceId === 'string'
-      ? params.input.ttsElevenLabsVoiceId.trim().slice(0, 120)
-      : current.ttsElevenLabsVoiceId;
-  const ttsElevenLabsModelId =
-    typeof params.input.ttsElevenLabsModelId === 'string'
-      ? params.input.ttsElevenLabsModelId.trim().slice(0, 100) || 'eleven_v3'
-      : current.ttsElevenLabsModelId;
   const ttsZeoToolVoiceId =
     typeof params.input.ttsZeoToolVoiceId === 'string'
       ? params.input.ttsZeoToolVoiceId.trim().slice(0, 120)
@@ -1090,8 +1053,6 @@ export async function updateAiPlatformSettings(params: {
         ttsProvider,
         ttsEdgeVoice,
         ttsKokoroVoice,
-        ttsElevenLabsVoiceId,
-        ttsElevenLabsModelId,
         ttsZeoToolVoiceId,
         ttsZeoToolModelId,
         publishedVideoRetentionHours,

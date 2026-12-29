@@ -58,10 +58,7 @@ export function serializeWorkspace(doc: IWorkspaceConfig | null) {
     decryptedToken = '';
   }
 
-  const hasCustomVoice = Boolean(
-    doc.voiceElevenLabsId ||
-      doc.voiceZeoToolId,
-  );
+  const hasCustomVoice = Boolean(doc.voiceZeoToolId);
   const voiceMode = resolveSerializedVoiceMode(doc, hasCustomVoice);
 
   return {

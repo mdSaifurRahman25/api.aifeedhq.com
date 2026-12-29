@@ -19,6 +19,7 @@ import {
   type ReelSubtitleStyle,
   type ReelVisualMotion,
   renderHybridTimelineVideo,
+  resolveFfmpegBinary,
   splitCaptionPhrasesWeighted,
 } from './ffmpeg.service.js';
 
@@ -1323,6 +1324,515 @@ export async function renderHyperFramesMotionVideo(params: HyperFramesRenderPara
       template: built.template,
       durationSec: built.totalDurationSec,
     };
+  } finally {
+    if (locked) {
+      await releaseDistributedLock(HYPERFRAMES_LOCK_KEY, lockOwner).catch(() => undefined);
+    }
+    await fs.rm(projectDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+export interface HyperFramesCarouselSlideInput {
+  index: number;
+  headline: string;
+  bodyText?: string;
+  badgeText?: string;
+  graphicPath?: string;
+  customImagePath?: string;
+}
+
+export interface HyperFramesCarouselRenderParams {
+  topic: string;
+  aspectRatio: '4:5' | '1:1' | '9:16';
+  slides: HyperFramesCarouselSlideInput[];
+  outputDir: string;
+  templateId?: HyperFramesTemplateId;
+  templateSeed?: string;
+  backdropTheme?: ReelMotionBackdropTheme;
+  logoPath?: string;
+  skipLock?: boolean;
+}
+
+function buildSmartCarouselSlideHtml(params: {
+  slide: HyperFramesCarouselSlideInput;
+  slideIdx: number;
+  totalSlides: number;
+  width: number;
+  height: number;
+  template: HyperFramesTemplateVariant;
+  palette: PaletteConfig;
+  mediaRelSrc: string | null;
+  mediaIsPhoto: boolean;
+  logoRelSrc: string | null;
+  isBengali: boolean;
+}): string {
+  const {
+    slide,
+    slideIdx,
+    totalSlides,
+    width,
+    height,
+    template,
+    palette,
+    mediaRelSrc,
+    mediaIsPhoto,
+    logoRelSrc,
+    isBengali,
+  } = params;
+
+  const isCover = slideIdx === 0;
+  const isLast = slideIdx === totalSlides - 1;
+  const stepNum = String(slideIdx + 1).padStart(2, '0');
+  const totalStr = String(totalSlides).padStart(2, '0');
+  const defaultBadge = isCover
+    ? isBengali
+      ? 'মূল বিষয়'
+      : 'COVER GUIDE'
+    : isLast
+      ? isBengali
+        ? `শেষ ধাপ · ${stepNum}/${totalStr}`
+        : `KEY TAKEAWAY · ${stepNum}/${totalStr}`
+      : isBengali
+        ? `পয়েন্ট ${stepNum} / ${totalStr}`
+        : `STEP ${stepNum} / ${totalStr}`;
+  const badge = escapeHtml(slide.badgeText?.trim() || defaultBadge);
+  const headline = escapeHtml((slide.headline || `Slide ${slideIdx + 1}`).trim());
+  const body = escapeHtml((slide.bodyText || '').trim());
+  const footerCta = isLast
+    ? isBengali
+      ? 'পোস্টটি সেভ ও শেয়ার করুন ★'
+      : 'Save & Share This Guide ★'
+    : isBengali
+      ? 'পরের স্লাইড দেখুন →'
+      : 'Swipe to Continue →';
+
+  const isSquare = width === height;
+  const isLight = Boolean(palette.isLight);
+  const isEditorial = template === 'editorial_bold';
+  const isBento = template === 'bento_stat_card';
+  const isSplit = template === 'split_story_vertical';
+  const isFullbleed = template === 'cinematic_fullbleed';
+  const isKinetic = template === 'kinetic_big_type';
+  const isMinimalRail = template === 'minimal_rail_badge';
+
+  const headSizePx = isCover
+    ? headline.length > 52
+      ? 54
+      : 66
+    : headline.length > 55
+      ? 42
+      : isSquare
+        ? 46
+        : 52;
+  const bodySizePx = isSquare ? 26 : 30;
+  const graphicBoxH = isSquare ? 290 : height >= 1600 ? 520 : 390;
+
+  const dotStrip = Array.from({ length: totalSlides }, (_, idx) => {
+    const active = idx === slideIdx;
+    return `<span style="display:inline-block;height:8px;width:${active ? '34px' : '10px'};border-radius:999px;background:${active ? palette.accent : isLight ? 'rgba(15,23,42,0.18)' : 'rgba(255,255,255,0.22)'};"></span>`;
+  }).join('');
+
+  const topSegments = Array.from({ length: totalSlides }, (_, idx) => {
+    const done = idx <= slideIdx;
+    return `<div style="flex:1;height:5px;border-radius:999px;background:${done ? palette.accent : isLight ? 'rgba(15,23,42,0.14)' : 'rgba(255,255,255,0.18)'};"></div>`;
+  }).join('');
+
+  const mediaBlock = mediaRelSrc
+    ? isFullbleed && mediaIsPhoto
+      ? ''
+      : `<div class="media-card">
+          ${
+            mediaIsPhoto
+              ? `<img src="../${mediaRelSrc}" class="media-photo" alt="" />`
+              : `<img src="../${mediaRelSrc}" class="media-graphic" alt="" />`
+          }
+        </div>`
+    : `<div class="media-card media-num-card">
+        <div class="big-num">${stepNum}</div>
+      </div>`;
+
+  const fullbleedBg =
+    isFullbleed && mediaRelSrc && mediaIsPhoto
+      ? `<img src="../${mediaRelSrc}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.42;" alt="" />
+         <div style="position:absolute;inset:0;background:linear-gradient(180deg, rgba(7,11,20,0.45) 0%, rgba(7,11,20,0.88) 78%);"></div>`
+      : '';
+
+  const splitTopTint = isSplit
+    ? `<div style="position:absolute;left:0;right:0;bottom:0;height:44%;background:${isLight ? '#FFFFFF' : 'rgba(15,23,42,0.92)'};border-top:2px solid ${palette.accent};"></div>`
+    : '';
+
+  const railChrome = isMinimalRail
+    ? `<div style="position:absolute;left:28px;top:90px;bottom:90px;width:4px;border-radius:999px;background:${palette.gridColor};overflow:hidden;">
+         <div style="width:100%;height:${Math.round(((slideIdx + 1) / totalSlides) * 100)}%;background:${palette.accent};border-radius:999px;"></div>
+       </div>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<style>
+  @font-face { font-family: 'HindSiliguriLocal'; src: url('../assets/fonts/HindSiliguri-SemiBold.ttf') format('truetype'); font-weight: 600; }
+  @font-face { font-family: 'HindSiliguriLocal'; src: url('../assets/fonts/HindSiliguri-Bold.ttf') format('truetype'); font-weight: 700; }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body {
+    width: ${width}px; height: ${height}px; overflow: hidden;
+    background: ${palette.bg};
+    color: ${palette.textPrimary};
+    font-family: 'HindSiliguriLocal', 'Hind Siliguri', 'Noto Sans Bengali', 'Inter', system-ui, sans-serif;
+  }
+  .stage {
+    position: relative; width: ${width}px; height: ${height}px; overflow: hidden;
+    background:
+      radial-gradient(circle at 18% 16%, ${palette.glowPrimary} 0%, transparent 52%),
+      radial-gradient(circle at 86% 84%, ${palette.glowSecondary} 0%, transparent 52%),
+      ${palette.bg};
+    padding: ${isSquare ? 56 : 64}px ${isMinimalRail ? 76 : 64}px;
+    display: flex; flex-direction: column; justify-content: space-between;
+  }
+  .grid {
+    position: absolute; inset: 0; pointer-events: none;
+    background-image:
+      ${
+        isLight
+          ? `radial-gradient(${palette.gridColor} 1.5px, transparent 1.5px)`
+          : `linear-gradient(to right, ${palette.gridColor} 1px, transparent 1px), linear-gradient(to bottom, ${palette.gridColor} 1px, transparent 1px)`
+      };
+    background-size: ${isLight ? '32px 32px' : '48px 48px'};
+  }
+  .topbar {
+    position: relative; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 18px;
+  }
+  .seg-row { flex: 1; display: flex; gap: 8px; align-items: center; }
+  .logo-box {
+    background: ${isLight ? 'rgba(255,255,255,0.94)' : 'rgba(15,23,42,0.82)'};
+    border: 1.5px solid ${palette.borderSubtle};
+    border-radius: 14px; padding: 8px 16px; display: flex; align-items: center;
+  }
+  .logo-img { max-height: 44px; max-width: 150px; object-fit: contain; }
+  .content {
+    position: relative; z-index: 3; flex: 1;
+    display: flex; flex-direction: column; justify-content: center;
+    gap: ${isSquare ? 24 : 32}px;
+    text-align: ${isEditorial || isMinimalRail || isBento ? 'left' : 'center'};
+    align-items: ${isEditorial || isMinimalRail || isBento ? 'flex-start' : 'center'};
+  }
+  .badge {
+    display: inline-block;
+    padding: 10px 24px; border-radius: 999px;
+    background: ${palette.badgeBg}; color: ${palette.badgeText};
+    border: 1.5px solid ${palette.accent};
+    font-size: 23px; font-weight: 700; letter-spacing: 0.04em;
+  }
+  .headline {
+    font-size: ${headSizePx}px; font-weight: 700; line-height: 1.24;
+    color: ${palette.textPrimary};
+    ${palette.textShadow !== 'none' ? `text-shadow: ${palette.textShadow};` : ''}
+    overflow-wrap: break-word; max-width: 100%;
+  }
+  .body-card {
+    width: 100%;
+    padding: 24px 28px;
+    border-radius: ${isBento ? 24 : 20}px;
+    background: ${palette.surface};
+    border: ${isBento ? `2px solid ${palette.accent}` : `1.5px solid ${palette.borderSubtle}`};
+    font-size: ${bodySizePx}px; font-weight: 600; line-height: 1.48;
+    color: ${isLight ? '#334155' : 'rgba(241,245,249,0.92)'};
+    text-align: ${isEditorial || isMinimalRail || isBento ? 'left' : 'center'};
+  }
+  .media-card {
+    width: ${isKinetic ? `${Math.round(graphicBoxH * 0.92)}px` : '100%'};
+    height: ${graphicBoxH}px;
+    border-radius: ${isKinetic ? '999px' : isBento ? '28px' : '24px'};
+    background: ${palette.surface};
+    border: ${isBento ? `2px solid ${palette.accent}` : `1.5px solid ${palette.borderSubtle}`};
+    box-shadow: ${isLight ? '0 18px 44px rgba(15,23,42,0.08)' : '0 22px 54px rgba(0,0,0,0.42)'};
+    display: flex; align-items: center; justify-content: center;
+    overflow: hidden;
+  }
+  .media-graphic { max-width: 78%; max-height: 82%; object-fit: contain; }
+  .media-photo { width: 100%; height: 100%; object-fit: cover; }
+  .media-num-card { background: ${palette.accentSoft}; border: 2px solid ${palette.accent}; }
+  .big-num { font-size: 118px; font-weight: 700; color: ${palette.accent}; letter-spacing: -0.04em; }
+  .footer {
+    position: relative; z-index: 3; display: flex; align-items: center; justify-content: space-between; gap: 16px;
+    padding-top: 16px; border-top: 1px solid ${palette.borderSubtle};
+  }
+  .dots { display: flex; align-items: center; gap: 8px; }
+  .cta { font-size: 23px; font-weight: 700; color: ${palette.accent}; }
+</style>
+</head>
+<body>
+  <div id="root" class="stage" data-composition-id="slide-${slideIdx + 1}" data-start="0" data-duration="1.000" data-width="${width}" data-height="${height}" data-fps="24">
+    <div class="grid"></div>
+    ${fullbleedBg}
+    ${splitTopTint}
+    ${railChrome}
+    <div class="topbar">
+      <div class="seg-row">${topSegments}</div>
+      ${logoRelSrc ? `<div class="logo-box"><img src="../${logoRelSrc}" class="logo-img" alt="Logo" /></div>` : ''}
+    </div>
+    <div class="content">
+      <span class="badge">${badge}</span>
+      <h1 class="headline">${headline}</h1>
+      ${mediaBlock}
+      ${body ? `<div class="body-card">${body}</div>` : ''}
+    </div>
+    <div class="footer">
+      <div class="dots">${dotStrip}</div>
+      <div class="cta">${escapeHtml(footerCta)}</div>
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+async function renderCarouselSlideFfmpegFallback(params: {
+  width: number;
+  height: number;
+  bgHex: string;
+  outPath: string;
+}): Promise<void> {
+  const ffmpeg = resolveFfmpegBinary();
+  await execFileAsync(ffmpeg, [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    `color=c=${params.bgHex}:s=${params.width}x${params.height}`,
+    '-frames:v',
+    '1',
+    params.outPath,
+  ]);
+}
+
+/**
+ * Renders 1..10 crisp static PNG carousel slides via HyperFrames headless Chromium snapshot
+ * (`$0` image API cost) with 8 distinct templates and bundled Bengali/Latin typography.
+ */
+export async function renderHyperFramesCarouselSlides(
+  params: HyperFramesCarouselRenderParams,
+): Promise<{
+  slidePaths: string[];
+  template: HyperFramesTemplateVariant;
+  engine: 'hyperframes_snapshot' | 'ffmpeg_fallback';
+}> {
+  if (!params.slides.length) {
+    throw new Error('At least one carousel slide is required');
+  }
+
+  const width = 1080;
+  const height =
+    params.aspectRatio === '1:1'
+      ? 1080
+      : params.aspectRatio === '9:16'
+        ? 1920
+        : 1350;
+
+  const resolvedTemplate = resolveHyperFramesTemplate(
+    params.templateId || 'auto',
+    params.templateSeed || `${params.topic}:${Date.now()}`,
+  );
+  const palette = getTemplatePalette(resolvedTemplate, params.backdropTheme);
+  const hasBengali = /[\u0980-\u09FF]/.test(
+    `${params.topic} ${params.slides.map((s) => `${s.headline} ${s.bodyText || ''}`).join(' ')}`,
+  );
+
+  await fs.mkdir(params.outputDir, { recursive: true });
+  const projectDir = await fs.mkdtemp(
+    path.join(path.dirname(params.outputDir), 'hf-car-'),
+  );
+  const snapDir = path.join(projectDir, 'snaps');
+  const compositionsDir = path.join(projectDir, 'compositions');
+  const vendorDir = path.join(projectDir, 'assets', 'vendor');
+  const fontsDir = path.join(projectDir, 'assets', 'fonts');
+  const mediaDir = path.join(projectDir, 'assets', 'media');
+
+  let lockOwner = '';
+  let locked = false;
+
+  try {
+    if (!params.skipLock) {
+      lockOwner = `hf-car-${randomUUID().slice(0, 8)}`;
+      const deadline = Date.now() + 180_000;
+      while (Date.now() < deadline) {
+        locked = await acquireDistributedLock(HYPERFRAMES_LOCK_KEY, lockOwner, 180);
+        if (locked) break;
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+      if (!locked) {
+        throw new Error('HyperFrames carousel renderer busy timeout');
+      }
+    }
+
+    await Promise.all([
+      fs.mkdir(compositionsDir, { recursive: true }),
+      fs.mkdir(vendorDir, { recursive: true }),
+      fs.mkdir(fontsDir, { recursive: true }),
+      fs.mkdir(mediaDir, { recursive: true }),
+      fs.mkdir(snapDir, { recursive: true }),
+    ]);
+
+    const gsapSrc = path.resolve(
+      process.cwd(),
+      'node_modules',
+      'hyperframes',
+      'dist',
+      'vendor',
+      'npm',
+      'gsap@3.14.2',
+      'dist',
+      'gsap.min.js',
+    );
+    await fs.copyFile(gsapSrc, path.join(vendorDir, 'gsap.min.js')).catch(() => undefined);
+
+    for (const fontName of ['HindSiliguri-SemiBold.ttf', 'HindSiliguri-Bold.ttf']) {
+      const srcFont = path.resolve(process.cwd(), 'assets', 'fonts', fontName);
+      await fs.copyFile(srcFont, path.join(fontsDir, fontName)).catch(() => undefined);
+    }
+
+    let logoRelSrc: string | null = null;
+    if (params.logoPath) {
+      const ext = path.extname(params.logoPath) || '.png';
+      logoRelSrc = `assets/media/brand-logo${ext}`;
+      await fs.copyFile(params.logoPath, path.join(projectDir, logoRelSrc)).catch(() => {
+        logoRelSrc = null;
+      });
+    }
+
+    const clipTags: string[] = [];
+    const snapAtSeconds: string[] = [];
+
+    for (let idx = 0; idx < params.slides.length; idx += 1) {
+      const slide = params.slides[idx];
+      let mediaRelSrc: string | null = null;
+      let mediaIsPhoto = false;
+
+      if (slide.customImagePath) {
+        const ext = path.extname(slide.customImagePath) || '.png';
+        const rel = `assets/media/slide-${idx}${ext}`;
+        await fs.copyFile(slide.customImagePath, path.join(projectDir, rel)).catch(() => undefined);
+        mediaRelSrc = rel;
+        mediaIsPhoto = true;
+      } else if (slide.graphicPath) {
+        const ext = path.extname(slide.graphicPath) || '.svg';
+        const rel = `assets/media/slide-${idx}${ext}`;
+        await fs.copyFile(slide.graphicPath, path.join(projectDir, rel)).catch(() => undefined);
+        mediaRelSrc = rel;
+        mediaIsPhoto = false;
+      }
+
+      const slideHtml = buildSmartCarouselSlideHtml({
+        slide,
+        slideIdx: idx,
+        totalSlides: params.slides.length,
+        width,
+        height,
+        template: resolvedTemplate,
+        palette,
+        mediaRelSrc,
+        mediaIsPhoto,
+        logoRelSrc,
+        isBengali: hasBengali,
+      });
+
+      const compRel = `compositions/slide-${idx + 1}.html`;
+      await fs.writeFile(path.join(projectDir, compRel), slideHtml, 'utf8');
+      clipTags.push(
+        `    <div class="clip" data-start="${idx.toFixed(3)}" data-duration="1.000" data-composition-src="${compRel}"></div>`,
+      );
+      snapAtSeconds.push(`${idx}.5`);
+    }
+
+    const indexHtml = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<title>${escapeHtml(params.topic || 'AIFeedHQ Smart Carousel')}</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: ${palette.bg}; }
+  #root { position: relative; width: ${width}px; height: ${height}px; overflow: hidden; }
+  .clip { position: absolute; inset: 0; width: 100%; height: 100%; }
+</style>
+<script src="assets/vendor/gsap.min.js"></script>
+</head>
+<body>
+  <div id="root" data-composition-id="main" data-start="0" data-duration="${params.slides.length.toFixed(3)}" data-width="${width}" data-height="${height}" data-fps="24">
+${clipTags.join('\n')}
+  </div>
+  <script>
+    window.__timelines = window.__timelines || {};
+    window.__timelines['main'] = gsap.timeline({ paused: true });
+  </script>
+</body>
+</html>`;
+
+    await fs.writeFile(path.join(projectDir, 'index.html'), indexHtml, 'utf8');
+
+    const cliEntry = path.resolve(
+      process.cwd(),
+      'node_modules',
+      'hyperframes',
+      'bin',
+      'hyperframes.mjs',
+    );
+    const args = [
+      cliEntry,
+      'snapshot',
+      projectDir,
+      '-o',
+      snapDir,
+      '--at',
+      snapAtSeconds.join(','),
+      '--no-end',
+      '--keep',
+    ];
+    if (process.platform === 'linux' && process.env.HYPERFRAMES_BROWSER_GPU !== 'true') {
+      args.push('--no-browser-gpu');
+    }
+
+    const outPaths: string[] = [];
+    try {
+      await execFileAsync(process.execPath, args, {
+        cwd: process.cwd(),
+        timeout: 120_000,
+        maxBuffer: 10 * 1024 * 1024,
+      });
+      for (let idx = 0; idx < params.slides.length; idx += 1) {
+        const expectedSnap = path.join(snapDir, `at-${snapAtSeconds[idx]}s.png`);
+        const destPath = path.join(params.outputDir, `slide-${idx}.png`);
+        await fs.copyFile(expectedSnap, destPath);
+        outPaths.push(destPath);
+      }
+      return {
+        slidePaths: outPaths,
+        template: resolvedTemplate,
+        engine: 'hyperframes_snapshot',
+      };
+    } catch (snapErr) {
+      console.warn(
+        '[HyperFrames Carousel] Snapshot fell back to FFmpeg cards:',
+        snapErr instanceof Error ? snapErr.message : String(snapErr),
+      );
+      const fallbackPaths: string[] = [];
+      const bgHex = `0x${palette.bg.replace('#', '')}`;
+      for (let idx = 0; idx < params.slides.length; idx += 1) {
+        const destPath = path.join(params.outputDir, `slide-${idx}.png`);
+        await renderCarouselSlideFfmpegFallback({
+          width,
+          height,
+          bgHex,
+          outPath: destPath,
+        });
+        fallbackPaths.push(destPath);
+      }
+      return {
+        slidePaths: fallbackPaths,
+        template: resolvedTemplate,
+        engine: 'ffmpeg_fallback',
+      };
+    }
   } finally {
     if (locked) {
       await releaseDistributedLock(HYPERFRAMES_LOCK_KEY, lockOwner).catch(() => undefined);

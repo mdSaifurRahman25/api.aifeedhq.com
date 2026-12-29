@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import mongoose from 'mongoose';
 import { AppError } from '../../core/errors.js';
+import { consumeRateLimit } from '../../config/redis.js';
 import { recordAiCostTelemetry } from '../admin/costTelemetry.service.js';
 import { getEffectiveAiPlatformSettings } from '../admin/platformSettings.service.js';
 import { Plan, Subscription } from '../billing/billing.model.js';
@@ -17,6 +18,15 @@ import {
   generateImageDraftAsset,
   saveUploadedStudioMedia,
 } from '../content/content.service.js';
+import { ReelMotionBackdropTheme } from '../content/ffmpeg.service.js';
+import {
+  matchFinanceSceneForText,
+  resolveFinanceSceneAssetPath,
+} from '../content/financeLibrary.js';
+import {
+  HyperFramesTemplateId,
+  renderHyperFramesCarouselSlides,
+} from '../content/hyperframes.service.js';
 import { generateImage, ImageAspectRatio } from '../content/imageGenerator.service.js';
 import {
   enhanceVisualPromptWithArtDirection,
@@ -69,10 +79,25 @@ function assertRefOwnershipIfProvided(
   return refs;
 }
 
+export type CarouselGenerationMode = 'smart_design' | 'ai_artwork';
+
+export function computeCarouselCreditCost(
+  slideCount: number,
+  mode: CarouselGenerationMode = 'smart_design',
+  perSlideAiCost = 1,
+): number {
+  const safeSlides = Math.min(10, Math.max(1, Math.round(slideCount || 5)));
+  if (mode === 'ai_artwork') {
+    return safeSlides * Math.max(1, perSlideAiCost);
+  }
+  return safeSlides <= 4 ? 1 : 2;
+}
+
 export async function getStudioCreditEstimate(params: {
   tenantId: string;
   postType?: PostType;
   slideCount?: number;
+  mode?: CarouselGenerationMode;
 }): Promise<StudioEstimateResult> {
   const [settings, walletSummary, sub] = await Promise.all([
     getEffectiveAiPlatformSettings(),
@@ -88,11 +113,15 @@ export async function getStudioCreditEstimate(params: {
   const postType: PostType = params.postType || 'Image';
   const slides = Math.min(10, Math.max(2, Math.round(params.slideCount || 5)));
   const cp = settings.creditPricing;
+  const carouselMode: CarouselGenerationMode =
+    params.mode === 'ai_artwork' ? 'ai_artwork' : 'smart_design';
 
   let creditCost = 0;
   if (postType === 'Text') creditCost = 0;
   else if (postType === 'Image' || postType === 'Story') creditCost = cp.imageGenerate;
-  else if (postType === 'Carousel') creditCost = slides * cp.carouselPerSlide;
+  else if (postType === 'Carousel') {
+    creditCost = computeCarouselCreditCost(slides, carouselMode, cp.carouselPerSlide);
+  }
   else if (postType === 'Reel') creditCost = cp.reel2dBase;
   else if (postType === 'Long_Video') creditCost = cp.longVideoBase;
 
@@ -325,6 +354,19 @@ function normalizeCarouselAspect(raw?: ImageAspectRatio): ImageAspectRatio {
   return '4:5';
 }
 
+function normalizeSmartCarouselAspect(raw?: ImageAspectRatio): '4:5' | '1:1' | '9:16' {
+  if (raw === '1:1' || raw === '9:16' || raw === '4:5') return raw;
+  return '4:5';
+}
+
+function decodeOptionalDataUrlImage(dataUrl: string): { ext: string; buffer: Buffer } | null {
+  const match = dataUrl.trim().match(/^data:image\/([a-z0-9.+-]+);base64,([A-Za-z0-9+/=\r\n]+)$/i);
+  if (!match) return null;
+  const sub = match[1].toLowerCase();
+  const ext = sub.includes('png') ? '.png' : sub.includes('webp') ? '.webp' : '.jpg';
+  return { ext, buffer: Buffer.from(match[2].replace(/\s+/g, ''), 'base64') };
+}
+
 export async function generateStudioCarouselWithCredits(params: {
   tenantId: string;
   userId: string;
@@ -332,6 +374,9 @@ export async function generateStudioCarouselWithCredits(params: {
   topic: string;
   slideCount?: number;
   aspectRatio?: ImageAspectRatio;
+  mode?: CarouselGenerationMode;
+  templateId?: HyperFramesTemplateId;
+  backdropTheme?: ReelMotionBackdropTheme;
   headlineMode?: 'clean' | 'ai_text';
   visualStyle?: string;
   colorMood?: string;
@@ -352,6 +397,8 @@ export async function generateStudioCarouselWithCredits(params: {
   });
 
   const slideCount = Math.min(10, Math.max(2, Math.round(params.slideCount || 5)));
+  const mode: CarouselGenerationMode =
+    params.mode === 'ai_artwork' ? 'ai_artwork' : 'smart_design';
   const aspectRatio = normalizeCarouselAspect(params.aspectRatio);
   const headlineMode = params.headlineMode === 'ai_text' ? 'ai_text' : 'clean';
 
@@ -362,22 +409,23 @@ export async function generateStudioCarouselWithCredits(params: {
   if (!workspace) {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
-  if (!workspace) {
-    throw new AppError('Workspace not found', 404, 'NOT_FOUND');
-  }
   const brain = await resolveWorkspaceBrainContent(workspace, { tenantId: params.tenantId });
 
-  const totalCredits = slideCount * settings.creditPricing.carouselPerSlide;
+  const totalCredits = computeCarouselCreditCost(
+    slideCount,
+    mode,
+    settings.creditPricing.carouselPerSlide,
+  );
   const debitKey = `studio-car:${params.tenantId}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
 
   await debitTenantCredits({
     tenantId: params.tenantId,
     userId: params.userId,
     amount: totalCredits,
-    action: 'studio_carousel_generate',
+    action: mode === 'smart_design' ? 'studio_carousel_smart_generate' : 'studio_carousel_generate',
     idempotencyKey: debitKey,
     referenceType: 'studio_carousel',
-    description: `Generated ${slideCount}-slide Carousel: ${cleanTopic.slice(0, 60)}`,
+    description: `Generated ${slideCount}-slide ${mode === 'smart_design' ? 'Smart Design' : 'AI Artwork'} Carousel: ${cleanTopic.slice(0, 50)}`,
   });
 
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-carousel-studio-'));
@@ -404,6 +452,114 @@ export async function generateStudioCarouselWithCredits(params: {
     });
 
     const rawScenes: VideoScenePlan[] = Array.isArray(plan.scenes) ? plan.scenes : [];
+
+    if (mode === 'smart_design') {
+      const refImagePaths: string[] = [];
+      for (let i = 0; i < refs.length; i += 1) {
+        const decoded = decodeOptionalDataUrlImage(refs[i]);
+        if (decoded) {
+          const p = path.join(tempDir, `ref-upload-${i}${decoded.ext}`);
+          await fs.writeFile(p, decoded.buffer);
+          refImagePaths.push(p);
+        }
+      }
+
+      const usedGraphicIds = new Set<string>();
+      const smartSlidesInput = Array.from({ length: slideCount }, (_, idx) => {
+        const sc = rawScenes[idx];
+        const rawHeading =
+          sc?.narration?.trim() ||
+          (idx === 0 ? plan.headline?.trim() || cleanTopic : `${cleanTopic} — Point ${idx + 1}`);
+        const headline =
+          rawHeading.length > 72
+            ? rawHeading.slice(0, 68).replace(/\s+\S*$/, '')
+            : rawHeading;
+        const bodyCandidate =
+          rawHeading.length > 72
+            ? rawHeading
+            : sc?.visualPrompt && !/^[A-Za-z0-9\s,.;:'"-]{25,}$/.test(sc.visualPrompt)
+              ? sc.visualPrompt.trim()
+              : '';
+        const matched = matchFinanceSceneForText(
+          `${cleanTopic} ${rawHeading} ${sc?.visualPrompt || ''}`,
+          idx,
+          usedGraphicIds,
+        );
+        const graphicPath = resolveFinanceSceneAssetPath(matched.sceneVisualId);
+        const customImagePath = refImagePaths[idx] || (idx === 0 ? refImagePaths[0] : undefined);
+        return {
+          index: idx,
+          headline,
+          bodyText: bodyCandidate,
+          graphicPath,
+          customImagePath,
+        };
+      });
+
+      const smartOutDir = path.join(tempDir, 'smart-slides');
+      const rendered = await renderHyperFramesCarouselSlides({
+        topic: cleanTopic,
+        aspectRatio: normalizeSmartCarouselAspect(aspectRatio),
+        slides: smartSlidesInput,
+        outputDir: smartOutDir,
+        templateId: params.templateId || 'auto',
+        templateSeed: `${params.workspaceId}:${cleanTopic}:${Date.now()}`,
+        backdropTheme: params.backdropTheme,
+      });
+
+      const renderedSlides = await Promise.all(
+        rendered.slidePaths.map(async (pngPath, idx) => {
+          const buf = await fs.readFile(pngPath);
+          return {
+            index: idx,
+            headline: smartSlidesInput[idx].headline,
+            bodyText: smartSlidesInput[idx].bodyText || '',
+            imagePrompt: smartSlidesInput[idx].bodyText || smartSlidesInput[idx].headline,
+            imageDataUrl: `data:image/png;base64,${buf.toString('base64')}`,
+            usedImageProvider: 'hyperframes',
+            usedImageModel: rendered.template,
+          };
+        }),
+      );
+
+      await recordAiCostTelemetry({
+        tenantId: params.tenantId,
+        userId: params.userId,
+        workspaceId: workspace._id.toString(),
+        postType: 'Carousel',
+        action: 'studio_carousel_smart_generate',
+        topic: cleanTopic,
+        creditsCharged: totalCredits,
+        items: [
+          {
+            component: 'llm',
+            provider: plan.provider,
+            model: plan.model || '',
+            units: 1,
+            unitLabel: 'plan',
+            costUsd: 0.0003,
+            isEstimated: true,
+          },
+        ],
+      }).catch(() => undefined);
+
+      const updatedWallet = await getTenantCreditWallet(params.tenantId);
+      return {
+        mode: 'smart_design' as const,
+        template: rendered.template,
+        caption: plan.caption,
+        aspectRatio,
+        consistencyNote: consistencyHint,
+        slides: renderedSlides,
+        creditsCharged: totalCredits,
+        wallet: {
+          subscriptionCredits: updatedWallet.wallet.subscriptionCredits || 0,
+          topupCredits: updatedWallet.wallet.topupCredits || 0,
+          totalBalance: updatedWallet.totalBalance,
+        },
+      };
+    }
+
     const slidesPlan = Array.from({ length: slideCount }, (_, idx) => {
       const sc = rawScenes[idx];
       const slideHeading =
@@ -499,6 +655,7 @@ export async function generateStudioCarouselWithCredits(params: {
     const updatedWallet = await getTenantCreditWallet(params.tenantId);
 
     return {
+      mode: 'ai_artwork' as const,
       caption: plan.caption,
       aspectRatio,
       consistencyNote: consistencyHint,
@@ -537,9 +694,13 @@ export async function regenerateStudioCarouselSlideWithCredits(params: {
   topic: string;
   slideIndex: number;
   aspectRatio?: ImageAspectRatio;
+  mode?: CarouselGenerationMode;
+  templateId?: HyperFramesTemplateId;
+  backdropTheme?: ReelMotionBackdropTheme;
   headlineMode?: 'clean' | 'ai_text';
   visualPrompt?: string;
   headline?: string;
+  bodyText?: string;
   consistencyNote?: string;
   visualStyle?: string;
   colorMood?: string;
@@ -571,8 +732,78 @@ export async function regenerateStudioCarouselSlideWithCredits(params: {
     throw new AppError('Workspace not found', 404, 'NOT_FOUND');
   }
 
-  const costCredits = settings.creditPricing.carouselPerSlide;
+  const mode: CarouselGenerationMode =
+    params.mode === 'ai_artwork' ? 'ai_artwork' : 'smart_design';
   const aspectRatio = normalizeCarouselAspect(params.aspectRatio);
+
+  if (mode === 'smart_design') {
+    const rl = await consumeRateLimit(`smart-car-rerender:${params.tenantId}`, 30, 3600);
+    if (!rl.allowed) {
+      throw new AppError(
+        'Too many slide re-renders in one hour. Please try again shortly.',
+        429,
+        'RATE_LIMITED',
+      );
+    }
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-smart-car-slide-'));
+    try {
+      const headline = (params.headline || `${cleanTopic} — Slide ${params.slideIndex + 1}`).trim();
+      const bodyText = (params.bodyText || '').trim();
+      const matched = matchFinanceSceneForText(
+        `${cleanTopic} ${headline} ${bodyText}`,
+        params.slideIndex,
+      );
+      const graphicPath = resolveFinanceSceneAssetPath(matched.sceneVisualId);
+
+      let customImagePath: string | undefined;
+      if (refs[0]) {
+        const decoded = decodeOptionalDataUrlImage(refs[0]);
+        if (decoded) {
+          customImagePath = path.join(tempDir, `ref${decoded.ext}`);
+          await fs.writeFile(customImagePath, decoded.buffer);
+        }
+      }
+
+      const rendered = await renderHyperFramesCarouselSlides({
+        topic: cleanTopic,
+        aspectRatio: normalizeSmartCarouselAspect(aspectRatio),
+        slides: [
+          {
+            index: params.slideIndex,
+            badgeText: `STEP ${String(params.slideIndex + 1).padStart(2, '0')}`,
+            headline,
+            bodyText,
+            graphicPath,
+            customImagePath,
+          },
+        ],
+        outputDir: path.join(tempDir, 'out'),
+        templateId: params.templateId || 'auto',
+        templateSeed: `${params.workspaceId}:${cleanTopic}`,
+        backdropTheme: params.backdropTheme,
+      });
+
+      const buf = await fs.readFile(rendered.slidePaths[0]);
+      const updatedWallet = await getTenantCreditWallet(params.tenantId);
+
+      return {
+        slideIndex: params.slideIndex,
+        imagePrompt: bodyText || headline,
+        imageDataUrl: `data:image/png;base64,${buf.toString('base64')}`,
+        creditsCharged: 0,
+        wallet: {
+          subscriptionCredits: updatedWallet.wallet.subscriptionCredits || 0,
+          topupCredits: updatedWallet.wallet.topupCredits || 0,
+          totalBalance: updatedWallet.totalBalance,
+        },
+      };
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  }
+
+  const costCredits = settings.creditPricing.carouselPerSlide;
   const headlineMode = params.headlineMode === 'ai_text' ? 'ai_text' : 'clean';
   const debitKey = `studio-car-slide:${params.tenantId}:${Date.now()}:${crypto.randomUUID().slice(0, 8)}`;
 

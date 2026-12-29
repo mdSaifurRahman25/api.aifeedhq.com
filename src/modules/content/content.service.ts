@@ -64,11 +64,13 @@ import {
 } from './ffmpeg.service.js';
 import {
   isBuiltInFinanceSceneId,
+  matchFinanceSceneForText,
   matchFinanceSceneStrict,
   ReelSceneVisualEffect,
   resolveFinanceSceneAssetPath,
   VALID_SCENE_EFFECTS,
 } from './financeLibrary.js';
+import { renderHyperFramesCarouselSlides } from './hyperframes.service.js';
 import {
   generateImage,
   getAvailableImageProvider,
@@ -1227,38 +1229,74 @@ export async function generateContentForPost(params: {
   }
 
   if (params.postType === 'Carousel') {
-    const prompts =
-      plan.scenes && plan.scenes.length > 0
-        ? plan.scenes.slice(0, 4).map((s) => s.visualPrompt || params.topic)
-        : [params.topic, `${params.topic} — key takeaway`];
+    const rawScenes =
+      plan.scenes && plan.scenes.length >= 2
+        ? plan.scenes.slice(0, 6)
+        : [
+            { narration: plan.headline || params.topic, visualPrompt: '' },
+            { narration: `${params.topic} — মূল পয়েন্ট`, visualPrompt: '' },
+            { narration: 'সঠিক পরিকল্পনা ও পরবর্তী ধাপ', visualPrompt: '' },
+          ];
 
-    const images = await Promise.all(
-      prompts.map((prompt, i) =>
-        generateVisualWithHeadline({
-          prompt,
-          headline: i === 0 ? plan.headline || params.topic : undefined,
-        }),
-      ),
-    );
-    const mediaUrls = images.map((img) => img.publicUrl);
-    const firstPath = images[0]?.filePath || '';
-    const usedImgModel = images.find((img) => Boolean(img.model))?.model || '';
-    const totalImgCost = images.reduce((acc, img) => acc + img.costUsd, 0);
-    const anyEstimated = images.some((img) => img.costIsEstimated);
+    const usedGraphicIds = new Set<string>();
+    const smartSlides = rawScenes.map((sc, idx) => {
+      const heading = (sc.narration || `Point ${idx + 1}`).trim();
+      const matched = matchFinanceSceneForText(
+        `${params.topic} ${heading} ${sc.visualPrompt || ''}`,
+        idx,
+        usedGraphicIds,
+      );
+      return {
+        index: idx,
+        headline: heading.length > 70 ? heading.slice(0, 66).replace(/\s+\S*$/, '') : heading,
+        bodyText: heading.length > 70 ? heading : '',
+        graphicPath: resolveFinanceSceneAssetPath(matched.sceneVisualId),
+      };
+    });
 
-    return {
-      postType: params.postType,
-      topic: params.topic,
-      caption: plan.caption,
-      mediaPath: firstPath,
-      mediaUrl: mediaUrls[0] || '',
-      mediaUrls,
-      usedTextModel: plan.model || '',
-      usedImageModel: usedImgModel,
-      generationCostUsd: totalImgCost + DEFAULT_TEXT_PLAN_EST_USD,
-      costIsEstimated: anyEstimated,
-      plan,
-    };
+    const carTempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-auto-car-'));
+    try {
+      const rendered = await renderHyperFramesCarouselSlides({
+        topic: params.topic,
+        aspectRatio: '4:5',
+        slides: smartSlides,
+        outputDir: carTempDir,
+        templateId: 'auto',
+        templateSeed: `${params.topic}:${Date.now()}`,
+      });
+
+      await fs.mkdir(UPLOADS_IMAGES_DIR, { recursive: true });
+      const storedSlides: Array<{ filePath: string; publicUrl: string }> = [];
+      for (let i = 0; i < rendered.slidePaths.length; i += 1) {
+        const filename = `carousel-${Date.now()}-${i}-${crypto.randomUUID().slice(0, 6)}.png`;
+        const finalPath = path.join(UPLOADS_IMAGES_DIR, filename);
+        await fs.copyFile(rendered.slidePaths[i], finalPath);
+        const stored = await uploadMediaToObjectStorage({
+          filePath: finalPath,
+          key: `images/${filename}`,
+          contentType: 'image/png',
+        });
+        storedSlides.push({ filePath: stored.filePath, publicUrl: stored.url });
+      }
+
+      const mediaUrls = storedSlides.map((s) => s.publicUrl);
+      const firstPath = storedSlides[0]?.filePath || '';
+      return {
+        postType: params.postType,
+        topic: params.topic,
+        caption: plan.caption,
+        mediaPath: firstPath,
+        mediaUrl: mediaUrls[0] || '',
+        mediaUrls,
+        usedTextModel: plan.model || '',
+        usedImageModel: `hyperframes:${rendered.template}`,
+        generationCostUsd: DEFAULT_TEXT_PLAN_EST_USD,
+        costIsEstimated: true,
+        plan,
+      };
+    } finally {
+      await fs.rm(carTempDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   }
 
   const jobId = `${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
