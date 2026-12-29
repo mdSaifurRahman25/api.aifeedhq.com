@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
@@ -26,7 +27,7 @@ import {
 const execFileAsync = promisify(execFile);
 const DEFAULT_ZEOTOOL_BASE_URL = 'https://zeotool.com/api/public/v1';
 
-export type TtsProvider = 'elevenlabs' | 'fish-audio' | 'zeotool' | 'edge-tts';
+export type TtsProvider = 'elevenlabs' | 'kokoro' | 'zeotool' | 'edge-tts';
 
 export interface TtsResult {
   filePath: string;
@@ -38,8 +39,7 @@ export interface TtsResult {
 export interface TtsOverrideConfig {
   ttsProvider?: TtsProvider;
   ttsEdgeVoice?: string;
-  ttsFishAudioVoiceId?: string;
-  ttsFishAudioModel?: string;
+  ttsKokoroVoice?: string;
   ttsElevenLabsVoiceId?: string;
   ttsElevenLabsModelId?: string;
   ttsZeoToolVoiceId?: string;
@@ -83,7 +83,6 @@ export interface ZeoToolClonedVoiceItem {
 
 export function getAvailableTtsProvider(): TtsProvider {
   if (process.env.ZEOTOOL_API_KEY?.trim()) return 'zeotool';
-  if (process.env.FISH_AUDIO_API_KEY?.trim()) return 'fish-audio';
   if (process.env.ELEVENLABS_API_KEY?.trim()) return 'elevenlabs';
   return 'edge-tts';
 }
@@ -114,64 +113,108 @@ function parseClampedEnvFloat(
   return Math.min(max, Math.max(min, num));
 }
 
-async function synthesizeWithFishAudio(params: {
+const KOKORO_VOICE_CATALOG: ReadonlyArray<Omit<CustomerPlatformVoiceOption, 'isDefault'>> = [
+  { id: 'af_heart', name: 'Heart (US English Female · Natural)', gender: 'Female', locale: 'en-US', description: 'Warm expressive Kokoro-82M neural narrator ($0)' },
+  { id: 'af_bella', name: 'Bella (US English Female · Crisp)', gender: 'Female', locale: 'en-US', description: 'Clear storytelling US female voice ($0)' },
+  { id: 'af_nova', name: 'Nova (US English Female · Modern)', gender: 'Female', locale: 'en-US', description: 'Upbeat SaaS & tech presenter voice ($0)' },
+  { id: 'af_sky', name: 'Sky (US English Female · Bright)', gender: 'Female', locale: 'en-US', description: 'Bright social reel voice ($0)' },
+  { id: 'am_michael', name: 'Michael (US English Male · Authority)', gender: 'Male', locale: 'en-US', description: 'Deep finance & documentary male narrator ($0)' },
+  { id: 'am_adam', name: 'Adam (US English Male · Conversational)', gender: 'Male', locale: 'en-US', description: 'Steady explanatory US male voice ($0)' },
+  { id: 'am_fenrir', name: 'Fenrir (US English Male · Energetic)', gender: 'Male', locale: 'en-US', description: 'High-energy social hook voice ($0)' },
+  { id: 'am_liam', name: 'Liam (US English Male · Friendly)', gender: 'Male', locale: 'en-US', description: 'Clean educational narrator ($0)' },
+  { id: 'bf_emma', name: 'Emma (UK English Female)', gender: 'Female', locale: 'en-GB', description: 'Polished British narrator ($0)' },
+  { id: 'bm_george', name: 'George (UK English Male)', gender: 'Male', locale: 'en-GB', description: 'Classic British documentary voice ($0)' },
+  { id: 'bm_daniel', name: 'Daniel (UK English Male · Modern)', gender: 'Male', locale: 'en-GB', description: 'Sharp tech & business UK voice ($0)' },
+  { id: 'hm_omega', name: 'Omega (Hindi Male)', gender: 'Male', locale: 'hi-IN', description: 'Kokoro-82M Hindi male voice ($0)' },
+  { id: 'hf_alpha', name: 'Alpha (Hindi Female)', gender: 'Female', locale: 'hi-IN', description: 'Kokoro-82M Hindi female voice ($0)' },
+  { id: 'ef_dora', name: 'Dora (Spanish Female)', gender: 'Female', locale: 'es', description: 'Kokoro-82M Spanish voice ($0)' },
+  { id: 'ff_siwis', name: 'Siwis (French Female)', gender: 'Female', locale: 'fr-FR', description: 'Kokoro-82M French voice ($0)' },
+  { id: 'jf_alpha', name: 'Alpha (Japanese Female)', gender: 'Female', locale: 'ja', description: 'Kokoro-82M Japanese voice ($0)' },
+  { id: 'zf_xiaoxiao', name: 'Xiaoxiao (Mandarin Female)', gender: 'Female', locale: 'zh-CN', description: 'Kokoro-82M Mandarin voice ($0)' },
+];
+
+export function resolveKokoroModelFiles(): { modelPath: string; voicesPath: string; ready: boolean } {
+  const cacheRoot = path.join(os.homedir(), '.cache', 'hyperframes', 'tts');
+  const modelPath = process.env.KOKORO_MODEL_PATH?.trim() || path.join(cacheRoot, 'models', 'kokoro-v1.0.onnx');
+  const voicesPath = process.env.KOKORO_VOICES_PATH?.trim() || path.join(cacheRoot, 'voices', 'voices-v1.0.bin');
+  return { modelPath, voicesPath, ready: existsSync(modelPath) && existsSync(voicesPath) };
+}
+
+function resolveKokoroPythonBinary(): string | null {
+  const configured = process.env.KOKORO_PYTHON_PATH?.trim();
+  if (configured && existsSync(configured)) return configured;
+
+  if (process.platform === 'win32') {
+    const localAppData = process.env.LOCALAPPDATA || '';
+    const winCandidates = [
+      path.join(localAppData, 'Programs', 'Python', 'Python312', 'python.exe'),
+      path.join(localAppData, 'Programs', 'Python', 'Python311', 'python.exe'),
+      'C:\\Python312\\python.exe',
+    ];
+    for (const c of winCandidates) {
+      if (c && existsSync(c)) return c;
+    }
+  } else {
+    for (const linuxBin of ['/opt/kokoro-venv/bin/python', '/usr/bin/python3', 'python3']) {
+      if (linuxBin === 'python3' || existsSync(linuxBin)) return linuxBin;
+    }
+  }
+  return null;
+}
+
+async function synthesizeWithKokoro(params: {
   text: string;
   outputPath: string;
-  referenceId: string;
-  model: string;
-}): Promise<void> {
-  const apiKey = process.env.FISH_AUDIO_API_KEY!.trim();
-  const model =
-    params.model.trim() || process.env.FISH_AUDIO_MODEL?.trim() || 's2.1-pro';
-  const referenceId =
-    params.referenceId.trim() || process.env.FISH_AUDIO_VOICE_ID?.trim() || '';
-
-  const chunks = splitTextIntoSpeechChunks(params.text, 1800);
-  const synthesizeChunk = async (chunkText: string): Promise<Buffer> => {
-    const payload: Record<string, unknown> = {
-      text: chunkText,
-      format: 'mp3',
-      normalize: true,
-      temperature: parseClampedEnvFloat(process.env.FISH_AUDIO_TEMPERATURE, 0.4, 0.1, 1.0),
-      top_p: parseClampedEnvFloat(process.env.FISH_AUDIO_TOP_P, 0.7, 0.1, 1.0),
-      repetition_penalty: parseClampedEnvFloat(
-        process.env.FISH_AUDIO_REPETITION_PENALTY,
-        1.1,
-        0.9,
-        2.0,
-      ),
-      ...(referenceId ? { reference_id: referenceId } : {}),
-    };
-
-    const res = await fetch('https://api.fish.audio/v1/tts', {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        model,
-      },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(90_000),
-    });
-
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Fish Audio TTS error (${res.status}): ${errText.slice(0, 300)}`);
-    }
-
-    return Buffer.from(await res.arrayBuffer());
-  };
-
-  if (chunks.length === 1) {
-    await fs.writeFile(params.outputPath, await synthesizeChunk(chunks[0]));
-    return;
+  voice: string;
+  speed?: number;
+}): Promise<boolean> {
+  const pythonBin = resolveKokoroPythonBinary();
+  const models = resolveKokoroModelFiles();
+  const scriptPath = path.resolve(process.cwd(), 'assets', 'scripts', 'kokoro_tts.py');
+  if (!pythonBin || !models.ready || !existsSync(scriptPath)) {
+    return false;
   }
 
-  await synthesizeChunkedMp3({
-    chunks,
-    outputPath: params.outputPath,
-    synthesizeChunk,
-  });
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-kokoro-'));
+  const textFile = path.join(tempDir, 'script.txt');
+  const wavFile = path.join(tempDir, 'voice.wav');
+  try {
+    await fs.writeFile(textFile, params.text, 'utf8');
+    await execFileAsync(
+      pythonBin,
+      [
+        scriptPath,
+        '--text-file',
+        textFile,
+        '--out-wav',
+        wavFile,
+        '--voice',
+        params.voice || 'af_heart',
+        '--speed',
+        String(params.speed ?? 1.0),
+      ],
+      {
+        env: {
+          ...process.env,
+          KOKORO_MODEL_PATH: models.modelPath,
+          KOKORO_VOICES_PATH: models.voicesPath,
+        },
+        timeout: 120_000,
+      },
+    );
+    const ffmpegBin = resolveFfmpegBinary();
+    await execFileAsync(
+      ffmpegBin,
+      ['-y', '-i', wavFile, '-ar', '44100', '-ac', '2', '-c:a', 'libmp3lame', '-b:a', '128k', params.outputPath],
+      { timeout: 60_000 },
+    );
+    return true;
+  } catch (err) {
+    console.warn('[tts:kokoro] Kokoro-82M synthesis failed, falling back:', err instanceof Error ? err.message : err);
+    return false;
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 }
 
 async function synthesizeWithElevenLabs(params: {
@@ -691,10 +734,8 @@ export async function synthesizeSpeech(
   const effective = {
     ttsProvider: overrideConfig?.ttsProvider || storedConfig.ttsProvider,
     ttsEdgeVoice: overrideConfig?.ttsEdgeVoice || storedConfig.ttsEdgeVoice,
-    ttsFishAudioVoiceId:
-      overrideConfig?.ttsFishAudioVoiceId ?? storedConfig.ttsFishAudioVoiceId,
-    ttsFishAudioModel:
-      overrideConfig?.ttsFishAudioModel || storedConfig.ttsFishAudioModel,
+    ttsKokoroVoice:
+      overrideConfig?.ttsKokoroVoice ?? storedConfig.ttsKokoroVoice,
     ttsElevenLabsVoiceId:
       overrideConfig?.ttsElevenLabsVoiceId ?? storedConfig.ttsElevenLabsVoiceId,
     ttsElevenLabsModelId:
@@ -704,6 +745,40 @@ export async function synthesizeSpeech(
     ttsZeoToolModelId:
       overrideConfig?.ttsZeoToolModelId || storedConfig.ttsZeoToolModelId,
   };
+
+  if (effective.ttsProvider === 'kokoro') {
+    const hasBengali = /[\u0980-\u09FF]/.test(cleanText);
+    if (hasBengali) {
+      console.info(
+        '[tts:kokoro] Bengali script detected; Kokoro-82M has no Bengali voice, routing cleanly to Bangladeshi Edge-TTS.',
+      );
+      const bnEdgeVoice = resolveEdgeVoiceForText(cleanText, effective.ttsEdgeVoice);
+      await synthesizeWithEdgeTts(cleanText, outputPath, bnEdgeVoice);
+      return {
+        filePath: outputPath,
+        provider: 'edge-tts',
+        voice: bnEdgeVoice,
+        usedFallback: true,
+      };
+    }
+    const kokoroVoice = effective.ttsKokoroVoice || process.env.KOKORO_VOICE?.trim() || 'af_heart';
+    const kokoroOk = await synthesizeWithKokoro({
+      text: cleanText,
+      outputPath,
+      voice: kokoroVoice,
+    });
+    if (kokoroOk) {
+      return {
+        filePath: outputPath,
+        provider: 'kokoro',
+        voice: kokoroVoice,
+        usedFallback: false,
+      };
+    }
+    console.warn(
+      '[tts:kokoro] Kokoro-82M runtime/models unavailable on host; falling back cleanly to Edge-TTS.',
+    );
+  }
 
   if (effective.ttsProvider === 'zeotool') {
     if (process.env.ZEOTOOL_API_KEY?.trim()) {
@@ -726,28 +801,6 @@ export async function synthesizeSpeech(
     }
     console.warn(
       '[tts] ZeoTool is selected, but ZEOTOOL_API_KEY is not configured; falling back to Bangladeshi Edge-TTS.',
-    );
-  }
-
-  if (effective.ttsProvider === 'fish-audio') {
-    if (process.env.FISH_AUDIO_API_KEY?.trim()) {
-      const refId =
-        effective.ttsFishAudioVoiceId || process.env.FISH_AUDIO_VOICE_ID?.trim() || '';
-      await synthesizeWithFishAudio({
-        text: cleanText,
-        outputPath,
-        referenceId: refId,
-        model: effective.ttsFishAudioModel,
-      });
-      return {
-        filePath: outputPath,
-        provider: 'fish-audio',
-        voice: refId || effective.ttsFishAudioModel,
-        usedFallback: false,
-      };
-    }
-    console.warn(
-      '[tts] Fish Audio is selected, but FISH_AUDIO_API_KEY is not configured; falling back to Bangladeshi Edge-TTS.',
     );
   }
 
@@ -788,68 +841,14 @@ export async function synthesizeSpeech(
 
 function selectCloningProvider(
   preferredProvider: TtsProvider,
-): 'zeotool' | 'fish-audio' | 'elevenlabs' | null {
+): 'zeotool' | 'elevenlabs' | null {
   const hasZeo = Boolean(process.env.ZEOTOOL_API_KEY?.trim());
-  const hasFish = Boolean(process.env.FISH_AUDIO_API_KEY?.trim());
   const hasEl = Boolean(process.env.ELEVENLABS_API_KEY?.trim());
   if (preferredProvider === 'zeotool' && hasZeo) return 'zeotool';
-  if (preferredProvider === 'fish-audio' && hasFish) return 'fish-audio';
   if (preferredProvider === 'elevenlabs' && hasEl) return 'elevenlabs';
   if (hasZeo) return 'zeotool';
-  if (hasFish) return 'fish-audio';
   if (hasEl) return 'elevenlabs';
   return null;
-}
-
-async function cloneOnFishAudio(params: {
-  title: string;
-  audioBuffer: Buffer;
-  fileName: string;
-  mimeType: string;
-}): Promise<string> {
-  const apiKey = process.env.FISH_AUDIO_API_KEY!.trim();
-  const form = new FormData();
-  form.append('type', 'tts');
-  form.append('title', params.title.slice(0, 80));
-  form.append('description', 'AIFeedHQ Brand Voice');
-  form.append('visibility', 'private');
-  form.append('train_mode', 'fast');
-  form.append('enhance_audio_quality', 'true');
-  form.append(
-    'voices',
-    new Blob([new Uint8Array(params.audioBuffer)], { type: params.mimeType }),
-    params.fileName,
-  );
-
-  const res = await fetch('https://api.fish.audio/model', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: form,
-    signal: AbortSignal.timeout(60_000),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    console.warn(`[tts:clone] Fish Audio clone failed (${res.status}): ${errText.slice(0, 300)}`);
-    throw new AppError(
-      'Voice training could not be completed right now. Please try again shortly.',
-      502,
-      'UPSTREAM_PROVIDER_ERROR',
-    );
-  }
-
-  const data = (await res.json()) as { _id?: string; id?: string };
-  const modelId = (data._id || data.id || '').trim();
-  if (!modelId) {
-    throw new AppError(
-      'Voice training did not return a valid voice profile.',
-      502,
-      'UPSTREAM_PROVIDER_ERROR',
-    );
-  }
-  return modelId;
 }
 
 async function cloneOnElevenLabs(params: {
@@ -1373,8 +1372,8 @@ export async function cloneVoiceFromAudioBuffer(params: {
   audioBuffer: Buffer;
   fileName: string;
   mimeType: string;
-  targetProvider?: 'zeotool' | 'fish-audio' | 'elevenlabs';
-}): Promise<{ provider: 'zeotool' | 'fish-audio' | 'elevenlabs'; voiceId: string }> {
+  targetProvider?: 'zeotool' | 'elevenlabs';
+}): Promise<{ provider: 'zeotool' | 'elevenlabs'; voiceId: string }> {
   const active = await getActiveTtsConfig();
   const provider =
     params.targetProvider || selectCloningProvider(active.ttsProvider);
@@ -1390,11 +1389,6 @@ export async function cloneVoiceFromAudioBuffer(params: {
   if (provider === 'zeotool') {
     const voiceId = await cloneOnZeoTool(params);
     return { provider: 'zeotool', voiceId };
-  }
-
-  if (provider === 'fish-audio') {
-    const voiceId = await cloneOnFishAudio(params);
-    return { provider: 'fish-audio', voiceId };
   }
 
   const voiceId = await cloneOnElevenLabs(params);
@@ -1455,7 +1449,7 @@ export function clearWorkspaceVoiceSyncCooldown(workspaceId: string): void {
 
 async function syncWorkspaceVoiceToProvider(
   workspace: IWorkspaceConfig,
-  provider: 'zeotool' | 'fish-audio' | 'elevenlabs',
+  provider: 'zeotool' | 'elevenlabs',
 ): Promise<string | null> {
   if (!workspace.voiceSampleUrl?.trim() && !workspace.voiceSampleContentType?.trim()) {
     return null;
@@ -1493,12 +1487,7 @@ async function syncWorkspaceVoiceToProvider(
       mimeType,
       targetProvider: provider,
     });
-    const field =
-      provider === 'zeotool'
-        ? 'voiceZeoToolId'
-        : provider === 'fish-audio'
-          ? 'voiceFishAudioId'
-          : 'voiceElevenLabsId';
+    const field = provider === 'zeotool' ? 'voiceZeoToolId' : 'voiceElevenLabsId';
     await WorkspaceConfig.findByIdAndUpdate(workspace._id, {
       $set: { [field]: cloned.voiceId, voiceStatus: 'ready', voiceError: '' },
     });
@@ -1553,8 +1542,8 @@ function resolveEffectiveEngineForActiveConfig(active: {
   if (active.ttsProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY?.trim()) {
     return 'elevenlabs';
   }
-  if (active.ttsProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY?.trim()) {
-    return 'fish-audio';
+  if (active.ttsProvider === 'kokoro' && resolveKokoroModelFiles().ready) {
+    return 'kokoro';
   }
   return 'edge-tts';
 }
@@ -1621,8 +1610,8 @@ export async function listCustomerPlatformVoices(params?: {
       ? active.ttsZeoToolVoiceId?.trim() || process.env.ZEOTOOL_VOICE_ID?.trim() || '21m00Tcm4TlvDq8ikWAM'
       : effectiveEngine === 'elevenlabs'
         ? active.ttsElevenLabsVoiceId?.trim() || process.env.ELEVENLABS_VOICE_ID?.trim() || '21m00Tcm4TlvDq8ikWAM'
-        : effectiveEngine === 'fish-audio'
-          ? active.ttsFishAudioVoiceId?.trim() || process.env.FISH_AUDIO_VOICE_ID?.trim() || ''
+        : effectiveEngine === 'kokoro'
+          ? active.ttsKokoroVoice?.trim() || process.env.KOKORO_VOICE?.trim() || 'af_heart'
           : active.ttsEdgeVoice?.trim() || 'bn-BD-PradeepNeural';
 
   const cacheKey = `${effectiveEngine}:${defaultVoiceId}:${supportsCustomCloning ? '1' : '0'}`;
@@ -1692,45 +1681,8 @@ export async function listCustomerPlatformVoices(params?: {
       } catch (err) {
         console.warn('[tts:catalog] ElevenLabs voice list failed:', err instanceof Error ? err.message : err);
       }
-    } else if (effectiveEngine === 'fish-audio') {
-      try {
-        const fetchFishModels = async (query: string) => {
-          const res = await fetch(`https://api.fish.audio/model?${query}`, {
-            headers: {
-              Authorization: `Bearer ${process.env.FISH_AUDIO_API_KEY!.trim()}`,
-              Accept: 'application/json',
-            },
-            signal: AbortSignal.timeout(20_000),
-          });
-          if (!res.ok) return [];
-          const data = (await res.json()) as {
-            items?: Array<{
-              _id?: string;
-              title?: string;
-              description?: string;
-              languages?: string[];
-            }>;
-          };
-          return Array.isArray(data.items) ? data.items : [];
-        };
-
-        let items = await fetchFishModels('page_size=30&language=bn&sort_by=task_count');
-        if (items.length < 6) {
-          items = [...items, ...(await fetchFishModels('page_size=30&sort_by=task_count'))];
-        }
-        rawVoices = items.slice(0, 50).map((m) => ({
-          id: m._id || '',
-          name: m.title || 'AIFeedHQ Host',
-          gender: 'Balanced',
-          locale:
-            Array.isArray(m.languages) && m.languages.length > 0
-              ? m.languages.slice(0, 3).join(', ')
-              : 'bn',
-          description: (m.description || '').trim().slice(0, 110) || 'Studio neural presenter voice',
-        }));
-      } catch (err) {
-        console.warn('[tts:catalog] Fish Audio model list failed:', err instanceof Error ? err.message : err);
-      }
+    } else if (effectiveEngine === 'kokoro') {
+      rawVoices = [...KOKORO_VOICE_CATALOG];
     } else {
       rawVoices = [...EDGE_FALLBACK_VOICES];
     }
@@ -1772,8 +1724,7 @@ export function resolveEffectiveWorkspaceVoiceMode(
 ): WorkspaceVoiceMode {
   if (!workspace) return 'platform_default';
   const hasCustomVoice = Boolean(
-    workspace.voiceFishAudioId?.trim() ||
-      workspace.voiceElevenLabsId?.trim() ||
+    workspace.voiceElevenLabsId?.trim() ||
       workspace.voiceZeoToolId?.trim() ||
       workspace.voiceSampleUrl?.trim(),
   );
@@ -1798,12 +1749,16 @@ function buildCatalogPresetOverride(
   if (!cleanId) return undefined;
 
   const isEdgeVoiceId = cleanId.endsWith('Neural') && /^[a-z]{2}-[A-Z]{2}-/.test(cleanId);
+  const isKokoroVoiceId = KOKORO_VOICE_CATALOG.some((v) => v.id === cleanId);
 
   if (activeProvider === 'edge-tts') {
     return isEdgeVoiceId ? { ttsProvider: 'edge-tts', ttsEdgeVoice: cleanId } : undefined;
   }
-  if (isEdgeVoiceId) {
-    // Graceful fallback to Super Admin default if engine changed from Edge-TTS to neural provider
+  if (activeProvider === 'kokoro') {
+    return isKokoroVoiceId ? { ttsProvider: 'kokoro', ttsKokoroVoice: cleanId } : undefined;
+  }
+  if (isEdgeVoiceId || isKokoroVoiceId) {
+    // Graceful fallback to Super Admin default if engine changed from Edge/Kokoro to neural provider
     return undefined;
   }
   if (activeProvider === 'zeotool') {
@@ -1811,9 +1766,6 @@ function buildCatalogPresetOverride(
   }
   if (activeProvider === 'elevenlabs') {
     return { ttsProvider: 'elevenlabs', ttsElevenLabsVoiceId: cleanId };
-  }
-  if (activeProvider === 'fish-audio') {
-    return { ttsProvider: 'fish-audio', ttsFishAudioVoiceId: cleanId };
   }
   return undefined;
 }
@@ -1854,18 +1806,6 @@ async function resolveClonedWorkspaceVoiceOverride(
     }
   }
 
-  if (activeProvider === 'fish-audio' && process.env.FISH_AUDIO_API_KEY?.trim()) {
-    const voiceId =
-      workspace.voiceFishAudioId?.trim() ||
-      (await syncWorkspaceVoiceToProvider(workspace, 'fish-audio'));
-    if (voiceId) {
-      return {
-        ttsProvider: 'fish-audio',
-        ttsFishAudioVoiceId: voiceId,
-      };
-    }
-  }
-
   if (activeProvider === 'elevenlabs' && process.env.ELEVENLABS_API_KEY?.trim()) {
     const voiceId =
       workspace.voiceElevenLabsId?.trim() ||
@@ -1878,20 +1818,14 @@ async function resolveClonedWorkspaceVoiceOverride(
     }
   }
 
-  // Only honor legacy cross-vendor workspace clones when Super Admin is on free Edge-TTS;
-  // when Super Admin explicitly selects ZeoTool / Fish Audio / ElevenLabs, never hijack it
+  // Only honor legacy cross-vendor workspace clones when Super Admin is on free Edge-TTS/Kokoro;
+  // when Super Admin explicitly selects ZeoTool / ElevenLabs, never hijack it
   // with a different vendor's stored workspace voice ID.
-  if (activeProvider === 'edge-tts') {
+  if (activeProvider === 'edge-tts' || activeProvider === 'kokoro') {
     if (workspace.voiceZeoToolId?.trim() && process.env.ZEOTOOL_API_KEY?.trim()) {
       return {
         ttsProvider: 'zeotool',
         ttsZeoToolVoiceId: workspace.voiceZeoToolId.trim(),
-      };
-    }
-    if (workspace.voiceFishAudioId?.trim() && process.env.FISH_AUDIO_API_KEY?.trim()) {
-      return {
-        ttsProvider: 'fish-audio',
-        ttsFishAudioVoiceId: workspace.voiceFishAudioId.trim(),
       };
     }
     if (workspace.voiceElevenLabsId?.trim() && process.env.ELEVENLABS_API_KEY?.trim()) {

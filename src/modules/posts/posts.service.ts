@@ -698,7 +698,6 @@ export async function syncReelVoicePreviewInApp(params: {
   const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
   const isPaidVoice =
     effectiveProvider === 'zeotool' ||
-    effectiveProvider === 'fish-audio' ||
     effectiveProvider === 'elevenlabs';
 
   let voiceDebitKey = '';
@@ -824,7 +823,6 @@ export async function renderMotionReelStudioVideoInApp(params: {
   const effectiveProvider = voiceOverride?.ttsProvider || getAvailableTtsProvider();
   const isPaidVoice =
     effectiveProvider === 'zeotool' ||
-    effectiveProvider === 'fish-audio' ||
     effectiveProvider === 'elevenlabs';
   const settings = await getEffectiveAiPlatformSettings();
   const cp = settings.creditPricing;

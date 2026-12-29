@@ -21,6 +21,10 @@ import {
   renderHybridTimelineVideo,
   resolveFfmpegBinary,
 } from '../modules/content/ffmpeg.service.js';
+import {
+  buildHyperFramesProjectFiles,
+  renderHyperFramesMotionVideo,
+} from '../modules/content/hyperframes.service.js';
 import { PostLog } from '../modules/posts/posts.model.js';
 import { drainDuePostJobs } from '../modules/posts/posts.service.js';
 import { Tenant, TenantMember } from '../modules/tenants/tenants.model.js';
@@ -516,4 +520,114 @@ test('Phase 3: Voice record + Gemini STT, ephemeral B-roll upload, and non-block
     if (prevOpenRouterKey === undefined) delete process.env.OPENROUTER_API_KEY;
     else process.env.OPENROUTER_API_KEY = prevOpenRouterKey;
   }
+});
+
+test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipeline', async () => {
+  const ffmpeg = resolveFfmpegBinary();
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-p3-hf-'));
+  createdTempDirs.push(tempDir);
+
+  const audioMp3 = path.join(tempDir, 'voice.mp3');
+  const clipMp4 = path.join(tempDir, 'broll.mp4');
+  const customImg = path.join(tempDir, 'custom.png');
+  const projectDir = path.join(tempDir, 'hf-inspect');
+  const outMp4 = path.join(tempDir, 'hf-final.mp4');
+
+  await fs.writeFile(customImg, Buffer.from(TINY_PNG_BASE64, 'base64'));
+  await execFileAsync(ffmpeg, [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=440:duration=2.4',
+    '-c:a',
+    'libmp3lame',
+    audioMp3,
+  ]);
+  await execFileAsync(ffmpeg, [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'color=c=0x4F39F6:s=360x640:d=2.5',
+    '-pix_fmt',
+    'yuv420p',
+    clipMp4,
+  ]);
+
+  const built = await buildHyperFramesProjectFiles(
+    {
+      scenes: [
+        {
+          index: 0,
+          headline: 'Smart Money Rule',
+          narration: 'Save before you spend.',
+          durationSec: 1.2,
+          mediaKind: 'custom_clip',
+          clipPath: clipMp4,
+          sfxKind: 'whoosh',
+        },
+        {
+          index: 1,
+          headline: 'Compound Growth',
+          narration: 'Watch small habits grow.',
+          durationSec: 1.2,
+          mediaKind: 'custom_image',
+          imagePath: customImg,
+          sfxKind: 'cash',
+        },
+      ],
+      audioPath: audioMp3,
+      outputPath: outMp4,
+      tempDir,
+      aspectRatio: '9:16',
+      resolution: '720p',
+      backdropTheme: 'indigo_aurora',
+      subtitleStyle: 'pill',
+      musicPreset: 'ambient_warm',
+      topic: 'Smart Money Rule',
+      skipLock: true,
+    },
+    projectDir,
+  );
+
+  const indexHtml = await fs.readFile(built.indexHtmlPath, 'utf8');
+  assert.match(indexHtml, /data-composition-src="compositions\/scene-1\.html"/);
+  assert.match(indexHtml, /data-track-kind="captions"/);
+  assert.match(indexHtml, /audio id="voiceover"/);
+  await fs.access(path.join(projectDir, 'assets', 'vendor', 'gsap.min.js'));
+  await fs.access(path.join(projectDir, 'assets', 'audio', 'sfx-whoosh.wav'));
+  await fs.access(path.join(projectDir, 'assets', 'audio', 'bgm.wav'));
+
+  const rendered = await renderHyperFramesMotionVideo({
+    scenes: [
+      {
+        index: 0,
+        headline: 'Smart Money Rule',
+        narration: 'Save before you spend.',
+        durationSec: 1.2,
+        mediaKind: 'custom_clip',
+        clipPath: clipMp4,
+      },
+      {
+        index: 1,
+        headline: 'Compound Growth',
+        narration: 'Watch small habits grow.',
+        durationSec: 1.2,
+        mediaKind: 'custom_image',
+        imagePath: customImg,
+      },
+    ],
+    audioPath: audioMp3,
+    outputPath: outMp4,
+    tempDir,
+    aspectRatio: '9:16',
+    resolution: '720p',
+    subtitleStyle: 'pill',
+    musicPreset: 'ambient_warm',
+    skipLock: true,
+  });
+
+  const stat = await fs.stat(rendered.outputPath);
+  assert.ok(stat.size > 5000, 'Rendered HyperFrames MP4 must be non-empty');
 });

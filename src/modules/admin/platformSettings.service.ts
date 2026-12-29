@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import { existsSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import mongoose from 'mongoose';
 import { AppError } from '../../core/errors.js';
 import { PlatformRole } from '../../core/userLookup.js';
@@ -56,13 +59,12 @@ export interface AiPlatformSettingsView {
   englishOverlayFont: string;
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
-  ttsFishAudioVoiceId: string;
-  ttsFishAudioModel: string;
+  ttsKokoroVoice: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
   ttsZeoToolVoiceId: string;
   ttsZeoToolModelId: string;
-  fishAudioApiKeyConfigured: boolean;
+  kokoroAvailable: boolean;
   elevenLabsApiKeyConfigured: boolean;
   zeoToolApiKeyConfigured: boolean;
   ttsPresets: TtsVoicePreset[];
@@ -121,6 +123,13 @@ export const DEFAULT_GLOBAL_IMAGE_BRAIN = [
 
 const LEGACY_84_ARCHETYPE_MARKER = '=== BATCH 1: VISUAL ARCHETYPE LIBRARY';
 
+function isKokoroModelFilesPresent(): boolean {
+  const cacheRoot = path.join(os.homedir(), '.cache', 'hyperframes', 'tts');
+  const modelPath = process.env.KOKORO_MODEL_PATH?.trim() || path.join(cacheRoot, 'models', 'kokoro-v1.0.onnx');
+  const voicesPath = process.env.KOKORO_VOICES_PATH?.trim() || path.join(cacheRoot, 'voices', 'voices-v1.0.bin');
+  return existsSync(modelPath) && existsSync(voicesPath);
+}
+
 export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
   {
     id: 'bn-BD-PradeepNeural',
@@ -139,20 +148,20 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     notes: 'Edge TTS Dhaka Bangladeshi female voice ($0.00). Warm conversational narration.',
   },
   {
-    id: 'fish-audio-custom',
-    provider: 'fish-audio',
-    label: 'Fish Audio (Voice Clone · Low Cost)',
-    gender: 'Custom',
-    locale: 'bn / 80+',
-    notes: 'Low-cost voice cloning from 10-15s Bengali audio (~$0.035-$0.045/min with FISH_AUDIO_API_KEY).',
+    id: 'af_heart',
+    provider: 'kokoro',
+    label: 'Kokoro-82M · Heart (English · Free)',
+    gender: 'Female',
+    locale: 'en-US / Multi',
+    notes: 'Zero-cost local Kokoro-82M neural TTS ($0.00) for English & supported languages (auto-routes Bengali to Edge-TTS).',
   },
   {
-    id: 'elevenlabs-custom',
-    provider: 'elevenlabs',
-    label: 'ElevenLabs (Voice Clone · Pro)',
-    gender: 'Custom',
-    locale: 'bn / 70+',
-    notes: 'Industry-popular voice cloning (use eleven_v3 for Bengali + ELEVENLABS_API_KEY).',
+    id: 'am_michael',
+    provider: 'kokoro',
+    label: 'Kokoro-82M · Michael (English Male · Free)',
+    gender: 'Male',
+    locale: 'en-US / Multi',
+    notes: 'Crisp documentary-style English male voice powered locally by Kokoro-82M ONNX ($0.00).',
   },
   {
     id: 'zeotool-custom',
@@ -160,7 +169,15 @@ export const TTS_VOICE_PRESETS: readonly TtsVoicePreset[] = [
     label: 'ZeoTool Studio (ElevenLabs V4 · Clone)',
     gender: 'Custom',
     locale: 'bn / 70+',
-    notes: 'Runs ElevenLabs V4/V3 voices & client voice clones via ZEOTOOL_API_KEY using your dashboard balance.',
+    notes: 'Low-cost ElevenLabs V4/V3 voices & client Bengali voice clones via ZEOTOOL_API_KEY.',
+  },
+  {
+    id: 'elevenlabs-custom',
+    provider: 'elevenlabs',
+    label: 'ElevenLabs Direct (Voice Clone · Pro)',
+    gender: 'Custom',
+    locale: 'bn / 70+',
+    notes: 'Flagship ElevenLabs neural & voice cloning engine (ELEVENLABS_API_KEY).',
   },
 ];
 
@@ -409,13 +426,12 @@ function buildDefaultSettingsView(): AiPlatformSettingsView {
     englishOverlayFont: process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
     ttsProvider: 'edge-tts',
     ttsEdgeVoice: resolveDefaultEdgeVoice(),
-    ttsFishAudioVoiceId: process.env.FISH_AUDIO_VOICE_ID?.trim() || '',
-    ttsFishAudioModel: process.env.FISH_AUDIO_MODEL?.trim() || 's2.1-pro',
+    ttsKokoroVoice: process.env.KOKORO_VOICE?.trim() || 'af_heart',
     ttsElevenLabsVoiceId: process.env.ELEVENLABS_VOICE_ID?.trim() || '',
     ttsElevenLabsModelId: process.env.ELEVENLABS_MODEL_ID?.trim() || 'eleven_v3',
     ttsZeoToolVoiceId: process.env.ZEOTOOL_VOICE_ID?.trim() || '',
     ttsZeoToolModelId: process.env.ZEOTOOL_TTS_MODEL?.trim() || 'eleven_v4',
-    fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
+    kokoroAvailable: isKokoroModelFilesPresent(),
     elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
     zeoToolApiKeyConfigured: Boolean(process.env.ZEOTOOL_API_KEY?.trim()),
     ttsPresets: [...TTS_VOICE_PRESETS],
@@ -512,19 +528,15 @@ export async function getEffectiveAiPlatformSettings(options?: {
           : process.env.ENGLISH_OVERLAY_FONT?.trim() || '',
       ttsProvider:
         doc.ttsProvider === 'elevenlabs' ||
-        doc.ttsProvider === 'fish-audio' ||
+        doc.ttsProvider === 'kokoro' ||
         doc.ttsProvider === 'zeotool'
           ? doc.ttsProvider
           : 'edge-tts',
       ttsEdgeVoice: doc.ttsEdgeVoice?.trim() || resolveDefaultEdgeVoice(),
-      ttsFishAudioVoiceId:
-        typeof doc.ttsFishAudioVoiceId === 'string'
-          ? doc.ttsFishAudioVoiceId.trim()
-          : process.env.FISH_AUDIO_VOICE_ID?.trim() || '',
-      ttsFishAudioModel:
-        doc.ttsFishAudioModel?.trim() ||
-        process.env.FISH_AUDIO_MODEL?.trim() ||
-        's2.1-pro',
+      ttsKokoroVoice:
+        typeof doc.ttsKokoroVoice === 'string' && doc.ttsKokoroVoice.trim()
+          ? doc.ttsKokoroVoice.trim()
+          : process.env.KOKORO_VOICE?.trim() || 'af_heart',
       ttsElevenLabsVoiceId:
         typeof doc.ttsElevenLabsVoiceId === 'string'
           ? doc.ttsElevenLabsVoiceId.trim()
@@ -541,7 +553,7 @@ export async function getEffectiveAiPlatformSettings(options?: {
         doc.ttsZeoToolModelId?.trim() ||
         process.env.ZEOTOOL_TTS_MODEL?.trim() ||
         'eleven_v4',
-      fishAudioApiKeyConfigured: Boolean(process.env.FISH_AUDIO_API_KEY?.trim()),
+      kokoroAvailable: isKokoroModelFilesPresent(),
       elevenLabsApiKeyConfigured: Boolean(process.env.ELEVENLABS_API_KEY?.trim()),
       zeoToolApiKeyConfigured: Boolean(process.env.ZEOTOOL_API_KEY?.trim()),
       ttsPresets: [...TTS_VOICE_PRESETS],
@@ -683,8 +695,7 @@ export async function getActiveOverlayFonts(): Promise<{
 export async function getActiveTtsConfig(): Promise<{
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
-  ttsFishAudioVoiceId: string;
-  ttsFishAudioModel: string;
+  ttsKokoroVoice: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
   ttsZeoToolVoiceId: string;
@@ -694,8 +705,7 @@ export async function getActiveTtsConfig(): Promise<{
   return {
     ttsProvider: settings.ttsProvider,
     ttsEdgeVoice: settings.ttsEdgeVoice || 'bn-BD-PradeepNeural',
-    ttsFishAudioVoiceId: settings.ttsFishAudioVoiceId || '',
-    ttsFishAudioModel: settings.ttsFishAudioModel || 's2.1-pro',
+    ttsKokoroVoice: settings.ttsKokoroVoice || 'af_heart',
     ttsElevenLabsVoiceId: settings.ttsElevenLabsVoiceId || '',
     ttsElevenLabsModelId: settings.ttsElevenLabsModelId || 'eleven_v3',
     ttsZeoToolVoiceId: settings.ttsZeoToolVoiceId || '',
@@ -753,8 +763,7 @@ export interface UpdateAiSettingsInput {
   englishOverlayFont?: string;
   ttsProvider?: TtsProviderSetting;
   ttsEdgeVoice?: string;
-  ttsFishAudioVoiceId?: string;
-  ttsFishAudioModel?: string;
+  ttsKokoroVoice?: string;
   ttsElevenLabsVoiceId?: string;
   ttsElevenLabsModelId?: string;
   ttsZeoToolVoiceId?: string;
@@ -911,12 +920,12 @@ export async function updateAiPlatformSettings(params: {
   if (params.input.ttsProvider !== undefined) {
     if (
       params.input.ttsProvider !== 'edge-tts' &&
-      params.input.ttsProvider !== 'fish-audio' &&
+      params.input.ttsProvider !== 'kokoro' &&
       params.input.ttsProvider !== 'elevenlabs' &&
       params.input.ttsProvider !== 'zeotool'
     ) {
       throw new AppError(
-        'Invalid ttsProvider; expected edge-tts, fish-audio, elevenlabs, or zeotool.',
+        'Invalid ttsProvider; expected edge-tts, kokoro, elevenlabs, or zeotool.',
         400,
         'VALIDATION_ERROR',
       );
@@ -928,14 +937,10 @@ export async function updateAiPlatformSettings(params: {
     typeof params.input.ttsEdgeVoice === 'string'
       ? params.input.ttsEdgeVoice.trim().slice(0, 100) || resolveDefaultEdgeVoice()
       : current.ttsEdgeVoice;
-  const ttsFishAudioVoiceId =
-    typeof params.input.ttsFishAudioVoiceId === 'string'
-      ? params.input.ttsFishAudioVoiceId.trim().slice(0, 120)
-      : current.ttsFishAudioVoiceId;
-  const ttsFishAudioModel =
-    typeof params.input.ttsFishAudioModel === 'string'
-      ? params.input.ttsFishAudioModel.trim().slice(0, 80) || 's2.1-pro'
-      : current.ttsFishAudioModel;
+  const ttsKokoroVoice =
+    typeof params.input.ttsKokoroVoice === 'string'
+      ? params.input.ttsKokoroVoice.trim().slice(0, 60) || 'af_heart'
+      : current.ttsKokoroVoice;
   const ttsElevenLabsVoiceId =
     typeof params.input.ttsElevenLabsVoiceId === 'string'
       ? params.input.ttsElevenLabsVoiceId.trim().slice(0, 120)
@@ -1084,8 +1089,7 @@ export async function updateAiPlatformSettings(params: {
         englishOverlayFont,
         ttsProvider,
         ttsEdgeVoice,
-        ttsFishAudioVoiceId,
-        ttsFishAudioModel,
+        ttsKokoroVoice,
         ttsElevenLabsVoiceId,
         ttsElevenLabsModelId,
         ttsZeoToolVoiceId,

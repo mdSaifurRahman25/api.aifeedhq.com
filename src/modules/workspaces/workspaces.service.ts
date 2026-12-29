@@ -633,7 +633,6 @@ async function runWorkspaceVoiceCloneAndPersist(params: {
           ? params.voiceSampleContentType || 'audio/mpeg'
           : '',
         voiceMode: 'cloned_brand',
-        voiceFishAudioId: cloned.provider === 'fish-audio' ? cloned.voiceId : '',
         voiceElevenLabsId: cloned.provider === 'elevenlabs' ? cloned.voiceId : '',
         voiceZeoToolId: cloned.provider === 'zeotool' ? cloned.voiceId : '',
         ...(params.voiceSampleData ? { voiceSampleData: params.voiceSampleData } : {}),
@@ -668,7 +667,6 @@ async function runWorkspaceVoiceCloneAndPersist(params: {
           voiceSampleUrl: '',
           voiceSampleContentType: '',
           voiceMode: 'platform_default',
-          voiceFishAudioId: '',
           voiceElevenLabsId: '',
           voiceZeoToolId: '',
         },
@@ -767,7 +765,6 @@ export async function uploadWorkspaceBrandVoice(
         voiceSampleUrl: storedUrl,
         voiceSampleContentType: persistedSampleContentType,
         voiceMode: 'platform_default',
-        voiceFishAudioId: '',
         voiceElevenLabsId: '',
         voiceZeoToolId: '',
         ...(persistedSampleData ? { voiceSampleData: persistedSampleData } : {}),
@@ -886,7 +883,6 @@ export async function clearWorkspaceBrandVoice(
         voiceSampleUrl: '',
         voiceSampleContentType: '',
         voiceMode: 'platform_default',
-        voiceFishAudioId: '',
         voiceElevenLabsId: '',
         voiceZeoToolId: '',
       },
@@ -941,7 +937,6 @@ export async function previewWorkspaceVoice(
 
   const hasCustomVoice = Boolean(
     workspace.voiceZeoToolId?.trim() ||
-      workspace.voiceFishAudioId?.trim() ||
       workspace.voiceElevenLabsId?.trim(),
   );
   if (requestedMode === 'cloned_brand' && !hasCustomVoice) {

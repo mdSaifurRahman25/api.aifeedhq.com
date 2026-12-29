@@ -996,7 +996,7 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
           }>;
           ttsPresets: Array<{ id: string; provider: string }>;
           ttsElevenLabsModelId: string;
-          ttsFishAudioModel: string;
+          ttsKokoroVoice: string;
         };
       };
     }>('/api/v1/admin/settings/ai', { cookie: usCookie });
@@ -1013,9 +1013,14 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         'google:4@3',
       ],
     );
-    assert.equal(getDefaults.json.data.settings.ttsPresets.length, 5);
+    assert.equal(getDefaults.json.data.settings.ttsPresets.length, 6);
     assert.ok(
       getDefaults.json.data.settings.ttsPresets.some(
+        (p) => p.provider === 'kokoro',
+      ),
+    );
+    assert.ok(
+      !getDefaults.json.data.settings.ttsPresets.some(
         (p) => p.provider === 'fish-audio',
       ),
     );
@@ -1025,8 +1030,8 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       ),
     );
     assert.equal(
-      getDefaults.json.data.settings.ttsFishAudioModel,
-      process.env.FISH_AUDIO_MODEL?.trim() || 's2.1-pro',
+      getDefaults.json.data.settings.ttsKokoroVoice,
+      process.env.KOKORO_VOICE?.trim() || 'af_heart',
     );
     assert.equal(
       getDefaults.json.data.settings.ttsElevenLabsModelId,
@@ -1124,10 +1129,9 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
         ],
         bengaliOverlayFont: 'Mina',
         englishOverlayFont: 'Calibri',
-        ttsProvider: 'fish-audio',
+        ttsProvider: 'kokoro',
         ttsEdgeVoice: 'bn-BD-NabanitaNeural',
-        ttsFishAudioVoiceId: 'fish-clone-bd-99',
-        ttsFishAudioModel: 's2.1-pro',
+        ttsKokoroVoice: 'af_heart',
         ttsElevenLabsVoiceId: 'bd-custom-voice-123',
         ttsElevenLabsModelId: 'eleven_v3',
       },
@@ -1137,39 +1141,22 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
     assert.equal(putRes.json.data.settings.imageModels.length, 3);
 
     const activeTts = await getActiveTtsConfig();
-    assert.equal(activeTts.ttsProvider, 'fish-audio');
+    assert.equal(activeTts.ttsProvider, 'kokoro');
     assert.equal(activeTts.ttsEdgeVoice, 'bn-BD-NabanitaNeural');
-    assert.equal(activeTts.ttsFishAudioVoiceId, 'fish-clone-bd-99');
-    assert.equal(activeTts.ttsFishAudioModel, 's2.1-pro');
+    assert.equal(activeTts.ttsKokoroVoice, 'af_heart');
     assert.equal(activeTts.ttsElevenLabsVoiceId, 'bd-custom-voice-123');
     assert.equal(activeTts.ttsElevenLabsModelId, 'eleven_v3');
 
-    // Verify Fish Audio & ElevenLabs REST calls + /api/v1/admin/tts/test via mocked fetch
+    // Verify Kokoro-82M English TTS + Bengali Edge-TTS safety fallback + ElevenLabs REST calls via mocked fetch
     const prevFetch = globalThis.fetch;
-    const prevFishKey = process.env.FISH_AUDIO_API_KEY;
     const prevElKey = process.env.ELEVENLABS_API_KEY;
     const ttsTmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'aifeedhq-tts-test-'));
     try {
-      process.env.FISH_AUDIO_API_KEY = 'fish-mock-key';
       process.env.ELEVENLABS_API_KEY = 'el-mock-key';
-      let capturedFishModel = '';
-      let capturedFishRef = '';
-      let capturedFishBody: Record<string, unknown> = {};
       let capturedElModel = '';
 
       globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const urlStr = typeof input === 'string' ? input : input.toString();
-        if (urlStr === 'https://api.fish.audio/v1/tts') {
-          const headers = new Headers(init?.headers);
-          capturedFishModel = headers.get('model') || '';
-          const parsedBody = JSON.parse(String(init?.body || '{}')) as Record<string, unknown>;
-          capturedFishBody = parsedBody;
-          capturedFishRef = typeof parsedBody.reference_id === 'string' ? parsedBody.reference_id : '';
-          return new Response(Buffer.from('mock-fish-mp3'), {
-            status: 200,
-            headers: { 'Content-Type': 'audio/mpeg' },
-          });
-        }
         if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
           const parsedBody = JSON.parse(String(init?.body || '{}')) as { model_id?: string };
           capturedElModel = parsedBody.model_id || '';
@@ -1178,49 +1165,22 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
             headers: { 'Content-Type': 'audio/mpeg' },
           });
         }
-        if (urlStr === 'https://api.elevenlabs.io/v1/voices') {
-        return new Response(
-          JSON.stringify({
-            voices: [
-              {
-                voice_id: 'el-bangla-preset-01',
-                name: 'Dhaka Studio Male',
-                category: 'premade',
-                labels: { gender: 'male', accent: 'Bangladeshi', language: 'bn' },
-              },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (urlStr.startsWith('https://api.elevenlabs.io/v1/text-to-speech/')) {
-        return new Response(Buffer.from('ID3mock-preview-mp3'), {
-          status: 200,
-          headers: { 'Content-Type': 'audio/mpeg' },
-        });
-      }
-      return prevFetch(input, init);
+        return prevFetch(input, init);
       }) as typeof fetch;
 
-      const fishTestRes = await apiRequest<{
+      const kokoroEnRes = await apiRequest<{
         ok: boolean;
         data: { provider: string; voice: string; usedFallback: boolean; audioDataUrl: string };
       }>('/api/v1/admin/tts/test', {
         method: 'POST',
         cookie: usCookie,
-        body: { text: 'স্বাগতম স্মার্ট ফাইন্যান্সে' },
+        body: { text: 'Welcome to smart finance automation in English.' },
       });
-      assert.equal(fishTestRes.status, 200, fishTestRes.rawText);
-      assert.equal(fishTestRes.json.data.provider, 'fish-audio');
-      assert.equal(fishTestRes.json.data.voice, 'fish-clone-bd-99');
-      assert.equal(fishTestRes.json.data.usedFallback, false);
-      assert.ok(fishTestRes.json.data.audioDataUrl.startsWith('data:audio/mpeg;base64,'));
-      assert.equal(capturedFishModel, 's2.1-pro');
-      assert.equal(capturedFishRef, 'fish-clone-bd-99');
-      assert.equal(capturedFishBody.normalize, true);
-      assert.equal(capturedFishBody.temperature, 0.4);
-      assert.equal(capturedFishBody.top_p, 0.7);
-      assert.equal(capturedFishBody.repetition_penalty, 1.1);
+      assert.equal(kokoroEnRes.status, 200, kokoroEnRes.rawText);
+      assert.equal(kokoroEnRes.json.data.provider, 'kokoro');
+      assert.equal(kokoroEnRes.json.data.voice, 'af_heart');
+      assert.equal(kokoroEnRes.json.data.usedFallback, false);
+      assert.ok(kokoroEnRes.json.data.audioDataUrl.startsWith('data:audio/mpeg;base64,'));
 
       const elRes = await synthesizeSpeech(
         'স্বাগতম স্মার্ট ফাইন্যান্সে',
@@ -1232,8 +1192,6 @@ test('per-account/workspace timezone auto-detection, zoned scheduling, and Meta 
       assert.equal(capturedElModel, 'eleven_v3');
     } finally {
       globalThis.fetch = prevFetch;
-      if (prevFishKey === undefined) delete process.env.FISH_AUDIO_API_KEY;
-      else process.env.FISH_AUDIO_API_KEY = prevFishKey;
       if (prevElKey === undefined) delete process.env.ELEVENLABS_API_KEY;
       else process.env.ELEVENLABS_API_KEY = prevElKey;
       await fs.rm(ttsTmpDir, { recursive: true, force: true }).catch(() => undefined);
@@ -1717,36 +1675,27 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
   assert.equal(listARes.json.data.channels.length, 0);
   assert.equal(listBRes.json.data.channels.some((c) => c.id === channelId), true);
 
-  // Verify white-label Brand Voice upload (cloned onto active Fish Audio backend) & lazy ElevenLabs switch
+  // Verify white-label Brand Voice upload (cloned onto active ElevenLabs backend) & Kokoro-82M local TTS
   const prevFetch = globalThis.fetch;
-  const prevFishKey = process.env.FISH_AUDIO_API_KEY;
+  const prevZeoKey = process.env.ZEOTOOL_API_KEY;
   const prevElKey = process.env.ELEVENLABS_API_KEY;
   let uploadedFilePath = '';
   const previousPlatformSettingsForVoice = await PlatformSettings.findOne({ key: 'ai_models' }).lean();
 
   try {
-    process.env.FISH_AUDIO_API_KEY = 'fish-mock-key';
+    delete process.env.ZEOTOOL_API_KEY;
     process.env.ELEVENLABS_API_KEY = 'el-mock-key';
     await PlatformSettings.findOneAndUpdate(
       { key: 'ai_models' },
-      { $set: { ttsProvider: 'fish-audio' } },
+      { $set: { ttsProvider: 'elevenlabs' } },
       { upsert: true },
     );
     invalidateAiPlatformSettingsCache();
 
-    let fishCloneCalled = false;
     let elCloneCalled = false;
 
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       const urlStr = typeof input === 'string' ? input : input.toString();
-      if (urlStr === 'https://api.fish.audio/model') {
-        fishCloneCalled = true;
-        assert.ok(init?.body instanceof FormData, 'Fish Audio clone must send FormData');
-        return new Response(JSON.stringify({ _id: 'fish-ws-clone-101' }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      }
       if (urlStr === 'https://api.elevenlabs.io/v1/voices/add') {
         elCloneCalled = true;
         assert.ok(init?.body instanceof FormData, 'ElevenLabs clone must send FormData');
@@ -1789,7 +1738,6 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
           voiceStatus: string;
           voiceSampleUrl: string;
           voiceMode: string;
-          voiceFishAudioId?: string;
           voiceElevenLabsId?: string;
         };
       };
@@ -1805,7 +1753,7 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
       },
     });
     assert.equal(uploadVoiceRes.status, 200, uploadVoiceRes.rawText);
-    assert.equal(fishCloneCalled, true);
+    assert.equal(elCloneCalled, true);
 
     const wsVoiceView = uploadVoiceRes.json.data.workspace;
     assert.equal(wsVoiceView.hasCustomVoice, true);
@@ -1833,9 +1781,8 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(Buffer.from(await sampleRangeRes.arrayBuffer()).byteLength, 16);
 
     // White-label privacy assertion: third-party vendor IDs & names must NEVER appear in API JSON
-    assert.equal(wsVoiceView.voiceFishAudioId, undefined);
     assert.equal(wsVoiceView.voiceElevenLabsId, undefined);
-    assert.equal(/fish|elevenlabs/i.test(uploadVoiceRes.rawText), false);
+    assert.equal(/zeotool|elevenlabs|kokoro/i.test(uploadVoiceRes.rawText), false);
 
     // Track local uploaded sample file for cleanup
     const markerIdx = wsVoiceView.voiceSampleUrl.indexOf('/uploads/voices/');
@@ -1847,33 +1794,36 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     }
 
     // Verify resolveWorkspaceVoiceOverride skips non-audio post types ('Image', 'Text') immediately
-    const wsDocAfterFish = await WorkspaceConfig.findById(wsAId);
-    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Image'), undefined);
-    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Text'), undefined);
+    const wsDocAfterClone = await WorkspaceConfig.findById(wsAId);
+    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Image'), undefined);
+    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Text'), undefined);
 
-    const fishOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Reel');
-    assert.deepEqual(fishOverride, {
-      ttsProvider: 'fish-audio',
-      ttsFishAudioVoiceId: 'fish-ws-clone-101',
+    const elOverride = await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Reel');
+    assert.deepEqual(elOverride, {
+      ttsProvider: 'elevenlabs',
+      ttsElevenLabsVoiceId: 'el-ws-clone-202',
     });
 
-    // Now simulate Super Admin switching TTS provider to ElevenLabs; non-audio 'Image' must NOT trigger clone!
+    // When Super Admin switches to free Kokoro-82M, legacy ElevenLabs clone remains honored for Reels,
+    // while switching catalog to Kokoro skips external APIs and synthesizes English locally at $0 cost
+    await PlatformSettings.findOneAndUpdate(
+      { key: 'ai_models' },
+      { $set: { ttsProvider: 'kokoro', ttsKokoroVoice: 'af_heart' } },
+      { upsert: true },
+    );
+    invalidateAiPlatformSettingsCache();
+    assert.deepEqual(await resolveWorkspaceVoiceOverride(wsDocAfterClone, 'Reel'), {
+      ttsProvider: 'elevenlabs',
+      ttsElevenLabsVoiceId: 'el-ws-clone-202',
+    });
+
+    // Restore ElevenLabs before catalog assertions below
     await PlatformSettings.findOneAndUpdate(
       { key: 'ai_models' },
       { $set: { ttsProvider: 'elevenlabs' } },
       { upsert: true },
     );
     invalidateAiPlatformSettingsCache();
-
-    assert.equal(await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Image'), undefined);
-    assert.equal(elCloneCalled, false, 'Image posts must never trigger voice cloning');
-
-    const elOverride = await resolveWorkspaceVoiceOverride(wsDocAfterFish, 'Reel');
-    assert.equal(elCloneCalled, true, 'Switching admin provider must lazily clone stored sample for Reel');
-    assert.deepEqual(elOverride, {
-      ttsProvider: 'elevenlabs',
-      ttsElevenLabsVoiceId: 'el-ws-clone-202',
-    });
 
     // Verify customer white-labeled voice catalog + non-destructive voiceMode switching + live preview
     const catalogRes = await apiRequest<{
@@ -1965,8 +1915,8 @@ test('Workspace isolation, channel move/reassign, and white-label brand voice cl
     assert.equal(deletedSampleRes.status, 404);
   } finally {
     globalThis.fetch = prevFetch;
-    if (prevFishKey === undefined) delete process.env.FISH_AUDIO_API_KEY;
-    else process.env.FISH_AUDIO_API_KEY = prevFishKey;
+    if (prevZeoKey === undefined) delete process.env.ZEOTOOL_API_KEY;
+    else process.env.ZEOTOOL_API_KEY = prevZeoKey;
     if (prevElKey === undefined) delete process.env.ELEVENLABS_API_KEY;
     else process.env.ELEVENLABS_API_KEY = prevElKey;
     await restorePlatformSettingsSnapshot(previousPlatformSettingsForVoice);

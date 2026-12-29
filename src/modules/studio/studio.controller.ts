@@ -260,7 +260,7 @@ export async function studioVideoPlanScriptHandler(req: Request, res: Response):
       postType: body.postType === 'Long_Video' ? 'Long_Video' : 'Reel',
       topic: body.topic,
       instructions: body.instructions,
-      visualMode: body.visualMode || '2d_animation',
+      visualMode: body.visualMode || 'hyperframes_motion',
     });
     sendApiSuccess(req, res, result);
   } catch (err) {
@@ -336,7 +336,11 @@ export async function studioVideoQueueHandler(req: Request, res: Response): Prom
       scenes?: StudioVideoSceneInput[];
       resolution?: LongVideoResolution;
       subtitleStyle?: LongVideoSubtitleStyle;
+      subtitlePosition?: 'bottom' | 'center' | 'top';
       backdropTheme?: ReelMotionBackdropTheme;
+      musicPreset?: 'none' | 'ambient_warm' | 'ambient_calm' | 'custom';
+      logoUrl?: string;
+      logoPath?: string;
       publishNow?: boolean;
       scheduledTime?: string;
     };
@@ -370,12 +374,16 @@ export async function studioVideoQueueHandler(req: Request, res: Response): Prom
       customAudioPath: body.customAudioPath,
       customAudioUrl: body.customAudioUrl,
       voiceoverScript: body.voiceoverScript,
-      visualMode: body.visualMode || '2d_animation',
+      visualMode: body.visualMode || 'hyperframes_motion',
       character3dId: body.character3dId,
       scenes: Array.isArray(body.scenes) ? body.scenes : [],
       resolution: body.resolution,
       subtitleStyle: body.subtitleStyle,
+      subtitlePosition: body.subtitlePosition,
       backdropTheme: body.backdropTheme,
+      musicPreset: body.musicPreset,
+      logoUrl: body.logoUrl,
+      logoPath: body.logoPath,
       publishNow: body.publishNow !== false,
       scheduledTime: parsedSchedule,
     });

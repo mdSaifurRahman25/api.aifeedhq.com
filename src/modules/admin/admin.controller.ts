@@ -289,10 +289,9 @@ export async function testTtsVoiceHandler(
     const result = await synthesizeSpeech(sampleText, tempPath, {
       ...(body.ttsProvider ? { ttsProvider: body.ttsProvider } : {}),
       ...(body.ttsEdgeVoice ? { ttsEdgeVoice: body.ttsEdgeVoice } : {}),
-      ...(typeof body.ttsFishAudioVoiceId === 'string'
-        ? { ttsFishAudioVoiceId: body.ttsFishAudioVoiceId }
+      ...(typeof body.ttsKokoroVoice === 'string' && body.ttsKokoroVoice.trim()
+        ? { ttsKokoroVoice: body.ttsKokoroVoice }
         : {}),
-      ...(body.ttsFishAudioModel ? { ttsFishAudioModel: body.ttsFishAudioModel } : {}),
       ...(typeof body.ttsElevenLabsVoiceId === 'string'
         ? { ttsElevenLabsVoiceId: body.ttsElevenLabsVoiceId }
         : {}),

@@ -15,7 +15,7 @@ export interface ITextModelConfig {
   enabled: boolean;
 }
 
-export type TtsProviderSetting = 'edge-tts' | 'fish-audio' | 'elevenlabs' | 'zeotool';
+export type TtsProviderSetting = 'edge-tts' | 'kokoro' | 'elevenlabs' | 'zeotool';
 export type OpenRouterImageQualitySetting = 'auto' | 'low' | 'medium' | 'high';
 
 export interface ICreditPricingConfig {
@@ -39,8 +39,7 @@ export interface IPlatformSettings extends Document {
   englishOverlayFont: string;
   ttsProvider: TtsProviderSetting;
   ttsEdgeVoice: string;
-  ttsFishAudioVoiceId: string;
-  ttsFishAudioModel: string;
+  ttsKokoroVoice: string;
   ttsElevenLabsVoiceId: string;
   ttsElevenLabsModelId: string;
   ttsZeoToolVoiceId: string;
@@ -108,12 +107,11 @@ const platformSettingsSchema = new Schema<IPlatformSettings>(
     englishOverlayFont: { type: String, default: '', trim: true },
     ttsProvider: {
       type: String,
-      enum: ['edge-tts', 'fish-audio', 'elevenlabs', 'zeotool'],
+      enum: ['edge-tts', 'kokoro', 'elevenlabs', 'zeotool'],
       default: 'edge-tts',
     },
     ttsEdgeVoice: { type: String, default: 'bn-BD-PradeepNeural', trim: true },
-    ttsFishAudioVoiceId: { type: String, default: '', trim: true },
-    ttsFishAudioModel: { type: String, default: 's2.1-pro', trim: true },
+    ttsKokoroVoice: { type: String, default: 'af_heart', trim: true },
     ttsElevenLabsVoiceId: { type: String, default: '', trim: true },
     ttsElevenLabsModelId: { type: String, default: 'eleven_v3', trim: true },
     ttsZeoToolVoiceId: { type: String, default: '', trim: true },

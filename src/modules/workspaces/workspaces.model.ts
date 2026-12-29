@@ -32,7 +32,6 @@ export interface IWorkspaceConfig extends Document {
   voiceMode: WorkspaceVoiceMode;
   selectedPlatformVoiceId: string;
   selectedPlatformVoiceName: string;
-  voiceFishAudioId: string;
   voiceElevenLabsId: string;
   voiceZeoToolId: string;
   createdAt: Date;
@@ -86,7 +85,6 @@ const workspaceConfigSchema = new Schema<IWorkspaceConfig>(
     },
     selectedPlatformVoiceId: { type: String, default: '', trim: true },
     selectedPlatformVoiceName: { type: String, default: '', trim: true },
-    voiceFishAudioId: { type: String, default: '', trim: true },
     voiceElevenLabsId: { type: String, default: '', trim: true },
     voiceZeoToolId: { type: String, default: '', trim: true },
   },

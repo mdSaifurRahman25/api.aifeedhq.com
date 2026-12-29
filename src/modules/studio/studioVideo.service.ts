@@ -38,9 +38,17 @@ import {
   LongVideoResolution,
   LongVideoSubtitleStyle,
   probeVideoClipDurationSec,
+  ReelEnterDirection,
   ReelMotionBackdropTheme,
+  ReelMusicPreset,
+  ReelSubtitlePosition,
+  ReelVisualMotion,
   renderHybridTimelineVideo,
 } from '../content/ffmpeg.service.js';
+import {
+  HyperFramesMotionSceneInput,
+  renderHyperFramesMotionVideo,
+} from '../content/hyperframes.service.js';
 import {
   matchFinanceSceneForText,
   matchFinanceSceneStrict,
@@ -72,7 +80,12 @@ import {
 } from '../workspaces/workspaces.service.js';
 import { transcribeAudioWithGemini } from './geminiStt.service.js';
 
-export type VideoVisualMode = '2d_animation' | 'ai_images' | 'hybrid' | '3d_presenter';
+export type VideoVisualMode =
+  | 'hyperframes_motion'
+  | '2d_animation'
+  | 'ai_images'
+  | 'hybrid'
+  | '3d_presenter';
 export type VideoVoiceSource = 'ai' | 'recorded';
 
 export interface StudioVideoSceneInput {
@@ -92,6 +105,9 @@ export interface StudioVideoSceneInput {
   customImagePath?: string;
   customClipUrl?: string;
   customClipPath?: string;
+  visualMotion?: ReelVisualMotion;
+  enterDirection?: ReelEnterDirection;
+  sfxKind?: 'whoosh' | 'pop' | 'cash' | 'alert' | 'none';
 }
 
 export interface QueuedStudioVideoPayload {
@@ -104,7 +120,11 @@ export interface QueuedStudioVideoPayload {
   scenes: StudioVideoSceneInput[];
   resolution?: LongVideoResolution;
   subtitleStyle?: LongVideoSubtitleStyle;
+  subtitlePosition?: ReelSubtitlePosition;
   backdropTheme?: ReelMotionBackdropTheme;
+  musicPreset?: ReelMusicPreset;
+  logoUrl?: string;
+  logoPath?: string;
   creditDebitKey?: string;
   creditsCharged?: number;
 }
@@ -273,7 +293,9 @@ export async function planStudioVideoScript(params: {
     }).catch(() => undefined);
 
     const needsAiVisualPrompts =
-      params.visualMode === 'ai_images' || params.visualMode === 'hybrid';
+      params.visualMode === 'ai_images' ||
+      params.visualMode === 'hybrid' ||
+      params.visualMode === 'hyperframes_motion';
     const missingPromptIndices: number[] = [];
     if (needsAiVisualPrompts) {
       motion.motionScenes.forEach((sc, idx) => {
@@ -319,7 +341,9 @@ export async function planStudioVideoScript(params: {
           narration: sc.narration,
           durationSec: sc.durationSec || 5,
           mediaKind:
-            params.visualMode === '2d_animation' || params.visualMode === '3d_presenter'
+            params.visualMode === '2d_animation' ||
+            params.visualMode === '3d_presenter' ||
+            params.visualMode === 'hyperframes_motion'
               ? ('2d' as const)
               : ('ai_image' as const),
           presetCharacterId: 'guide-explaining',
@@ -377,7 +401,9 @@ export async function planStudioVideoScript(params: {
       narration: sc.narration,
       durationSec: sc.durationSec || 18,
       mediaKind:
-        params.visualMode === '2d_animation' || params.visualMode === '3d_presenter'
+        params.visualMode === '2d_animation' ||
+        params.visualMode === '3d_presenter' ||
+        params.visualMode === 'hyperframes_motion'
           ? ('2d' as const)
           : ('ai_image' as const),
       presetCharacterId: 'guide-explaining',
@@ -480,7 +506,6 @@ export async function estimateStudioVideoCredits(params: {
   const isPaidVoice =
     params.voiceSource === 'ai' &&
     (effectiveProvider === 'zeotool' ||
-      effectiveProvider === 'fish-audio' ||
       effectiveProvider === 'elevenlabs');
 
   const cp = settings.creditPricing;
@@ -529,7 +554,11 @@ export async function queueStudioVideoJob(params: {
   scenes: StudioVideoSceneInput[];
   resolution?: LongVideoResolution;
   subtitleStyle?: LongVideoSubtitleStyle;
+  subtitlePosition?: ReelSubtitlePosition;
   backdropTheme?: ReelMotionBackdropTheme;
+  musicPreset?: ReelMusicPreset;
+  logoUrl?: string;
+  logoPath?: string;
   publishNow: boolean;
   scheduledTime?: Date;
 }) {
@@ -639,6 +668,18 @@ export async function queueStudioVideoJob(params: {
     });
   }
 
+  const safeLogoPath = params.logoPath?.trim()
+    ? await assertSafeLocalMediaPath(params.logoPath)
+    : undefined;
+  const safeLogoUrl = params.logoUrl?.trim() || undefined;
+  if (
+    safeLogoUrl &&
+    !resolveManagedMediaLocalPath(undefined, safeLogoUrl, { allowTemp: true }) &&
+    !isPublicHttpUrlSyntax(safeLogoUrl)
+  ) {
+    throw new AppError('Invalid logoUrl', 400, 'VALIDATION_ERROR');
+  }
+
   const studioPayload: QueuedStudioVideoPayload = {
     visualMode: params.visualMode,
     ...(params.visualMode === '3d_presenter'
@@ -651,7 +692,11 @@ export async function queueStudioVideoJob(params: {
     scenes: sanitizedScenes,
     resolution: params.resolution,
     subtitleStyle: params.subtitleStyle,
+    subtitlePosition: params.subtitlePosition,
     backdropTheme: params.backdropTheme,
+    musicPreset: params.musicPreset,
+    logoPath: safeLogoPath,
+    logoUrl: safeLogoUrl,
     creditDebitKey: debitKey,
     creditsCharged: est.creditsNeeded,
   };
@@ -800,6 +845,10 @@ export async function executeQueuedVideoStudioJob(params: {
             presetCharacterId: sc.presetCharacterId || 'guide-explaining',
             sceneVisualId: sc.sceneVisualId || matched.sceneVisualId,
             visualEffect: matched.visualEffect,
+            visualMotion: sc.visualMotion || (idx % 2 === 0 ? 'zoom_in' : 'zoom_out'),
+            visualEnterFrom:
+              sc.enterDirection || (idx % 3 === 0 ? 'bottom' : idx % 3 === 1 ? 'right' : 'left'),
+            charEnterFrom: sc.enterDirection || (idx % 2 === 0 ? 'bottom' : 'right'),
           };
         }),
       });
@@ -810,13 +859,15 @@ export async function executeQueuedVideoStudioJob(params: {
         usedImageModel: '',
         usedTtsProvider,
         usedTtsVoice,
-        generationCostUsd: usedTtsProvider === 'edge-tts' ? 0 : 0.005,
+        generationCostUsd:
+          usedTtsProvider === 'edge-tts' || usedTtsProvider === 'kokoro' ? 0 : 0.005,
         costIsEstimated: true,
       };
     }
 
-    // 3. Build Hybrid / AI Images / Recorded-Audio Timeline Clips
+    // 3. Build HyperFrames / Hybrid / AI Images / Recorded-Audio Timeline Clips
     const clipSpecs: HybridSceneClipSpec[] = [];
+    const hfScenes: HyperFramesMotionSceneInput[] = [];
     let totalImgCostUsd = 0;
     let usedImgModel = '';
     const usedIds = new Set<string>();
@@ -825,7 +876,9 @@ export async function executeQueuedVideoStudioJob(params: {
     // (e.g. Bengali tagline passed in queued payloads or edited by user) so diffusion never collapses to generic portraits.
     const resolveSceneMediaKind = (sc: StudioVideoSceneInput) =>
       sc.mediaKind ||
-      (payload.visualMode === '2d_animation' || payload.visualMode === '3d_presenter'
+      (payload.visualMode === '2d_animation' ||
+      payload.visualMode === '3d_presenter' ||
+      payload.visualMode === 'hyperframes_motion'
         ? '2d'
         : 'ai_image');
 
@@ -867,6 +920,36 @@ export async function executeQueuedVideoStudioJob(params: {
       const dur = Math.max(2, Number(sc.durationSec) || voiceDuration / Math.max(1, payload.scenes.length));
       const kind = resolveSceneMediaKind(sc);
 
+      let presenterImagePath: string | undefined;
+      if (sc.presetCharacterId && sc.presetCharacterId !== 'none') {
+        const safeChar = sc.presetCharacterId.replace(/[^a-zA-Z0-9_-]/g, '');
+        if (safeChar) {
+          const candidateChar = path.resolve(process.cwd(), 'assets', 'characters', `${safeChar}.png`);
+          try {
+            await fs.access(candidateChar);
+            presenterImagePath = candidateChar;
+          } catch {
+            presenterImagePath = undefined;
+          }
+        }
+      }
+
+      const pushHfScene = (extra: { imagePath?: string; clipPath?: string; mediaKind?: '2d' | 'ai_image' | 'custom_image' | 'custom_clip' }) => {
+        hfScenes.push({
+          index: idx,
+          headline: sc.headline || `Point ${idx + 1}`,
+          narration: sc.narration || sc.headline || '',
+          durationSec: dur,
+          mediaKind: extra.mediaKind || kind,
+          imagePath: extra.imagePath,
+          clipPath: extra.clipPath,
+          presenterImagePath,
+          visualMotion: sc.visualMotion,
+          enterDirection: sc.enterDirection,
+          sfxKind: sc.sfxKind,
+        });
+      };
+
       if (kind === 'custom_clip' && (sc.customClipPath || sc.customClipUrl)) {
         const resolved = await resolveLocalFileForHybridAsset({
           filePath: sc.customClipPath,
@@ -880,6 +963,7 @@ export async function executeQueuedVideoStudioJob(params: {
           cleanUpLocalPaths.push(managedClip);
         }
         clipSpecs.push({ kind: 'video', filePath: resolved, durationSec: dur });
+        pushHfScene({ clipPath: resolved, mediaKind: 'custom_clip' });
       } else if (kind === 'custom_image' && (sc.customImagePath || sc.customImageUrl)) {
         const resolved = await resolveLocalFileForHybridAsset({
           filePath: sc.customImagePath,
@@ -893,6 +977,7 @@ export async function executeQueuedVideoStudioJob(params: {
           cleanUpLocalPaths.push(managedImg);
         }
         clipSpecs.push({ kind: 'image', filePath: resolved, durationSec: dur });
+        pushHfScene({ imagePath: resolved, mediaKind: 'custom_image' });
       } else if (kind === '2d') {
         const strictMatched = matchFinanceSceneStrict(
           `${params.job.topic} ${sc.narration || ''} ${sc.visualPrompt || ''}`,
@@ -910,10 +995,18 @@ export async function executeQueuedVideoStudioJob(params: {
             durationSec: dur,
             containCard: payload.visualMode === '3d_presenter',
           });
+          pushHfScene({ imagePath: assetPath, mediaKind: '2d' });
         } else if (payload.visualMode === '3d_presenter') {
           const neutralPath = path.join(tempDir, `studio-3d-bg-${idx}.png`);
           await generateNeutralStudioBackdropPng(neutralPath, idx);
           clipSpecs.push({ kind: 'image', filePath: neutralPath, durationSec: dur });
+          pushHfScene({ imagePath: neutralPath, mediaKind: '2d' });
+        } else if (payload.visualMode === 'hyperframes_motion') {
+          const fallbackGraphic = resolveFinanceSceneAssetPath(`fin-${String((idx % 80) + 1).padStart(2, '0')}`);
+          if (fallbackGraphic) {
+            clipSpecs.push({ kind: 'image', filePath: fallbackGraphic, durationSec: dur, containCard: true });
+          }
+          pushHfScene({ imagePath: fallbackGraphic, mediaKind: '2d' });
         } else {
           const outImg = path.join(tempDir, `fallback-2d-${idx}.png`);
           const gen = await generateImage({
@@ -925,6 +1018,7 @@ export async function executeQueuedVideoStudioJob(params: {
           totalImgCostUsd += gen.costUsd ?? 0;
           usedImgModel = usedImgModel || gen.model || '';
           clipSpecs.push({ kind: 'image', filePath: outImg, durationSec: dur });
+          pushHfScene({ imagePath: outImg, mediaKind: 'ai_image' });
         }
       } else {
         const outImg = path.join(tempDir, `ai-scene-${idx}.png`);
@@ -937,6 +1031,7 @@ export async function executeQueuedVideoStudioJob(params: {
         totalImgCostUsd += gen.costUsd ?? 0;
         usedImgModel = usedImgModel || gen.model || '';
         clipSpecs.push({ kind: 'image', filePath: outImg, durationSec: dur });
+        pushHfScene({ imagePath: outImg, mediaKind: 'ai_image' });
       }
     }
 
@@ -982,17 +1077,43 @@ export async function executeQueuedVideoStudioJob(params: {
         }
       : undefined;
 
-    await renderHybridTimelineVideo({
-      scenes: clipSpecs,
-      aspectRatio,
-      resolution: payload.resolution || '720p',
-      audioPath,
-      outputPath: outPath,
-      tempDir,
-      scriptText: payload.voiceoverScript || '',
-      subtitleStyle: payload.subtitleStyle || 'pill',
-      character3d: character3dSpec,
-    });
+    if (payload.visualMode === 'hyperframes_motion') {
+      let resolvedLogoPath: string | undefined;
+      if (payload.logoPath || payload.logoUrl) {
+        resolvedLogoPath = await resolveLocalFileForHybridAsset({
+          filePath: payload.logoPath,
+          fileUrl: payload.logoUrl,
+          fallbackPath: path.join(tempDir, 'brand-logo.png'),
+        }).catch(() => undefined);
+      }
+
+      await renderHyperFramesMotionVideo({
+        scenes: hfScenes,
+        audioPath,
+        outputPath: outPath,
+        tempDir,
+        aspectRatio,
+        resolution: payload.resolution || '720p',
+        backdropTheme: payload.backdropTheme,
+        subtitleStyle: payload.subtitleStyle || 'pill',
+        subtitlePosition: payload.subtitlePosition || 'bottom',
+        musicPreset: payload.musicPreset ?? 'ambient_warm',
+        topic: params.job.topic,
+        logoPath: resolvedLogoPath,
+      });
+    } else {
+      await renderHybridTimelineVideo({
+        scenes: clipSpecs,
+        aspectRatio,
+        resolution: payload.resolution || '720p',
+        audioPath,
+        outputPath: outPath,
+        tempDir,
+        scriptText: payload.voiceoverScript || '',
+        subtitleStyle: payload.subtitleStyle || 'pill',
+        character3d: character3dSpec,
+      });
+    }
 
     const stored = await uploadMediaToObjectStorage({
       filePath: outPath,
@@ -1004,7 +1125,12 @@ export async function executeQueuedVideoStudioJob(params: {
       cleanUpLocalPaths.push(outPath);
     }
 
-    const ttsCostEst = usedTtsProvider === 'edge-tts' || usedTtsProvider === 'recorded' ? 0 : 0.005;
+    const ttsCostEst =
+      usedTtsProvider === 'edge-tts' ||
+      usedTtsProvider === 'kokoro' ||
+      usedTtsProvider === 'recorded'
+        ? 0
+        : 0.005;
 
     await recordAiCostTelemetry({
       tenantId: params.job.tenantId,
