@@ -32,6 +32,7 @@ import {
 } from '../content/character3d.service.js';
 import {
   cleanRecordedVoiceAudio,
+  concatAudioClips,
   generateNeutralStudioBackdropPng,
   getAudioDurationSec,
   HybridSceneClipSpec,
@@ -44,9 +45,11 @@ import {
   ReelSubtitlePosition,
   ReelVisualMotion,
   renderHybridTimelineVideo,
+  trimSpeechClipAudio,
 } from '../content/ffmpeg.service.js';
 import {
   HyperFramesMotionSceneInput,
+  HyperFramesTemplateId,
   renderHyperFramesMotionVideo,
 } from '../content/hyperframes.service.js';
 import {
@@ -122,6 +125,7 @@ export interface QueuedStudioVideoPayload {
   subtitleStyle?: LongVideoSubtitleStyle;
   subtitlePosition?: ReelSubtitlePosition;
   backdropTheme?: ReelMotionBackdropTheme;
+  templateId?: HyperFramesTemplateId;
   musicPreset?: ReelMusicPreset;
   logoUrl?: string;
   logoPath?: string;
@@ -556,6 +560,7 @@ export async function queueStudioVideoJob(params: {
   subtitleStyle?: LongVideoSubtitleStyle;
   subtitlePosition?: ReelSubtitlePosition;
   backdropTheme?: ReelMotionBackdropTheme;
+  templateId?: HyperFramesTemplateId;
   musicPreset?: ReelMusicPreset;
   logoUrl?: string;
   logoPath?: string;
@@ -694,6 +699,7 @@ export async function queueStudioVideoJob(params: {
     subtitleStyle: params.subtitleStyle,
     subtitlePosition: params.subtitlePosition,
     backdropTheme: params.backdropTheme,
+    templateId: params.templateId,
     musicPreset: params.musicPreset,
     logoPath: safeLogoPath,
     logoUrl: safeLogoUrl,
@@ -796,11 +802,17 @@ export async function executeQueuedVideoStudioJob(params: {
     const postType: PostType = params.job.postType;
     const isLong = postType === 'Long_Video';
     const aspectRatio = isLong ? '16:9' : '9:16';
+    const is2dFastReel =
+      !isLong &&
+      payload.visualMode === '2d_animation' &&
+      payload.voiceSource === 'ai';
 
-    // 1. Resolve voiceover audio
+    // 1. Resolve voiceover audio (per-scene exact-sync TTS for multi-scene AI studio videos)
     let audioPath = '';
     let usedTtsProvider = payload.voiceSource === 'recorded' ? 'recorded' : '';
     let usedTtsVoice = payload.voiceSource === 'recorded' ? 'user-mic' : '';
+    let exactTimings: Array<{ startSec: number; endSec: number }> | undefined;
+    let voiceDuration = 0;
 
     if (payload.voiceSource === 'recorded') {
       audioPath = await resolveLocalFileForHybridAsset({
@@ -814,22 +826,88 @@ export async function executeQueuedVideoStudioJob(params: {
       if (safeManagedAudio) {
         cleanUpLocalPaths.push(safeManagedAudio);
       }
-    } else {
+      voiceDuration = await getAudioDurationSec(audioPath);
+    } else if (is2dFastReel) {
+      // renderMotionGraphicsReelAsset synthesizes & trims audio per scene internally
       const script = payload.voiceoverScript?.trim() || params.job.generatedContent || params.job.topic;
       audioPath = path.join(tempDir, 'tts-voice.mp3');
       const ttsRes = await synthesizeSpeech(script, audioPath, params.voiceOverride);
       usedTtsProvider = ttsRes.provider;
       usedTtsVoice = ttsRes.voice || '';
+      voiceDuration = await getAudioDurationSec(audioPath);
+    } else {
+      const hasPerSceneNarration =
+        Array.isArray(payload.scenes) &&
+        payload.scenes.length > 0 &&
+        payload.scenes.every((sc) => Boolean((sc.narration || sc.headline || '').trim()));
+
+      if (hasPerSceneNarration) {
+        const sceneAudioPaths: string[] = [];
+        const rawClipDurations: number[] = [];
+
+        for (let idx = 0; idx < payload.scenes.length; idx += 1) {
+          const sc = payload.scenes[idx];
+          const sceneText = (sc.narration?.trim() || sc.headline?.trim() || params.job.topic).trim();
+          const rawPath = path.join(tempDir, `tts-scene-${idx}-raw.mp3`);
+          const trimmedPath = path.join(tempDir, `tts-scene-${idx}.mp3`);
+
+          const ttsRes = await synthesizeSpeech(sceneText, rawPath, params.voiceOverride);
+          if (!usedTtsProvider) {
+            usedTtsProvider = ttsRes.provider;
+          }
+          if (!usedTtsVoice && ttsRes.voice) {
+            usedTtsVoice = ttsRes.voice;
+          }
+
+          const finalSceneAudio = await trimSpeechClipAudio({
+            inputPath: rawPath,
+            outputPath: trimmedPath,
+            expectedText: sceneText,
+          }).catch(() => rawPath);
+
+          const clipDur = Math.max(1.2, await getAudioDurationSec(finalSceneAudio));
+          sceneAudioPaths.push(finalSceneAudio);
+          rawClipDurations.push(clipDur);
+        }
+
+        if (sceneAudioPaths.length === 1) {
+          audioPath = sceneAudioPaths[0];
+          voiceDuration = await getAudioDurationSec(audioPath);
+          exactTimings = [{ startSec: 0, endSec: Number(voiceDuration.toFixed(3)) }];
+        } else {
+          audioPath = path.join(tempDir, 'tts-voice.mp3');
+          await concatAudioClips({
+            audioPaths: sceneAudioPaths,
+            outputPath: audioPath,
+          });
+          voiceDuration = await getAudioDurationSec(audioPath);
+          const rawSum = rawClipDurations.reduce((sum, val) => sum + val, 0);
+          const scale = rawSum > 0 && voiceDuration > 0 ? voiceDuration / rawSum : 1;
+          let cursor = 0;
+          exactTimings = rawClipDurations.map((clipDur, idx) => {
+            const startSec = Number(cursor.toFixed(3));
+            cursor =
+              idx === rawClipDurations.length - 1
+                ? voiceDuration
+                : Math.min(voiceDuration, cursor + clipDur * scale);
+            return {
+              startSec,
+              endSec: Number(Math.max(startSec + 0.5, cursor).toFixed(3)),
+            };
+          });
+        }
+      } else {
+        const script = payload.voiceoverScript?.trim() || params.job.generatedContent || params.job.topic;
+        audioPath = path.join(tempDir, 'tts-voice.mp3');
+        const ttsRes = await synthesizeSpeech(script, audioPath, params.voiceOverride);
+        usedTtsProvider = ttsRes.provider;
+        usedTtsVoice = ttsRes.voice || '';
+        voiceDuration = await getAudioDurationSec(audioPath);
+      }
     }
 
-    const voiceDuration = await getAudioDurationSec(audioPath);
-
     // 2. If Reel + pure 2D Animation + AI Voice (default Motion Graphics Reel Studio)
-    if (
-      !isLong &&
-      payload.visualMode === '2d_animation' &&
-      payload.voiceSource === 'ai'
-    ) {
+    if (is2dFastReel) {
       const usedSceneIds = new Set<string>();
       const rendered = await renderMotionGraphicsReelAsset({
         voiceoverScript: payload.voiceoverScript || params.job.topic,
@@ -917,7 +995,13 @@ export async function executeQueuedVideoStudioJob(params: {
 
     for (let idx = 0; idx < payload.scenes.length; idx += 1) {
       const sc = payload.scenes[idx];
-      const dur = Math.max(2, Number(sc.durationSec) || voiceDuration / Math.max(1, payload.scenes.length));
+      const measuredDur = exactTimings?.[idx]
+        ? exactTimings[idx].endSec - exactTimings[idx].startSec
+        : undefined;
+      const dur = Math.max(
+        1.5,
+        measuredDur ?? (Number(sc.durationSec) || voiceDuration / Math.max(1, payload.scenes.length)),
+      );
       const kind = resolveSceneMediaKind(sc);
 
       let presenterImagePath: string | undefined;
@@ -1095,6 +1179,9 @@ export async function executeQueuedVideoStudioJob(params: {
         aspectRatio,
         resolution: payload.resolution || '720p',
         backdropTheme: payload.backdropTheme,
+        templateId: payload.templateId || 'auto',
+        templateSeed: `${params.job._id.toString()}:${params.job.topic}`,
+        exactTimings,
         subtitleStyle: payload.subtitleStyle || 'pill',
         subtitlePosition: payload.subtitlePosition || 'bottom',
         musicPreset: payload.musicPreset ?? 'ambient_warm',

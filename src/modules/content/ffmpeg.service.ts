@@ -644,7 +644,7 @@ export async function alignSegmentsToSpeechAudio(params: {
   return results;
 }
 
-function splitCaptionPhrasesWeighted(rawText: string): Array<{ text: string; weight: number }> {
+export function splitCaptionPhrasesWeighted(rawText: string): Array<{ text: string; weight: number }> {
   const cleaned = stripEmojisAndHashtags(rawText);
   const words = cleaned.split(/\s+/).filter(Boolean);
   if (words.length === 0) return [];

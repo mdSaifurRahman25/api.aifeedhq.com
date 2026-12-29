@@ -1099,7 +1099,7 @@ export async function generateMotionGraphicsScript(params: {
       : '',
     '- VOICEOVER RULES: Write `voiceoverScript` in natural spoken language matching Client Workspace AI Brain (no hashtags, emojis, bullet stars, or markdown).',
     '- CAPTION RULES: Write clean plain-text `caption` with 4-6 hashtags at bottom.',
-    `- MOTION CARD RULES: Split \`voiceoverScript\` into ${count} crisp micro-cards (~8-13 spoken words / ~5s per card). For each card provide:`,
+    `- MOTION CARD RULES: Split \`voiceoverScript\` into ${count} crisp micro-cards (~7-12 spoken words / ~4-6s per card). CRITICAL SYNC RULE: Each card's \`narration\` MUST express ONLY that single card's step/point (NEVER merge Point N and Point N+1 like "তৃতীয়ত... চতুর্থত..." into one card), and joining all cards' \`narration\` in order must read identically to \`voiceoverScript\`. For each card provide:`,
     '  * `badge`: crisp 1-3 word kicker (e.g. "ধাপ ০১", "মূল সূত্র", "সতর্কতা")',
     '  * `metricValue`: optional short eye-catching number/stat/figure (e.g. "50%", "৳৫,০০০", "3x", or "" when not applicable)',
     '  * `headline`: punchy 3-6 word animated card title (same language as voiceover, no hashtags/emojis)',
@@ -1147,10 +1147,16 @@ export async function generateMotionGraphicsScript(params: {
     .replace(/\s+\n/g, '\n')
     .trim();
 
+  const motionScenes = normalizeMotionGraphicScenes(parsed.scenes, params.topic, voiceoverScript);
+  const canonicalVoice =
+    motionScenes.length > 0 && motionScenes.every((s) => Boolean(s.narration?.trim()))
+      ? motionScenes.map((s) => s.narration!.trim()).join(' ')
+      : voiceoverScript;
+
   return {
     caption,
-    voiceoverScript,
-    motionScenes: normalizeMotionGraphicScenes(parsed.scenes, params.topic, voiceoverScript),
+    voiceoverScript: canonicalVoice,
+    motionScenes,
   };
 }
 

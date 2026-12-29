@@ -23,7 +23,9 @@ import {
 } from '../modules/content/ffmpeg.service.js';
 import {
   buildHyperFramesProjectFiles,
+  HYPERFRAMES_TEMPLATES,
   renderHyperFramesMotionVideo,
+  resolveHyperFramesTemplate,
 } from '../modules/content/hyperframes.service.js';
 import { PostLog } from '../modules/posts/posts.model.js';
 import { drainDuePostJobs } from '../modules/posts/posts.service.js';
@@ -561,8 +563,8 @@ test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipe
         {
           index: 0,
           headline: 'Smart Money Rule',
-          narration: 'Save before you spend.',
-          durationSec: 1.2,
+          narration: 'Save before you spend every single month.',
+          durationSec: 0.9,
           mediaKind: 'custom_clip',
           clipPath: clipMp4,
           sfxKind: 'whoosh',
@@ -570,8 +572,8 @@ test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipe
         {
           index: 1,
           headline: 'Compound Growth',
-          narration: 'Watch small habits grow.',
-          durationSec: 1.2,
+          narration: 'Watch small habits grow faster over time.',
+          durationSec: 1.5,
           mediaKind: 'custom_image',
           imagePath: customImg,
           sfxKind: 'cash',
@@ -583,6 +585,11 @@ test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipe
       aspectRatio: '9:16',
       resolution: '720p',
       backdropTheme: 'indigo_aurora',
+      templateId: 'clean_paper_light',
+      exactTimings: [
+        { startSec: 0, endSec: 0.9 },
+        { startSec: 0.9, endSec: 2.4 },
+      ],
       subtitleStyle: 'pill',
       musicPreset: 'ambient_warm',
       topic: 'Smart Money Rule',
@@ -592,9 +599,17 @@ test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipe
   );
 
   const indexHtml = await fs.readFile(built.indexHtmlPath, 'utf8');
+  assert.equal(built.template, 'clean_paper_light');
   assert.match(indexHtml, /data-composition-src="compositions\/scene-1\.html"/);
+  assert.match(indexHtml, /data-start="0\.900" data-duration="1\.500"/);
+  assert.match(indexHtml, /background: #FAF8F4/);
   assert.match(indexHtml, /data-track-kind="captions"/);
   assert.match(indexHtml, /audio id="voiceover"/);
+  assert.equal(HYPERFRAMES_TEMPLATES.length, 8);
+  const autoPicked = new Set(
+    Array.from({ length: 24 }, (_, idx) => resolveHyperFramesTemplate('auto', `seed-${idx}-topic-${idx * 7}`)),
+  );
+  assert.ok(autoPicked.size >= 4, 'Auto template rotation should span diverse templates');
   await fs.access(path.join(projectDir, 'assets', 'vendor', 'gsap.min.js'));
   await fs.access(path.join(projectDir, 'assets', 'audio', 'sfx-whoosh.wav'));
   await fs.access(path.join(projectDir, 'assets', 'audio', 'bgm.wav'));
@@ -605,7 +620,7 @@ test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipe
         index: 0,
         headline: 'Smart Money Rule',
         narration: 'Save before you spend.',
-        durationSec: 1.2,
+        durationSec: 1.0,
         mediaKind: 'custom_clip',
         clipPath: clipMp4,
       },
@@ -613,7 +628,7 @@ test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipe
         index: 1,
         headline: 'Compound Growth',
         narration: 'Watch small habits grow.',
-        durationSec: 1.2,
+        durationSec: 1.4,
         mediaKind: 'custom_image',
         imagePath: customImg,
       },
@@ -623,6 +638,12 @@ test('Phase 3: HyperFrames composition builder & Motion + B-Roll MP4 render pipe
     tempDir,
     aspectRatio: '9:16',
     resolution: '720p',
+    templateId: 'auto',
+    templateSeed: `${runTag}:render-test`,
+    exactTimings: [
+      { startSec: 0, endSec: 1.0 },
+      { startSec: 1.0, endSec: 2.4 },
+    ],
     subtitleStyle: 'pill',
     musicPreset: 'ambient_warm',
     skipLock: true,

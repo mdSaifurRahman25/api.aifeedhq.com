@@ -1018,6 +1018,7 @@ export async function launchIdeaBriefToQueue(params: {
       voiceSource: 'ai',
       voiceoverScript: plan.voiceoverScript,
       visualMode,
+      templateId: 'auto',
       scenes: plan.scenes,
       publishNow: Boolean(params.publishNow),
       scheduledTime,

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -19,6 +19,7 @@ import {
   type ReelSubtitleStyle,
   type ReelVisualMotion,
   renderHybridTimelineVideo,
+  splitCaptionPhrasesWeighted,
 } from './ffmpeg.service.js';
 
 const execFileAsync = promisify(execFile);
@@ -27,6 +28,37 @@ const HYPERFRAMES_LOCK_KEY = 'lock:hyperframes:render';
 const HYPERFRAMES_LOCK_TTL_SEC = 360;
 const HYPERFRAMES_LOCK_MAX_WAIT_MS = 420_000;
 const HYPERFRAMES_RENDER_TIMEOUT_MS = 330_000;
+
+export const HYPERFRAMES_TEMPLATES = [
+  'editorial_bold',
+  'glass_spotlight',
+  'bento_stat_card',
+  'cinematic_fullbleed',
+  'clean_paper_light',
+  'kinetic_big_type',
+  'split_story_vertical',
+  'minimal_rail_badge',
+] as const;
+
+export type HyperFramesTemplateVariant = (typeof HYPERFRAMES_TEMPLATES)[number];
+export type HyperFramesTemplateId = 'auto' | HyperFramesTemplateVariant;
+
+export function resolveHyperFramesTemplate(
+  requested?: HyperFramesTemplateId | string | null,
+  seed?: string,
+): HyperFramesTemplateVariant {
+  if (
+    requested &&
+    requested !== 'auto' &&
+    (HYPERFRAMES_TEMPLATES as readonly string[]).includes(requested)
+  ) {
+    return requested as HyperFramesTemplateVariant;
+  }
+  const digest = createHash('sha256')
+    .update(seed || `${Date.now()}-${randomUUID()}`)
+    .digest();
+  return HYPERFRAMES_TEMPLATES[digest[0] % HYPERFRAMES_TEMPLATES.length];
+}
 
 export interface HyperFramesMotionSceneInput {
   index: number;
@@ -51,6 +83,9 @@ export interface HyperFramesRenderParams {
   aspectRatio: '9:16' | '16:9';
   resolution?: LongVideoResolution;
   fps?: number;
+  templateId?: HyperFramesTemplateId;
+  templateSeed?: string;
+  exactTimings?: Array<{ startSec: number; endSec: number }>;
   backdropTheme?: ReelMotionBackdropTheme;
   colorLook?: ReelColorLook;
   subtitleStyle?: ReelSubtitleStyle | LongVideoSubtitleStyle;
@@ -89,9 +124,9 @@ function buildPcm16MonoWavBuffer(samples: Float32Array, sampleRate = 44100): Buf
   buffer.writeUInt32LE(36 + dataLength, 4);
   buffer.write('WAVE', 8);
   buffer.write('fmt ', 12);
-  buffer.writeUInt32LE(16, 16); // PCM chunk size
-  buffer.writeUInt16LE(1, 20); // PCM format
-  buffer.writeUInt16LE(1, 22); // mono
+  buffer.writeUInt32LE(16, 16);
+  buffer.writeUInt16LE(1, 20);
+  buffer.writeUInt16LE(1, 22);
   buffer.writeUInt32LE(sampleRate, 24);
   buffer.writeUInt32LE(sampleRate * 2, 28);
   buffer.writeUInt16LE(2, 32);
@@ -144,13 +179,11 @@ function generateProceduralSfxWav(kind: 'whoosh' | 'pop' | 'cash' | 'alert'): Bu
     return buildPcm16MonoWavBuffer(out, sr);
   }
 
-  // whoosh
   const len = Math.round(sr * 0.32);
   const out = new Float32Array(len);
   let lp = 0;
   let seed = 1337;
   for (let i = 0; i < len; i += 1) {
-    const t = i / sr;
     const progress = i / len;
     const env = Math.sin(Math.PI * progress);
     seed = (seed * 16807) % 2147483647;
@@ -199,64 +232,185 @@ function generateProceduralBgmWav(durationSec: number, calm = false): Buffer {
 }
 
 interface PaletteConfig {
+  isLight?: boolean;
   bg: string;
+  surface: string;
+  textPrimary: string;
+  textShadow: string;
   glowPrimary: string;
   glowSecondary: string;
   accent: string;
   accentSoft: string;
   badgeBg: string;
   badgeText: string;
+  borderSubtle: string;
   gridColor: string;
 }
 
-function getThemePalette(theme?: ReelMotionBackdropTheme): PaletteConfig {
-  switch (theme) {
-    case 'emerald_grid':
-      return {
-        bg: '#041410',
-        glowPrimary: 'rgba(16, 185, 129, 0.34)',
-        glowSecondary: 'rgba(52, 211, 153, 0.2)',
-        accent: '#10B981',
-        accentSoft: 'rgba(16, 185, 129, 0.16)',
-        badgeBg: 'rgba(16, 185, 129, 0.2)',
-        badgeText: '#6EE7B7',
-        gridColor: 'rgba(16, 185, 129, 0.08)',
-      };
-    case 'midnight_gold':
-      return {
-        bg: '#160D06',
-        glowPrimary: 'rgba(245, 158, 11, 0.34)',
-        glowSecondary: 'rgba(249, 115, 22, 0.22)',
-        accent: '#F59E0B',
-        accentSoft: 'rgba(245, 158, 11, 0.16)',
-        badgeBg: 'rgba(245, 158, 11, 0.2)',
-        badgeText: '#FDE68A',
-        gridColor: 'rgba(245, 158, 11, 0.08)',
-      };
-    case 'crimson_bold':
-      return {
-        bg: '#16070B',
-        glowPrimary: 'rgba(244, 63, 94, 0.34)',
-        glowSecondary: 'rgba(251, 113, 133, 0.2)',
-        accent: '#F43F5E',
-        accentSoft: 'rgba(244, 63, 94, 0.16)',
-        badgeBg: 'rgba(244, 63, 94, 0.2)',
-        badgeText: '#FDA4AF',
-        gridColor: 'rgba(244, 63, 94, 0.08)',
-      };
-    case 'indigo_aurora':
-    default:
-      return {
-        bg: '#070B14',
-        glowPrimary: 'rgba(79, 57, 246, 0.38)',
-        glowSecondary: 'rgba(56, 189, 248, 0.2)',
-        accent: '#6366F1',
-        accentSoft: 'rgba(79, 57, 246, 0.18)',
-        badgeBg: 'rgba(99, 102, 241, 0.22)',
-        badgeText: '#C7D2FE',
-        gridColor: 'rgba(99, 102, 241, 0.08)',
-      };
+function getTemplatePalette(
+  template: HyperFramesTemplateVariant,
+  backdropTheme?: ReelMotionBackdropTheme,
+): PaletteConfig {
+  if (template === 'clean_paper_light') {
+    return {
+      isLight: true,
+      bg: '#FAF8F4',
+      surface: '#FFFFFF',
+      textPrimary: '#0F172A',
+      textShadow: 'none',
+      glowPrimary: 'rgba(79, 57, 246, 0.12)',
+      glowSecondary: 'rgba(14, 165, 233, 0.10)',
+      accent: '#4F39F6',
+      accentSoft: 'rgba(79, 57, 246, 0.10)',
+      badgeBg: '#EEF2FF',
+      badgeText: '#3730A3',
+      borderSubtle: 'rgba(15, 23, 42, 0.12)',
+      gridColor: 'rgba(15, 23, 42, 0.04)',
+    };
   }
+  if (template === 'bento_stat_card' || backdropTheme === 'emerald_grid') {
+    return {
+      bg: '#041410',
+      surface: 'rgba(6, 36, 28, 0.84)',
+      textPrimary: '#FFFFFF',
+      textShadow: '0 6px 24px rgba(0, 0, 0, 0.55)',
+      glowPrimary: 'rgba(16, 185, 129, 0.32)',
+      glowSecondary: 'rgba(52, 211, 153, 0.18)',
+      accent: '#10B981',
+      accentSoft: 'rgba(16, 185, 129, 0.16)',
+      badgeBg: 'rgba(16, 185, 129, 0.2)',
+      badgeText: '#6EE7B7',
+      borderSubtle: 'rgba(167, 243, 208, 0.20)',
+      gridColor: 'rgba(16, 185, 129, 0.07)',
+    };
+  }
+  if (template === 'kinetic_big_type' || backdropTheme === 'crimson_bold') {
+    return {
+      bg: '#16070B',
+      surface: 'rgba(34, 10, 17, 0.82)',
+      textPrimary: '#FFFFFF',
+      textShadow: '0 6px 24px rgba(0, 0, 0, 0.55)',
+      glowPrimary: 'rgba(244, 63, 94, 0.34)',
+      glowSecondary: 'rgba(251, 113, 133, 0.2)',
+      accent: '#F43F5E',
+      accentSoft: 'rgba(244, 63, 94, 0.16)',
+      badgeBg: 'rgba(244, 63, 94, 0.22)',
+      badgeText: '#FDA4AF',
+      borderSubtle: 'rgba(253, 164, 175, 0.22)',
+      gridColor: 'rgba(244, 63, 94, 0.06)',
+    };
+  }
+  if (template === 'editorial_bold' || backdropTheme === 'midnight_gold') {
+    return {
+      bg: '#0C1220',
+      surface: 'rgba(17, 24, 39, 0.86)',
+      textPrimary: '#F8FAFC',
+      textShadow: '0 6px 24px rgba(0, 0, 0, 0.55)',
+      glowPrimary: 'rgba(245, 158, 11, 0.26)',
+      glowSecondary: 'rgba(59, 130, 246, 0.16)',
+      accent: '#F59E0B',
+      accentSoft: 'rgba(245, 158, 11, 0.16)',
+      badgeBg: 'rgba(245, 158, 11, 0.18)',
+      badgeText: '#FDE68A',
+      borderSubtle: 'rgba(255, 255, 255, 0.14)',
+      gridColor: 'rgba(255, 255, 255, 0.04)',
+    };
+  }
+  if (template === 'split_story_vertical') {
+    return {
+      bg: '#08131F',
+      surface: '#0F1E31',
+      textPrimary: '#F8FAFC',
+      textShadow: '0 4px 18px rgba(0, 0, 0, 0.48)',
+      glowPrimary: 'rgba(14, 165, 233, 0.30)',
+      glowSecondary: 'rgba(56, 189, 248, 0.18)',
+      accent: '#38BDF8',
+      accentSoft: 'rgba(56, 189, 248, 0.16)',
+      badgeBg: 'rgba(56, 189, 248, 0.20)',
+      badgeText: '#BAE6FD',
+      borderSubtle: 'rgba(186, 230, 253, 0.20)',
+      gridColor: 'rgba(56, 189, 248, 0.05)',
+    };
+  }
+  if (template === 'minimal_rail_badge') {
+    return {
+      bg: '#0F172A',
+      surface: 'rgba(30, 41, 59, 0.78)',
+      textPrimary: '#F8FAFC',
+      textShadow: '0 4px 16px rgba(0, 0, 0, 0.45)',
+      glowPrimary: 'rgba(129, 140, 248, 0.24)',
+      glowSecondary: 'rgba(16, 185, 129, 0.14)',
+      accent: '#818CF8',
+      accentSoft: 'rgba(129, 140, 248, 0.16)',
+      badgeBg: 'rgba(129, 140, 248, 0.18)',
+      badgeText: '#E0E7FF',
+      borderSubtle: 'rgba(255, 255, 255, 0.14)',
+      gridColor: 'rgba(255, 255, 255, 0.03)',
+    };
+  }
+
+  return {
+    bg: '#070B14',
+    surface: 'rgba(15, 23, 42, 0.76)',
+    textPrimary: '#FFFFFF',
+    textShadow: '0 6px 24px rgba(0, 0, 0, 0.55)',
+    glowPrimary: 'rgba(79, 57, 246, 0.38)',
+    glowSecondary: 'rgba(56, 189, 248, 0.20)',
+    accent: '#6366F1',
+    accentSoft: 'rgba(79, 57, 246, 0.18)',
+    badgeBg: 'rgba(99, 102, 241, 0.22)',
+    badgeText: '#C7D2FE',
+    borderSubtle: 'rgba(255, 255, 255, 0.16)',
+    gridColor: 'rgba(99, 102, 241, 0.07)',
+  };
+}
+
+function buildProgressChrome(params: {
+  template: HyperFramesTemplateVariant;
+  sceneIdx: number;
+  totalScenes: number;
+  palette: PaletteConfig;
+  isPortrait: boolean;
+  hasLogo: boolean;
+}): string {
+  const { template, sceneIdx, totalScenes, palette, isPortrait, hasLogo } = params;
+  const pct = Math.round(((sceneIdx + 1) / Math.max(1, totalScenes)) * 100);
+
+  if (template === 'minimal_rail_badge') {
+    const dots = Array.from({ length: totalScenes })
+      .map((_, i) => {
+        const active = i === sceneIdx;
+        const done = i < sceneIdx;
+        return `<div style="width:${active ? 10 : 6}px;height:${active ? 26 : 6}px;border-radius:99px;background:${active || done ? palette.accent : 'rgba(255,255,255,0.22)'};"></div>`;
+      })
+      .join('');
+    return `<div style="position:absolute;right:20px;top:50%;transform:translateY(-50%);display:flex;flex-direction:column;align-items:center;gap:8px;z-index:22;">${dots}</div>`;
+  }
+
+  if (template === 'editorial_bold' || template === 'cinematic_fullbleed') {
+    return `<div style="position:absolute;left:36px;right:36px;bottom:${isPortrait ? 30 : 18}px;height:4px;border-radius:99px;background:${palette.borderSubtle};z-index:22;overflow:hidden;">
+      <div style="width:${pct}%;height:100%;background:${palette.accent};border-radius:99px;"></div>
+    </div>`;
+  }
+
+  if (template === 'bento_stat_card' || template === 'split_story_vertical') {
+    const numStr = String(sceneIdx + 1).padStart(2, '0');
+    const totStr = String(totalScenes).padStart(2, '0');
+    return `<div style="position:absolute;top:${isPortrait ? 28 : 20}px;left:32px;z-index:22;padding:6px 14px;border-radius:10px;background:${palette.surface};border:1px solid ${palette.borderSubtle};color:${palette.textPrimary};font-size:15px;font-weight:700;letter-spacing:0.06em;">${numStr} / ${totStr}</div>`;
+  }
+
+  if (template === 'kinetic_big_type') {
+    return '';
+  }
+
+  const bars = Array.from({ length: totalScenes })
+    .map((_, idx) => {
+      const done = idx <= sceneIdx;
+      return `<div class="seg" style="background:${done ? palette.accent : palette.isLight ? 'rgba(15,23,42,0.12)' : 'rgba(255,255,255,0.16)'};"></div>`;
+    })
+    .join('');
+
+  return `<div style="position:absolute;top:${isPortrait ? 34 : 24}px;left:36px;right:${hasLogo ? 190 : 36}px;display:flex;gap:8px;z-index:20;">${bars}</div>`;
 }
 
 function buildSceneHtml(params: {
@@ -266,56 +420,111 @@ function buildSceneHtml(params: {
   width: number;
   height: number;
   isPortrait: boolean;
+  template: HyperFramesTemplateVariant;
   palette: PaletteConfig;
   mediaRelSrc: string | null;
   mediaType: 'video' | 'image' | 'graphic' | 'none';
   presenterRelSrc: string | null;
   logoRelSrc: string | null;
 }): string {
-  const { scene, sceneIdx, totalScenes, width, height, isPortrait, palette, mediaRelSrc, mediaType, presenterRelSrc, logoRelSrc } = params;
+  const {
+    scene,
+    sceneIdx,
+    totalScenes,
+    width,
+    height,
+    isPortrait,
+    template,
+    palette,
+    mediaRelSrc,
+    mediaType,
+    presenterRelSrc,
+    logoRelSrc,
+  } = params;
   const clipId = `scene-${sceneIdx + 1}`;
   const dur = Math.max(0.8, scene.durationSec);
-  const badge = escapeHtml(scene.badgeText || `PART ${sceneIdx + 1} / ${totalScenes}`);
+  const stepNum = String(sceneIdx + 1).padStart(2, '0');
+  const badge = escapeHtml(scene.badgeText || `POINT ${stepNum}`);
   const headline = escapeHtml(scene.headline || scene.narration.slice(0, 68));
-  const enterDir = scene.enterDirection || (sceneIdx % 2 === 0 ? 'bottom' : 'right');
-  const enterX = enterDir === 'left' ? -48 : enterDir === 'right' ? 48 : 0;
-  const enterY = enterDir === 'top' ? -42 : enterDir === 'bottom' ? 42 : 18;
+  const enterDir =
+    scene.enterDirection ||
+    (template === 'editorial_bold'
+      ? 'left'
+      : template === 'kinetic_big_type'
+        ? 'top'
+        : sceneIdx % 2 === 0
+          ? 'bottom'
+          : 'right');
+  const enterX = enterDir === 'left' ? -52 : enterDir === 'right' ? 52 : 0;
+  const enterY = enterDir === 'top' ? -46 : enterDir === 'bottom' ? 46 : 16;
   const zoomStart = scene.visualMotion === 'zoom_out' ? 1.1 : 1.0;
-  const zoomEnd = scene.visualMotion === 'zoom_out' ? 1.0 : scene.visualMotion === 'none' ? 1.02 : 1.09;
+  const zoomEnd =
+    scene.visualMotion === 'zoom_out' ? 1.0 : scene.visualMotion === 'none' ? 1.02 : 1.09;
 
-  const progressBars = Array.from({ length: totalScenes })
-    .map((_, idx) => {
-      const done = idx <= sceneIdx;
-      return `<div class="seg" style="background:${done ? palette.accent : 'rgba(255,255,255,0.16)'};"></div>`;
-    })
-    .join('');
+  const progressChrome = buildProgressChrome({
+    template,
+    sceneIdx,
+    totalScenes,
+    palette,
+    isPortrait,
+    hasLogo: Boolean(logoRelSrc),
+  });
 
-  const cardWidth = isPortrait ? Math.round(width * 0.86) : Math.round(width * 0.56);
-  const cardHeight = isPortrait ? Math.round(height * 0.44) : Math.round(height * 0.62);
-  const headFontPx = isPortrait ? 38 : 34;
-  const badgeFontPx = isPortrait ? 20 : 18;
+  const isSplit = template === 'split_story_vertical';
+  const isFullbleed = template === 'cinematic_fullbleed';
+  const isKinetic = template === 'kinetic_big_type';
+  const isEditorial = template === 'editorial_bold';
+  const isMinimalRail = template === 'minimal_rail_badge';
+  const isBento = template === 'bento_stat_card';
+
+  const cardWidth = isKinetic
+    ? isPortrait
+      ? 230
+      : 210
+    : isPortrait
+      ? Math.round(width * (isEditorial || isBento ? 0.88 : 0.84))
+      : Math.round(width * 0.54);
+  const cardHeight = isKinetic
+    ? isPortrait
+      ? 230
+      : 210
+    : isPortrait
+      ? Math.round(height * (isEditorial ? 0.42 : 0.43))
+      : Math.round(height * 0.62);
+
+  const headFontPx = isKinetic
+    ? isPortrait
+      ? 46
+      : 40
+    : isEditorial
+      ? isPortrait
+        ? 42
+        : 36
+      : isPortrait
+        ? 36
+        : 32;
+  const badgeFontPx = isPortrait ? 18 : 16;
 
   let mediaMarkup = '';
   if (mediaType === 'video' && mediaRelSrc) {
-    mediaMarkup = `<div class="broll-frame">
+    mediaMarkup = `<div class="media-box">
       <video id="media-${clipId}" src="../${mediaRelSrc}" muted playsinline preload="auto" data-start="0" data-duration="${dur.toFixed(3)}" style="width:100%;height:100%;object-fit:cover;display:block;"></video>
-      <div class="broll-vignette"></div>
+      <div class="media-vignette"></div>
     </div>`;
   } else if (mediaType === 'image' && mediaRelSrc) {
-    mediaMarkup = `<div class="visual-card">
+    mediaMarkup = `<div class="media-box">
       <img id="media-${clipId}" src="../${mediaRelSrc}" alt="" style="width:100%;height:100%;object-fit:cover;display:block;" />
-      <div class="card-shine"></div>
+      <div class="media-shine"></div>
     </div>`;
   } else if (mediaType === 'graphic' && mediaRelSrc) {
-    mediaMarkup = `<div class="graphic-stage">
+    mediaMarkup = `<div class="media-box graphic-bg">
       <div class="graphic-orb"></div>
-      <img id="media-${clipId}" src="../${mediaRelSrc}" alt="" style="max-width:78%;max-height:78%;object-fit:contain;filter:drop-shadow(0 20px 38px rgba(0,0,0,0.5));" />
+      <img id="media-${clipId}" src="../${mediaRelSrc}" alt="" style="max-width:78%;max-height:78%;object-fit:contain;filter:drop-shadow(0 18px 34px rgba(0,0,0,0.42));" />
     </div>`;
   } else {
-    mediaMarkup = `<div class="graphic-stage">
+    mediaMarkup = `<div class="media-box graphic-bg">
       <div class="graphic-orb"></div>
-      <div class="abstract-ring"></div>
-      <div class="abstract-core">${sceneIdx + 1}</div>
+      <div class="abstract-core">${stepNum}</div>
     </div>`;
   }
 
@@ -324,8 +533,53 @@ function buildSceneHtml(params: {
     : '';
 
   const logoMarkup = logoRelSrc
-    ? `<div class="brand-logo"><img src="../${logoRelSrc}" alt="" style="max-height:36px;max-width:130px;object-fit:contain;display:block;" /></div>`
+    ? `<div class="brand-logo"><img src="../${logoRelSrc}" alt="" style="max-height:34px;max-width:124px;object-fit:contain;display:block;" /></div>`
     : '';
+
+  // Template-specific stage HTML structure
+  let stageInner = '';
+  if (isFullbleed) {
+    const bgMedia =
+      mediaType === 'video' && mediaRelSrc
+        ? `<video id="media-${clipId}" src="../${mediaRelSrc}" muted playsinline preload="auto" data-start="0" data-duration="${dur.toFixed(3)}" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.56;"></video>`
+        : mediaRelSrc
+          ? `<img id="media-${clipId}" src="../${mediaRelSrc}" alt="" style="position:absolute;inset:0;width:100%;height:100%;object-fit:${mediaType === 'graphic' ? 'contain' : 'cover'};opacity:${mediaType === 'graphic' ? 0.34 : 0.56};" />`
+          : '';
+    stageInner = `
+      ${bgMedia}
+      <div style="position:absolute;inset:0;background:linear-gradient(180deg, rgba(2,6,23,0.28) 0%, rgba(2,6,23,0.68) 55%, rgba(2,6,23,0.92) 100%);"></div>
+      <div style="position:relative;z-index:10;height:100%;display:flex;flex-direction:column;justify-content:center;align-items:flex-start;padding:${isPortrait ? '90px 44px 230px 44px' : '64px 72px 150px 72px'};gap:16px;">
+        <div class="pill" id="pill-${clipId}">${badge}</div>
+        <h1 class="headline" id="head-${clipId}" style="text-align:left;max-width:${isPortrait ? '96%' : '76%'};">${headline}</h1>
+        <div style="width:72px;height:5px;border-radius:99px;background:${palette.accent};"></div>
+      </div>`;
+  } else if (isSplit) {
+    const topH = isPortrait ? Math.round(height * 0.5) : Math.round(height * 0.54);
+    stageInner = `
+      <div style="position:relative;z-index:10;height:100%;display:flex;flex-direction:column;">
+        <div id="visual-${clipId}" style="width:100%;height:${topH}px;overflow:hidden;border-bottom:3px solid ${palette.accent};background:${palette.surface};display:flex;align-items:center;justify-content:center;">
+          ${mediaMarkup.replace(/class="media-box[^"]*"/, 'style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;position:relative;"')}
+        </div>
+        <div style="flex:1;padding:${isPortrait ? '36px 40px 210px 40px' : '28px 56px 130px 56px'};display:flex;flex-direction:column;justify-content:flex-start;align-items:flex-start;gap:12px;">
+          <div class="pill" id="pill-${clipId}">${badge}</div>
+          <h1 class="headline" id="head-${clipId}" style="text-align:left;">${headline}</h1>
+        </div>
+      </div>`;
+  } else {
+    const alignLeft = isEditorial || isMinimalRail;
+    stageInner = `
+      <div class="stage-wrap" style="${alignLeft ? 'align-items:flex-start;' : ''}">
+        <div class="copy-col" style="${alignLeft ? `align-items:flex-start;text-align:left;max-width:${isPortrait ? '94%' : '42%'};` : ''}">
+          ${isMinimalRail ? `<div style="position:absolute;top:-24px;left:-4px;font-size:108px;font-weight:700;color:${palette.accentSoft};line-height:1;pointer-events:none;">${stepNum}</div>` : ''}
+          <div class="pill" id="pill-${clipId}">${badge}</div>
+          <h1 class="headline" id="head-${clipId}">${headline}</h1>
+          ${isEditorial ? `<div style="width:64px;height:4px;border-radius:99px;background:${palette.accent};"></div>` : ''}
+        </div>
+        <div id="visual-${clipId}" style="${alignLeft && isPortrait ? 'align-self:center;' : ''}">
+          ${mediaMarkup}
+        </div>
+      </div>`;
+  }
 
   return `<!DOCTYPE html>
 <html lang="en">
@@ -349,7 +603,7 @@ function buildSceneHtml(params: {
     overflow: hidden;
     background: ${palette.bg};
     font-family: 'AIFeedSans', 'Hind Siliguri', 'Noto Sans Bengali', system-ui, sans-serif;
-    color: #F8FAFC;
+    color: ${palette.textPrimary};
   }
   .scene-root {
     position: relative;
@@ -357,8 +611,8 @@ function buildSceneHtml(params: {
     height: ${height}px;
     overflow: hidden;
     background:
-      radial-gradient(circle at 24% 22%, ${palette.glowPrimary}, transparent 54%),
-      radial-gradient(circle at 80% 78%, ${palette.glowSecondary}, transparent 52%),
+      radial-gradient(circle at ${isEditorial ? '82% 18%' : '24% 22%'}, ${palette.glowPrimary}, transparent 54%),
+      radial-gradient(circle at ${isEditorial ? '18% 82%' : '80% 78%'}, ${palette.glowSecondary}, transparent 52%),
       ${palette.bg};
   }
   .grid-bg {
@@ -368,16 +622,7 @@ function buildSceneHtml(params: {
       linear-gradient(to right, ${palette.gridColor} 1px, transparent 1px),
       linear-gradient(to bottom, ${palette.gridColor} 1px, transparent 1px);
     background-size: 40px 40px;
-    opacity: 0.7;
-  }
-  .progress-row {
-    position: absolute;
-    top: ${isPortrait ? 34 : 24}px;
-    left: 36px;
-    right: ${logoRelSrc ? 190 : 36}px;
-    display: flex;
-    gap: 8px;
-    z-index: 20;
+    opacity: ${palette.isLight ? 0.85 : 0.7};
   }
   .seg {
     flex: 1;
@@ -391,34 +636,36 @@ function buildSceneHtml(params: {
     z-index: 25;
     padding: 6px 12px;
     border-radius: 12px;
-    background: rgba(15, 23, 42, 0.72);
-    border: 1px solid rgba(255,255,255,0.14);
+    background: ${palette.surface};
+    border: 1px solid ${palette.borderSubtle};
   }
   .stage-wrap {
-    position: absolute;
-    inset: 0;
+    position: relative;
+    width: 100%;
+    height: 100%;
     display: flex;
-    flex-direction: ${isPortrait ? 'column' : 'row'};
+    flex-direction: ${isPortrait ? (isKinetic ? 'column-reverse' : 'column') : 'row'};
     align-items: center;
     justify-content: center;
-    gap: ${isPortrait ? 28 : 44}px;
-    padding: ${isPortrait ? '88px 42px 210px 42px' : '64px 56px 120px 56px'};
+    gap: ${isPortrait ? 26 : 44}px;
+    padding: ${isPortrait ? '88px 42px 215px 42px' : '64px 56px 125px 56px'};
     z-index: 10;
   }
   .copy-col {
+    position: relative;
     display: flex;
     flex-direction: column;
     align-items: ${isPortrait ? 'center' : 'flex-start'};
     text-align: ${isPortrait ? 'center' : 'left'};
-    max-width: ${isPortrait ? Math.round(width * 0.88) : Math.round(width * 0.36)}px;
+    max-width: ${isPortrait ? Math.round(width * 0.88) : Math.round(width * 0.38)}px;
     gap: 14px;
   }
   .pill {
     display: inline-flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 18px;
-    border-radius: 999px;
+    padding: 7px 16px;
+    border-radius: ${isBento ? '10px' : '999px'};
     background: ${palette.badgeBg};
     border: 1px solid ${palette.accent};
     color: ${palette.badgeText};
@@ -430,29 +677,29 @@ function buildSceneHtml(params: {
     font-size: ${headFontPx}px;
     line-height: 1.24;
     font-weight: 700;
-    color: #FFFFFF;
-    text-shadow: 0 6px 24px rgba(0, 0, 0, 0.55);
+    color: ${palette.textPrimary};
+    text-shadow: ${palette.textShadow};
   }
-  .broll-frame, .visual-card, .graphic-stage {
+  .media-box {
     position: relative;
     width: ${cardWidth}px;
     height: ${cardHeight}px;
-    border-radius: 24px;
+    border-radius: ${isKinetic ? '999px' : isBento ? '18px' : '24px'};
     overflow: hidden;
-    border: 1.5px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 28px 65px rgba(0, 0, 0, 0.58), 0 0 0 1px ${palette.accentSoft};
-    background: rgba(15, 23, 42, 0.72);
+    border: 1.5px solid ${palette.borderSubtle};
+    box-shadow: ${palette.isLight ? '0 22px 48px rgba(15, 23, 42, 0.12)' : `0 28px 65px rgba(0, 0, 0, 0.56), 0 0 0 1px ${palette.accentSoft}`};
+    background: ${palette.surface};
     display: flex;
     align-items: center;
     justify-content: center;
   }
-  .broll-vignette {
+  .media-vignette {
     position: absolute;
     inset: 0;
-    background: linear-gradient(180deg, rgba(7,11,20,0.08) 0%, rgba(7,11,20,0.45) 100%);
+    background: linear-gradient(180deg, rgba(7,11,20,0.06) 0%, rgba(7,11,20,0.42) 100%);
     pointer-events: none;
   }
-  .card-shine {
+  .media-shine {
     position: absolute;
     inset: 0;
     background: linear-gradient(135deg, rgba(255,255,255,0.12) 0%, transparent 45%);
@@ -465,29 +712,22 @@ function buildSceneHtml(params: {
     border-radius: 999px;
     background: radial-gradient(circle, ${palette.glowPrimary}, transparent 70%);
   }
-  .abstract-ring {
-    width: 180px;
-    height: 180px;
-    border-radius: 999px;
-    border: 4px solid ${palette.accent};
-    box-shadow: 0 0 42px ${palette.glowPrimary};
-  }
   .abstract-core {
-    position: absolute;
+    position: relative;
     font-size: 64px;
     font-weight: 700;
-    color: #FFFFFF;
+    color: ${palette.accent};
   }
   .presenter-pip {
     position: absolute;
     right: 34px;
-    bottom: ${isPortrait ? 200 : 124}px;
-    width: ${isPortrait ? 132 : 124}px;
-    height: ${isPortrait ? 132 : 124}px;
+    bottom: ${isPortrait ? 205 : 124}px;
+    width: ${isPortrait ? 128 : 120}px;
+    height: ${isPortrait ? 128 : 120}px;
     border-radius: 22px;
     overflow: hidden;
     border: 2.5px solid ${palette.accent};
-    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 16px 36px rgba(0, 0, 0, 0.48);
     z-index: 22;
   }
 </style>
@@ -495,32 +735,27 @@ function buildSceneHtml(params: {
 </head>
 <body>
   <div id="${clipId}" class="scene-root" data-composition-id="${clipId}" data-start="0" data-duration="${dur.toFixed(3)}">
-    <div class="grid-bg"></div>
-    <div class="progress-row">${progressBars}</div>
+    ${isFullbleed || isSplit ? '' : '<div class="grid-bg"></div>'}
+    ${progressChrome}
     ${logoMarkup}
-    <div class="stage-wrap">
-      <div class="copy-col">
-        <div class="pill" id="pill-${clipId}">${badge}</div>
-        <h1 class="headline" id="head-${clipId}">${headline}</h1>
-      </div>
-      <div id="visual-${clipId}">
-        ${mediaMarkup}
-      </div>
-    </div>
+    ${stageInner}
     ${presenterMarkup}
   </div>
   <script>
     window.__timelines = window.__timelines || {};
     (function () {
       const tl = gsap.timeline({ paused: true });
-      tl.fromTo('#pill-${clipId}', { opacity: 0, y: -16 }, { opacity: 1, y: 0, duration: 0.34, ease: 'power2.out' }, 0);
-      tl.fromTo('#head-${clipId}', { opacity: 0, x: ${enterX}, y: ${enterY} }, { opacity: 1, x: 0, y: 0, duration: 0.48, ease: 'power3.out' }, 0.08);
-      tl.fromTo('#visual-${clipId}', { opacity: 0, scale: 0.94, y: 24 }, { opacity: 1, scale: 1, y: 0, duration: 0.52, ease: 'power3.out' }, 0.12);
+      const pill = document.getElementById('pill-${clipId}');
+      if (pill) tl.fromTo(pill, { opacity: 0, y: -14 }, { opacity: 1, y: 0, duration: 0.30, ease: 'power2.out' }, 0);
+      const head = document.getElementById('head-${clipId}');
+      if (head) tl.fromTo(head, { opacity: 0, x: ${enterX}, y: ${enterY} }, { opacity: 1, x: 0, y: 0, duration: 0.44, ease: 'power3.out' }, 0.06);
+      const vis = document.getElementById('visual-${clipId}');
+      if (vis) tl.fromTo(vis, { opacity: 0, scale: 0.93, y: 20 }, { opacity: 1, scale: 1, y: 0, duration: 0.48, ease: 'power3.out' }, 0.10);
       const mediaEl = document.getElementById('media-${clipId}');
       if (mediaEl && mediaEl.tagName === 'IMG') {
-        tl.fromTo(mediaEl, { scale: ${zoomStart} }, { scale: ${zoomEnd}, duration: ${Math.max(0.5, dur - 0.15).toFixed(3)}, ease: 'none' }, 0.12);
+        tl.fromTo(mediaEl, { scale: ${zoomStart} }, { scale: ${zoomEnd}, duration: ${Math.max(0.5, dur - 0.15).toFixed(3)}, ease: 'none' }, 0.10);
       }
-      tl.to('#pill-${clipId}', { opacity: 0.95, duration: ${dur.toFixed(3)} }, 0);
+      tl.set({}, {}, ${dur.toFixed(3)});
       window.__timelines['${clipId}'] = tl;
     })();
   </script>
@@ -537,28 +772,41 @@ function buildCaptionsHtml(params: {
   subtitleStyle?: ReelSubtitleStyle | LongVideoSubtitleStyle;
   subtitlePosition?: ReelSubtitlePosition;
   accentColor: string;
+  isLightPalette?: boolean;
 }): string {
-  const { segments, width, height, isPortrait, totalDurationSec, subtitleStyle, subtitlePosition, accentColor } = params;
+  const {
+    segments,
+    width,
+    height,
+    isPortrait,
+    totalDurationSec,
+    subtitleStyle,
+    subtitlePosition,
+    accentColor,
+    isLightPalette,
+  } = params;
   const posCss =
     subtitlePosition === 'top'
       ? `top: ${isPortrait ? 86 : 44}px;`
       : subtitlePosition === 'center'
         ? `top: 50%; transform: translateY(-50%);`
-        : `bottom: ${isPortrait ? 92 : 42}px;`;
+        : `bottom: ${isPortrait ? 86 : 40}px;`;
 
-  let boxCss =
-    'background: rgba(15, 23, 42, 0.86); border: 1.5px solid rgba(255,255,255,0.18); color: #FFFFFF; box-shadow: 0 12px 30px rgba(0,0,0,0.45);';
+  let boxCss = isLightPalette
+    ? 'background: rgba(15, 23, 42, 0.92); border: 1.5px solid rgba(15, 23, 42, 0.25); color: #FFFFFF; box-shadow: 0 12px 26px rgba(15, 23, 42, 0.22);'
+    : 'background: rgba(15, 23, 42, 0.88); border: 1.5px solid rgba(255,255,255,0.18); color: #FFFFFF; box-shadow: 0 12px 30px rgba(0,0,0,0.45);';
+
   if (subtitleStyle === 'yellow' || subtitleStyle === 'gold') {
     boxCss =
-      'background: rgba(234, 179, 8, 0.94); border: 2px solid #FEF08A; color: #0F172A; box-shadow: 0 12px 28px rgba(0,0,0,0.42);';
+      'background: rgba(234, 179, 8, 0.96); border: 2px solid #FEF08A; color: #0F172A; box-shadow: 0 12px 28px rgba(0,0,0,0.38);';
   } else if (subtitleStyle === 'outline') {
     boxCss =
       'background: transparent; border: none; color: #FFFFFF; -webkit-text-stroke: 1.5px #020617; text-shadow: 0 4px 16px rgba(0,0,0,0.92);';
   } else if (subtitleStyle === 'ocean') {
-    boxCss = `background: rgba(14, 116, 144, 0.9); border: 1.5px solid ${accentColor}; color: #F0F9FF; box-shadow: 0 12px 28px rgba(0,0,0,0.45);`;
+    boxCss = `background: rgba(14, 116, 144, 0.92); border: 1.5px solid ${accentColor}; color: #F0F9FF; box-shadow: 0 12px 28px rgba(0,0,0,0.42);`;
   }
 
-  const fontSizePx = isPortrait ? 34 : 30;
+  const fontSizePx = isPortrait ? 33 : 29;
   const itemsMarkup = segments
     .map(
       (seg, idx) =>
@@ -569,11 +817,11 @@ function buildCaptionsHtml(params: {
   const animLines = segments
     .map((seg, idx) => {
       const start = Math.max(0, seg.startSec);
-      const dur = Math.max(0.25, seg.endSec - seg.startSec);
-      const fadeOutStart = Math.max(start + 0.1, start + dur - 0.12);
+      const dur = Math.max(0.22, seg.endSec - seg.startSec);
+      const fadeOutStart = Math.max(start + 0.08, start + dur - 0.08);
       return `
-      tl.fromTo('#cap-${idx}', { opacity: 0, y: 12 }, { opacity: 1, y: 0, duration: 0.14, ease: 'power2.out' }, ${start.toFixed(3)});
-      tl.to('#cap-${idx}', { opacity: 0, duration: 0.12, ease: 'power1.in' }, ${fadeOutStart.toFixed(3)});`;
+      tl.fromTo('#cap-${idx}', { opacity: 0, y: 10 }, { opacity: 1, y: 0, duration: 0.10, ease: 'power2.out' }, ${start.toFixed(3)});
+      tl.to('#cap-${idx}', { opacity: 0, duration: 0.08, ease: 'power1.in' }, ${fadeOutStart.toFixed(3)});`;
     })
     .join('');
 
@@ -602,8 +850,8 @@ function buildCaptionsHtml(params: {
   }
   .cap-item {
     position: absolute;
-    left: 42px;
-    right: 42px;
+    left: 38px;
+    right: 38px;
     ${posCss}
     display: flex;
     justify-content: center;
@@ -613,10 +861,10 @@ function buildCaptionsHtml(params: {
   .cap-pill {
     display: inline-block;
     max-width: ${Math.round(width * 0.88)}px;
-    padding: 12px 24px;
-    border-radius: 16px;
+    padding: 10px 22px;
+    border-radius: 14px;
     font-size: ${fontSizePx}px;
-    line-height: 1.32;
+    line-height: 1.3;
     font-weight: 700;
     ${boxCss}
   }
@@ -639,9 +887,50 @@ function buildCaptionsHtml(params: {
 </html>`;
 }
 
+/**
+ * Splits each scene's narration into crisp 3-5 word phrase chunks strictly bounded
+ * inside that scene's exact [startSec, endSec] speech window so captions never spill across scenes.
+ */
+function buildSceneLockedSubtitleSegments(
+  alignedScenes: AlignedSceneTiming[],
+): ReelSubtitleSegment[] {
+  const segments: ReelSubtitleSegment[] = [];
+  for (const sc of alignedScenes) {
+    const raw = String(sc.narration || '').trim();
+    if (!raw) continue;
+    const phrases = splitCaptionPhrasesWeighted(raw);
+    if (phrases.length <= 1) {
+      segments.push({
+        text: raw,
+        startSec: sc.startSec,
+        endSec: sc.endSec,
+      });
+      continue;
+    }
+    const totalWeight = phrases.reduce((s, p) => s + p.weight, 0) || 1;
+    const sceneDur = Math.max(0.4, sc.endSec - sc.startSec);
+    let cursor = sc.startSec;
+    for (let i = 0; i < phrases.length; i += 1) {
+      const isLast = i === phrases.length - 1;
+      const chunkDur = isLast
+        ? Math.max(0.25, sc.endSec - cursor)
+        : Math.max(0.35, (sceneDur * phrases[i].weight) / totalWeight);
+      const endSec = isLast ? sc.endSec : Math.min(sc.endSec, cursor + chunkDur);
+      segments.push({
+        text: phrases[i].text,
+        startSec: cursor,
+        endSec,
+      });
+      cursor = endSec;
+    }
+  }
+  return segments;
+}
+
 export interface BuiltHyperFramesProject {
   projectDir: string;
   indexHtmlPath: string;
+  template: HyperFramesTemplateVariant;
   alignedScenes: AlignedSceneTiming[];
   totalDurationSec: number;
   width: number;
@@ -650,7 +939,7 @@ export interface BuiltHyperFramesProject {
 
 /**
  * Generates an offline, self-contained HyperFrames HTML5/GSAP project directory
- * with bundled fonts, procedural SFX/BGM WAV assets, B-roll clips, and caption tracks.
+ * with 8 distinct visual layout templates, phrase-locked captions, procedural SFX/BGM, and bundled fonts.
  */
 export async function buildHyperFramesProjectFiles(
   params: HyperFramesRenderParams,
@@ -666,6 +955,11 @@ export async function buildHyperFramesProjectFiles(
   const height = isPortrait ? (resolution === '1080p' ? 1920 : 1280) : resolution === '1080p' ? 1080 : 720;
   const fps = Math.max(15, Math.min(30, Number(params.fps || 24)));
 
+  const resolvedTemplate = resolveHyperFramesTemplate(
+    params.templateId,
+    params.templateSeed || `${params.topic || ''}:${Date.now()}`,
+  );
+
   const compositionsDir = path.join(projectDir, 'compositions');
   const vendorDir = path.join(projectDir, 'assets', 'vendor');
   const fontsDir = path.join(projectDir, 'assets', 'fonts');
@@ -680,7 +974,6 @@ export async function buildHyperFramesProjectFiles(
     fs.mkdir(audioDir, { recursive: true }),
   ]);
 
-  // Copy bundled local GSAP runtime + fonts (zero network fetches inside headless Chrome)
   const gsapSrc = path.resolve(
     process.cwd(),
     'node_modules',
@@ -700,32 +993,47 @@ export async function buildHyperFramesProjectFiles(
     await fs.copyFile(srcFont, path.join(fontsDir, fontName)).catch(() => undefined);
   }
 
-  // Align scenes tightly to spoken audio duration so footage never outlasts speech
   const totalDurationSec = Math.max(1.5, await getAudioDurationSec(params.audioPath));
-  const aligned = await alignSegmentsToSpeechAudio({
-    audioPath: params.audioPath,
-    items: params.scenes.map((sc) => ({
-      text: sc.narration || sc.headline || 'Scene',
-      weightHintSec: sc.durationSec,
-    })),
-  });
+  const hasExactTimings =
+    Array.isArray(params.exactTimings) && params.exactTimings.length === params.scenes.length;
 
-  const alignedScenes: AlignedSceneTiming[] = params.scenes.map((sc, idx) => {
-    const slot = aligned[idx];
-    return {
-      ...sc,
-      startSec: slot ? slot.startSec : 0,
-      endSec: slot ? slot.endSec : totalDurationSec,
-      durationSec: slot ? Math.max(0.8, slot.durationSec) : Math.max(0.8, sc.durationSec),
-    };
-  });
+  let alignedScenes: AlignedSceneTiming[];
+  if (hasExactTimings) {
+    alignedScenes = params.scenes.map((sc, idx) => {
+      const slot = params.exactTimings![idx];
+      const isLast = idx === params.scenes.length - 1;
+      const startSec = Math.max(0, slot.startSec);
+      const endSec = isLast ? totalDurationSec : Math.min(totalDurationSec, slot.endSec);
+      return {
+        ...sc,
+        startSec,
+        endSec,
+        durationSec: Math.max(0.4, endSec - startSec),
+      };
+    });
+  } else {
+    const aligned = await alignSegmentsToSpeechAudio({
+      audioPath: params.audioPath,
+      items: params.scenes.map((sc) => ({
+        text: sc.narration || sc.headline || 'Scene',
+        weightHintSec: sc.durationSec,
+      })),
+    });
+    alignedScenes = params.scenes.map((sc, idx) => {
+      const slot = aligned[idx];
+      return {
+        ...sc,
+        startSec: slot ? slot.startSec : 0,
+        endSec: slot ? slot.endSec : totalDurationSec,
+        durationSec: slot ? Math.max(0.6, slot.durationSec) : Math.max(0.6, sc.durationSec),
+      };
+    });
+  }
 
-  // Copy voiceover audio
   const voiceExt = path.extname(params.audioPath) || '.mp3';
   const voiceRel = `assets/audio/voiceover${voiceExt}`;
   await fs.copyFile(params.audioPath, path.join(projectDir, voiceRel));
 
-  // Generate procedural WAV SFX + optional ambient BGM
   const sfxKinds: Array<'whoosh' | 'pop' | 'cash' | 'alert'> = ['whoosh', 'pop', 'cash', 'alert'];
   await Promise.all(
     sfxKinds.map((kind) =>
@@ -760,9 +1068,8 @@ export async function buildHyperFramesProjectFiles(
     });
   }
 
-  const palette = getThemePalette(params.backdropTheme);
+  const palette = getTemplatePalette(resolvedTemplate, params.backdropTheme);
 
-  // Copy per-scene media assets and render scene HTML files
   const sceneClipTags: string[] = [];
   const sfxAudioTags: string[] = [];
 
@@ -800,6 +1107,7 @@ export async function buildHyperFramesProjectFiles(
       width,
       height,
       isPortrait,
+      template: resolvedTemplate,
       palette,
       mediaRelSrc,
       mediaType,
@@ -821,16 +1129,9 @@ export async function buildHyperFramesProjectFiles(
     }
   }
 
-  // Captions track synced to speech segments
   let captionsTrackTag = '';
   if (params.subtitleStyle !== 'none') {
-    const subtitleSegments: ReelSubtitleSegment[] = alignedScenes
-      .filter((s) => String(s.narration || '').trim().length > 0)
-      .map((s) => ({
-        text: s.narration.trim(),
-        startSec: s.startSec,
-        endSec: s.endSec,
-      }));
+    const subtitleSegments = buildSceneLockedSubtitleSegments(alignedScenes);
     if (subtitleSegments.length > 0) {
       const captionsHtml = buildCaptionsHtml({
         segments: subtitleSegments,
@@ -841,6 +1142,7 @@ export async function buildHyperFramesProjectFiles(
         subtitleStyle: params.subtitleStyle,
         subtitlePosition: params.subtitlePosition,
         accentColor: palette.accent,
+        isLightPalette: palette.isLight,
       });
       await fs.writeFile(path.join(compositionsDir, 'captions.html'), captionsHtml, 'utf8');
       captionsTrackTag = `    <div class="clip" data-track-kind="captions" data-start="0" data-duration="${totalDurationSec.toFixed(3)}" data-composition-src="compositions/captions.html"></div>`;
@@ -851,7 +1153,7 @@ export async function buildHyperFramesProjectFiles(
 <html lang="en">
 <head>
 <meta charset="UTF-8" />
-<title>${escapeHtml(params.topic || 'AIFeedHQ HyperFrames Video')}</title>
+<title>${escapeHtml(params.topic || 'AIFeedHQ Motion Video')}</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body { width: ${width}px; height: ${height}px; overflow: hidden; background: ${palette.bg}; }
@@ -880,6 +1182,7 @@ ${bgmRel ? `    <audio id="bgm" src="${bgmRel}" data-start="0" data-duration="${
   return {
     projectDir,
     indexHtmlPath,
+    template: resolvedTemplate,
     alignedScenes,
     totalDurationSec,
     width,
@@ -909,6 +1212,7 @@ async function acquireHyperFramesRenderLock(ownerId: string): Promise<boolean> {
 export async function renderHyperFramesMotionVideo(params: HyperFramesRenderParams): Promise<{
   outputPath: string;
   engine: 'hyperframes' | 'ffmpeg_fallback';
+  template: HyperFramesTemplateVariant;
   durationSec: number;
 }> {
   const projectDir = path.join(params.tempDir, `hf-project-${randomUUID()}`);
@@ -960,6 +1264,7 @@ export async function renderHyperFramesMotionVideo(params: HyperFramesRenderPara
       return {
         outputPath: params.outputPath,
         engine: 'hyperframes',
+        template: built.template,
         durationSec: built.totalDurationSec,
       };
     } catch (hfErr) {
@@ -1009,16 +1314,13 @@ export async function renderHyperFramesMotionVideo(params: HyperFramesRenderPara
       outputPath: params.outputPath,
       tempDir: params.tempDir,
       subtitleStyle: mappedSubtitleStyle,
-      subtitleSegments: built.alignedScenes.map((s) => ({
-        text: s.narration,
-        startSec: s.startSec,
-        endSec: s.endSec,
-      })),
+      subtitleSegments: buildSceneLockedSubtitleSegments(built.alignedScenes),
     });
 
     return {
       outputPath: params.outputPath,
       engine: 'ffmpeg_fallback',
+      template: built.template,
       durationSec: built.totalDurationSec,
     };
   } finally {

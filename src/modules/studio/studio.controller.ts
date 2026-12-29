@@ -21,6 +21,7 @@ import {
   VideoVoiceSource,
 } from './studioVideo.service.js';
 import type { Character3dId } from '../content/character3d.service.js';
+import type { HyperFramesTemplateId } from '../content/hyperframes.service.js';
 import { LongVideoResolution, LongVideoSubtitleStyle, ReelMotionBackdropTheme } from '../content/ffmpeg.service.js';
 
 export async function studioEstimateHandler(req: Request, res: Response): Promise<void> {
@@ -338,6 +339,7 @@ export async function studioVideoQueueHandler(req: Request, res: Response): Prom
       subtitleStyle?: LongVideoSubtitleStyle;
       subtitlePosition?: 'bottom' | 'center' | 'top';
       backdropTheme?: ReelMotionBackdropTheme;
+      templateId?: HyperFramesTemplateId;
       musicPreset?: 'none' | 'ambient_warm' | 'ambient_calm' | 'custom';
       logoUrl?: string;
       logoPath?: string;
@@ -381,6 +383,7 @@ export async function studioVideoQueueHandler(req: Request, res: Response): Prom
       subtitleStyle: body.subtitleStyle,
       subtitlePosition: body.subtitlePosition,
       backdropTheme: body.backdropTheme,
+      templateId: body.templateId,
       musicPreset: body.musicPreset,
       logoUrl: body.logoUrl,
       logoPath: body.logoPath,
