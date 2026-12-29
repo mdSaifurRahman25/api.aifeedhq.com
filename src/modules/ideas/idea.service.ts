@@ -997,7 +997,7 @@ export async function launchIdeaBriefToQueue(params: {
   } else {
     const videoPostType: 'Reel' | 'Long_Video' =
       targetFormat === 'Long_Video' ? 'Long_Video' : 'Reel';
-    const visualMode: VideoVisualMode = params.visualMode || '2d_animation';
+    const visualMode: VideoVisualMode = params.visualMode || 'hyperframes_motion';
     const plan = await planStudioVideoScript({
       tenantId: params.tenantId,
       userId: params.userId,
